@@ -547,4 +547,40 @@ describe("private-world default and reset camera frame", () => {
 
     for (const d of disposables) d.dispose();
   });
+
+  it("supports time scrubbing, camera fly-to presets, and shareable deep links in SceneExtras", async () => {
+    const clipboardSpy = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: clipboardSpy },
+      configurable: true,
+    });
+    useAppStore.setState({ sceneStatus: "ready", timeOfDayMinutes: 540, realTimeEnabled: true });
+
+    render(<SceneExtras />);
+    fireEvent.click(screen.getByTestId("scene-extras-toggle"));
+
+    const scrubber = screen.getByTestId("time-scrubber") as HTMLInputElement;
+    expect(scrubber).toBeInTheDocument();
+    fireEvent.change(scrubber, { target: { value: "1065" } });
+    expect(useAppStore.getState().timeOfDayMinutes).toBe(1065);
+    expect(useAppStore.getState().realTimeEnabled).toBe(false);
+    expect(screen.getByTestId("time-scrubber-value")).toHaveTextContent("17:45");
+
+    for (const id of ["home-facade", "intersection", "tran-hung-dao", "overview"] as const) {
+      expect(screen.getByTestId(`camera-preset-${id}`)).toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByTestId("camera-preset-home-facade"));
+    expect(useAppStore.getState().cameraFlyRequest?.target).toMatchObject({
+      distance: 26,
+      mode: "diorama",
+    });
+
+    fireEvent.click(screen.getByTestId("scene-extras-toggle"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("copy-view-link-btn"));
+    });
+    expect(window.location.hash).toMatch(/^#v=1&/);
+    expect(clipboardSpy).toHaveBeenCalledTimes(1);
+    window.history.replaceState(null, "", "#");
+  });
 });

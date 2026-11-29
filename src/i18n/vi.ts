@@ -355,6 +355,16 @@ export const vi = {
     savingPostcard: "Đang xuất ảnh 2K…",
     postcardSaved: "Đã tải xuống bưu thiếp PNG 2K.",
     postcardError: "Chưa thể chụp bưu thiếp lúc này.",
+    cameraPresetsTitle: "Góc nhìn nhanh",
+    cameraPresets: {
+      homeFacade: "Mặt tiền 58",
+      intersection: "Ngã tư",
+      tranHungDao: "Trần Hưng Đạo",
+      overview: "Toàn khu",
+    },
+    copyViewLink: "Sao chép link góc nhìn",
+    linkCopied: "Đã sao chép link góc nhìn.",
+    linkUpdated: "Đã cập nhật link trên thanh địa chỉ.",
   },
   inspector: {
     title: "Thông tin đối tượng",

@@ -1,11 +1,30 @@
-import { Clock, Download, SlidersHorizontal, Sparkles, Sunset } from "lucide-react";
+import { Camera, Clock, Download, Link2, SlidersHorizontal, Sparkles, Sunset } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { SITE_CONFIG } from "@/config/site";
 import { useT } from "@/i18n";
+import { buildMemoryHash } from "@/memories/deepLink";
 import { createPostcard, shareOrDownload } from "@/memories/postcard";
 import { useAppStore, type Festival } from "@/state/appStore";
+import { CAMERA_PRESETS, readCurrentCameraPose, type CameraPresetId } from "@/world/cameraPresets";
 
 const FESTIVAL_OPTIONS: readonly Festival[] = ["normal", "tet", "midautumn"];
+
+const PRESET_LABEL_KEY: Record<
+  CameraPresetId,
+  "homeFacade" | "intersection" | "tranHungDao" | "overview"
+> = {
+  "home-facade": "homeFacade",
+  intersection: "intersection",
+  "tran-hung-dao": "tranHungDao",
+  overview: "overview",
+};
+
+function formatTimeHHMM(minutes: number) {
+  const safe = ((Math.round(minutes) % 1440) + 1440) % 1440;
+  const hh = String(Math.floor(safe / 60)).padStart(2, "0");
+  const mm = String(safe % 60).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
 
 export function SceneExtras() {
   const t = useT();
@@ -17,6 +36,7 @@ export function SceneExtras() {
   const setMinutes = useAppStore((s) => s.setTimeOfDayMinutes);
   const setRealTimeEnabled = useAppStore((s) => s.setRealTimeEnabled);
   const setFestival = useAppStore((s) => s.setFestival);
+  const flyToCamera = useAppStore((s) => s.flyToCamera);
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -66,6 +86,26 @@ export function SceneExtras() {
     }
   };
 
+  const handleCopyViewLink = async () => {
+    if (!ready) return;
+    const pose = readCurrentCameraPose();
+    const hash = buildMemoryHash({
+      ...(pose ? { pose } : {}),
+      time: minutes,
+    });
+    window.history.replaceState(null, "", hash);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(window.location.href);
+        setNotice(t.extras.linkCopied);
+        return;
+      }
+    } catch {
+      /* Fallback to address bar update notice when clipboard permission is unavailable. */
+    }
+    setNotice(t.extras.linkUpdated);
+  };
+
   return (
     <div ref={containerRef} className="h6-scene-extras pointer-events-auto relative">
       {open && (
@@ -73,8 +113,30 @@ export function SceneExtras() {
           id="scene-extras-popover"
           role="dialog"
           aria-label={t.extras.label}
-          className="glass absolute bottom-full right-0 mb-2 flex min-w-56 max-w-[calc(100vw-2rem)] flex-col gap-1.5 rounded-2xl p-2 shadow-lg"
+          className="glass absolute bottom-full right-0 mb-2 flex max-h-[70vh] min-w-60 max-w-[calc(100vw-2rem)] flex-col gap-1.5 overflow-y-auto rounded-2xl bg-background/95 p-2.5 shadow-lg"
         >
+          <div className="flex flex-col gap-1 px-1 py-1">
+            <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+              <span>{t.timeSlider}</span>
+              <span data-testid="time-scrubber-value" className="tabular-nums text-foreground">
+                {formatTimeHHMM(minutes)}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1435}
+              step={5}
+              value={Math.min(1435, Math.max(0, Math.round(minutes / 5) * 5))}
+              data-testid="time-scrubber"
+              aria-label={t.timeSlider}
+              onChange={(event) => {
+                setRealTimeEnabled(false);
+                setMinutes(Number(event.target.value));
+              }}
+              className="h-2 w-full cursor-pointer accent-primary"
+            />
+          </div>
           <button
             type="button"
             data-testid="sunset-preset-toggle"
@@ -99,6 +161,30 @@ export function SceneExtras() {
             <Clock className="h-4 w-4 shrink-0" />
             <span>{t.extras.liveClock}</span>
           </button>
+
+          <div className="mt-0.5 border-t border-border/60 pt-1.5">
+            <div className="mb-1 flex items-center gap-1.5 px-1 text-[11px] font-medium text-muted-foreground">
+              <Camera className="h-3.5 w-3.5 shrink-0" aria-hidden />
+              <span>{t.extras.cameraPresetsTitle}</span>
+            </div>
+            <div className="grid grid-cols-2 gap-1">
+              {CAMERA_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  disabled={!ready}
+                  data-testid={`camera-preset-${preset.id}`}
+                  onClick={() => {
+                    flyToCamera(preset.fly);
+                    setOpen(false);
+                  }}
+                  className="chip min-h-10 justify-start px-2.5 text-xs font-medium disabled:opacity-50"
+                >
+                  {t.extras.cameraPresets[PRESET_LABEL_KEY[preset.id]]}
+                </button>
+              ))}
+            </div>
+          </div>
 
           <div
             role="radiogroup"
@@ -128,10 +214,21 @@ export function SceneExtras() {
 
           <button
             type="button"
+            data-testid="copy-view-link-btn"
+            disabled={!ready}
+            onClick={handleCopyViewLink}
+            className="chip mt-0.5 min-h-11 justify-start gap-2 border-t border-border/60 px-3 text-xs font-medium disabled:opacity-50"
+          >
+            <Link2 className="h-4 w-4 shrink-0" />
+            <span>{t.extras.copyViewLink}</span>
+          </button>
+
+          <button
+            type="button"
             data-testid="postcard-download-btn"
             disabled={!ready || saving}
             onClick={handleSavePostcard}
-            className="chip mt-0.5 min-h-11 justify-start gap-2 border-t border-border/60 px-3 text-xs font-medium disabled:opacity-50"
+            className="chip min-h-11 justify-start gap-2 px-3 text-xs font-medium disabled:opacity-50"
           >
             <Download className="h-4 w-4 shrink-0" />
             <span>{saving ? t.extras.savingPostcard : t.extras.savePostcard}</span>

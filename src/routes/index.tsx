@@ -13,6 +13,7 @@ import { Dock } from "@/components/overlay/Dock";
 import { Splash } from "@/components/overlay/Splash";
 import { useClock } from "@/components/overlay/useClock";
 import { useSceneShortcuts } from "@/components/overlay/useSceneShortcuts";
+import { parseMemoryHash } from "@/memories/deepLink";
 import { useAppStore } from "@/state/appStore";
 
 export const Route = createFileRoute("/")({
@@ -96,6 +97,21 @@ function Home() {
   }, [lang]);
 
   useEffect(() => {
+    const hash = window.location.hash;
+    if (!hash.startsWith("#v=")) return;
+    const parsed = parseMemoryHash(hash);
+    if (!parsed.valid || !parsed.state) return;
+    const store = useAppStore.getState();
+    if (parsed.state.time !== undefined) {
+      store.setRealTimeEnabled(false);
+      store.setTimeOfDayMinutes(parsed.state.time);
+    }
+    if (parsed.state.pose) {
+      store.flyToCamera({ ...parsed.state.pose, immediate: true });
+    }
+  }, []);
+
+  useEffect(() => {
     const prev = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
@@ -155,7 +171,7 @@ function Home() {
           </div>
 
           {/* Centered floating dock at the bottom */}
-          <div className="h6-dock-anchor pointer-events-none fixed inset-x-0 bottom-4 z-20 flex items-end justify-center gap-1.5 px-4">
+          <div className="h6-dock-anchor pointer-events-none fixed inset-x-0 bottom-4 z-40 flex items-end justify-center gap-1.5 px-4">
             <Dock />
             <SceneExtras />
           </div>
