@@ -1,4 +1,4 @@
-import type { CameraPose } from "@/memories/camera";
+import type { CameraPose } from "../memories/camera";
 
 export type CameraPresetId = "home-facade" | "intersection" | "tran-hung-dao" | "overview";
 
