@@ -363,6 +363,16 @@ export const en: Dict = {
     savingPostcard: "Exporting 2K image…",
     postcardSaved: "2K PNG postcard downloaded.",
     postcardError: "Could not export postcard right now.",
+    cameraPresetsTitle: "Quick views",
+    cameraPresets: {
+      homeFacade: "58 Facade",
+      intersection: "Intersection",
+      tranHungDao: "Tran Hung Dao",
+      overview: "Overview",
+    },
+    copyViewLink: "Copy view link",
+    linkCopied: "View link copied.",
+    linkUpdated: "Address bar link updated.",
   },
   inspector: {
     title: "Selected feature",

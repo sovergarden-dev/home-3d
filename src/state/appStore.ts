@@ -3,6 +3,7 @@ import { parseIsoDate } from "@/atmosphere/calendar";
 import { vietnamDateTime } from "@/atmosphere/clock";
 import { SITE_CONFIG } from "@/config/site";
 import { keepMoment, releaseMoment, clearMomentBlobs } from "@/memories/moments";
+import type { CameraFlyTarget } from "@/world/cameraPresets";
 import type { DetailTier } from "@/world/enrichment/schema";
 
 export type TimeSpeed = 0 | 1 | 4;
@@ -73,6 +74,7 @@ export interface AppState {
   loadingProgress: number;
   sceneStatus: "loading" | "ready" | "fallback";
   viewReset: number;
+  cameraFlyRequest: { id: number; target: CameraFlyTarget } | null;
   showTrees: boolean;
   showLabels: boolean;
   planMeasurement: PlanMeasurement | null;
@@ -97,6 +99,7 @@ export interface AppState {
   setZoom: (zoom: number) => void;
   zoomIn: () => void;
   zoomOut: () => void;
+  flyToCamera: (target: CameraFlyTarget) => void;
   /** Restore the default camera state without changing the world origin. */
   resetView: () => void;
   toggleSound: () => void;
@@ -142,6 +145,7 @@ export const useAppStore = create<AppState>((set) => ({
   loadingProgress: 0,
   sceneStatus: "loading",
   viewReset: 0,
+  cameraFlyRequest: null,
   showTrees: true,
   showLabels: true,
   planMeasurement: null,
@@ -188,8 +192,20 @@ export const useAppStore = create<AppState>((set) => ({
   setZoom: (zoom) => set({ zoom: Math.max(0.25, Math.min(4, zoom)) }),
   zoomIn: () => set((s) => ({ zoom: Math.min(4, +(s.zoom * 1.25).toFixed(3)) })),
   zoomOut: () => set((s) => ({ zoom: Math.max(0.25, +(s.zoom / 1.25).toFixed(3)) })),
+  flyToCamera: (target) =>
+    set((s) => ({
+      viewMode: target.mode ?? "diorama",
+      ...(target.zoom !== undefined ? { zoom: Math.max(0.25, Math.min(4, target.zoom)) } : {}),
+      cameraFlyRequest: { id: (s.cameraFlyRequest?.id ?? 0) + 1, target },
+    })),
   resetView: () =>
-    set((s) => ({ zoom: 1, heading: 0, viewMode: "diorama", viewReset: s.viewReset + 1 })),
+    set((s) => ({
+      zoom: 1,
+      heading: 0,
+      viewMode: "diorama",
+      viewReset: s.viewReset + 1,
+      cameraFlyRequest: null,
+    })),
   toggleSound: () => set((s) => ({ soundOn: !s.soundOn })),
   setLifeEnabled: (lifeEnabled) => set({ lifeEnabled }),
   setIllustrativeDetails: (illustrativeDetails) => set({ illustrativeDetails }),

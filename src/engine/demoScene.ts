@@ -42,6 +42,8 @@ import {
 import { projectMarkerAndCull } from "./view/cameraFrame";
 import { resolveSceneDetailTier, useAppStore, type SelectedFeatureInfo } from "@/state/appStore";
 import { SITE_CONFIG } from "@/config/site";
+import { bindCameraPoseReader, type CameraFlyTarget } from "@/world/cameraPresets";
+import { clampCameraPose, interpolateCameraPose, type CameraPose } from "@/memories/camera";
 import {
   FOCAL_BUILDING_SUBTITLES,
   resolveBuildingDisplayName,
@@ -402,6 +404,13 @@ export function createDemoScene(
   let span = initialPerspectiveFrame?.span ?? 100;
   let dioramaSpan = fallbackWorld ? dioramaFocusSpan(fallbackWorld) : span;
   let privatePlanFrame: PrivateWorldPlanFrame | null = null;
+  let appliedFlyId = 0;
+  let flyAnim: {
+    from: CameraPose;
+    to: CameraPose;
+    startedAt: number;
+    durationMs: number;
+  } | null = null;
   function resetPlanCentre() {
     if (privatePlanFrame) {
       planCentre.set(privatePlanFrame.centre.x, 0, privatePlanFrame.centre.z);
@@ -614,6 +623,11 @@ export function createDemoScene(
     // Effects anchor to the mounted world frame instead of a fixed origin.
     atmosphere.group.position.set(homeCentre.x, 0, homeCentre.z);
     applyView(true);
+    const pendingFly = useAppStore.getState().cameraFlyRequest;
+    if (pendingFly && pendingFly.id !== appliedFlyId) {
+      appliedFlyId = pendingFly.id;
+      startCameraFly(pendingFly.target);
+    }
   }
 
   function disposeWorld() {
@@ -730,6 +744,97 @@ export function createDemoScene(
       applyPlan(state);
     } else applyPerspective(state);
     if (force) render();
+  }
+
+  function captureCurrentPose(): CameraPose {
+    const state = useAppStore.getState();
+    if (state.viewMode === "topdown") {
+      return clampCameraPose({
+        mode: "topdown",
+        target: [planCentre.x, 0, planCentre.z],
+        yaw: 0,
+        pitch: Math.PI / 2 - 0.02,
+        distance: Math.max(20, span),
+        zoom: state.zoom,
+      });
+    }
+    const dx = perspectiveCamera.position.x - controls.target.x;
+    const dy = perspectiveCamera.position.y - controls.target.y;
+    const dz = perspectiveCamera.position.z - controls.target.z;
+    const dist = Math.hypot(dx, dy, dz);
+    const pitch = Math.asin(THREE.MathUtils.clamp(dy / Math.max(dist, 0.001), -0.99, 0.99));
+    const yaw = Math.atan2(dx, dz);
+    return clampCameraPose({
+      mode: "diorama",
+      target: [controls.target.x, Math.max(0, controls.target.y), controls.target.z],
+      yaw,
+      pitch,
+      distance: dist,
+      zoom: state.zoom,
+    });
+  }
+
+  function applyPoseImmediate(pose: CameraPose) {
+    if (pose.mode === "topdown") {
+      planCentre.set(pose.target[0], 0, pose.target[2]);
+      clampPlanCentre();
+      syncingControlsState = true;
+      try {
+        useAppStore.setState({ viewMode: "topdown", zoom: pose.zoom });
+      } finally {
+        syncingControlsState = false;
+      }
+      applyPlan();
+      return;
+    }
+    controls.object = perspectiveCamera;
+    controls.enabled = true;
+    controls.enableRotate = true;
+    controls.enablePan = true;
+    controls.minPolarAngle = 0.25;
+    controls.maxPolarAngle = Math.PI / 2 - 0.04;
+    controls.minDistance = 12;
+    controls.maxDistance = initialPerspectiveFrame?.maxDistance ?? 380;
+    controls.target.set(pose.target[0], pose.target[1], pose.target[2]);
+    const horiz = pose.distance * Math.cos(pose.pitch);
+    perspectiveCamera.position.set(
+      pose.target[0] + Math.sin(pose.yaw) * horiz,
+      pose.target[1] + Math.sin(pose.pitch) * pose.distance,
+      pose.target[2] + Math.cos(pose.yaw) * horiz,
+    );
+    perspectiveCamera.lookAt(controls.target);
+    updateControls();
+    activeCamera = perspectiveCamera;
+    scene.fog = null;
+    delete host.dataset["planZenith"];
+    useAppStore.getState().setPlanMeasurement(null);
+  }
+
+  function startCameraFly(target: CameraFlyTarget) {
+    const mode = target.mode === "topdown" ? "topdown" : "diorama";
+    const dest = clampCameraPose({
+      mode,
+      target: [target.target[0], Math.max(0, target.target[1]), target.target[2]],
+      yaw: target.yaw,
+      pitch: target.pitch,
+      distance: target.distance,
+      zoom:
+        target.zoom ??
+        Math.max(0.25, Math.min(4, (dioramaSpan * 1.15) / Math.max(target.distance, 1))),
+    });
+    if (target.immediate || isReducedMotion() || dest.mode === "topdown") {
+      flyAnim = null;
+      applyPoseImmediate(dest);
+      render();
+      return;
+    }
+    flyAnim = {
+      from: captureCurrentPose(),
+      to: dest,
+      startedAt: performance.now(),
+      durationMs: 550,
+    };
+    scheduleFrame();
   }
 
   // One non-pickable atmosphere layer: decorations and weather never enter world geometry.
@@ -980,8 +1085,18 @@ export function createDemoScene(
       }
     }
 
+    let flyActive = false;
+    if (flyAnim) {
+      const progress = Math.min(1, Math.max(0, (now - flyAnim.startedAt) / flyAnim.durationMs));
+      const eased = 1 - Math.pow(1 - progress, 3);
+      applyPoseImmediate(interpolateCameraPose(flyAnim.from, flyAnim.to, eased));
+      if (progress >= 1) flyAnim = null;
+      else flyActive = true;
+    }
+
     const controlsChanged = controls.enabled ? updateControls() : false;
     if (
+      flyActive ||
       controlsChanged ||
       atmosphere.rainVisible ||
       atmosphere.transitionActive ||
@@ -1030,6 +1145,7 @@ export function createDemoScene(
   }
 
   function onControlStart() {
+    flyAnim = null;
     interactionActive = true;
   }
   function onControlEnd() {
@@ -1309,8 +1425,10 @@ export function createDemoScene(
 
   function handleContextLost(event: Event) {
     event.preventDefault();
+    flyAnim = null;
     bindCapture(null);
     bindPostcardCapture(null);
+    bindCameraPoseReader(null);
     onContextLost();
   }
 
@@ -1357,17 +1475,34 @@ export function createDemoScene(
     if (["walk", "ride"].includes(previous.viewMode) && !["walk", "ride"].includes(state.viewMode))
       restorePovCamera = true;
     if (state.viewReset !== previous.viewReset) {
+      flyAnim = null;
       resetPlanCentre();
       planPanRevision += 1;
       host.dataset["planPanRevision"] = String(planPanRevision);
     }
-    if (
+    const newFlyRequest =
+      state.cameraFlyRequest && state.cameraFlyRequest.id !== appliedFlyId
+        ? state.cameraFlyRequest
+        : null;
+    if (newFlyRequest) {
+      appliedFlyId = newFlyRequest.id;
+      if (
+        ["walk", "ride"].includes(previous.viewMode) &&
+        !["walk", "ride"].includes(state.viewMode)
+      ) {
+        life?.setMode(null);
+        restorePovCamera = false;
+      }
+      startCameraFly(newFlyRequest.target);
+      needsRender = true;
+    } else if (
       state.viewMode !== previous.viewMode ||
       state.heading !== previous.heading ||
       state.zoom !== previous.zoom ||
       state.viewReset !== previous.viewReset
     ) {
       if (!syncingControlsState) {
+        flyAnim = null;
         applyView(false);
         needsRender = true;
       }
@@ -1486,6 +1621,7 @@ export function createDemoScene(
       clearTimer: (id) => window.clearTimeout(id),
     },
   );
+  bindCameraPoseReader(() => (disposed || !worldRenderable() ? null : captureCurrentPose()));
   bindRealStreetView(() => {
     if (disposed || !worldRenderable()) return null;
     const mode = useAppStore.getState().viewMode;
@@ -1559,8 +1695,10 @@ export function createDemoScene(
     dispose() {
       if (disposed) return;
       disposed = true;
+      flyAnim = null;
       bindCapture(null);
       bindPostcardCapture(null);
+      bindCameraPoseReader(null);
       bindRealStreetView(null);
       window.clearTimeout(interactionTimer);
       startup.stop();
