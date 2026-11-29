@@ -281,6 +281,31 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
   const moonVisual = new THREE.Mesh(geometry(new THREE.PlaneGeometry(4, 4)), moonMaterial);
   moonVisual.name = "moon-phase-disc";
   group.add(moonVisual);
+
+  const skyDomeRadius = 420;
+  const skyDomeGeo = geometry(new THREE.SphereGeometry(skyDomeRadius, 24, 14));
+  const skyPosAttr = skyDomeGeo.attributes["position"] as THREE.BufferAttribute;
+  const skyVertexCount = skyPosAttr.count;
+  const skyVertexNy = new Float32Array(skyVertexCount);
+  const skyColors = new Float32Array(skyVertexCount * 3);
+  for (let i = 0; i < skyVertexCount; i += 1) {
+    skyVertexNy[i] = skyPosAttr.getY(i) / skyDomeRadius;
+  }
+  const skyColorAttr = new THREE.BufferAttribute(skyColors, 3);
+  skyDomeGeo.setAttribute("color", skyColorAttr);
+  const skyDomeMat = material(
+    new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      side: THREE.BackSide,
+      fog: false,
+      depthWrite: false,
+    }),
+  );
+  const skyDome = new THREE.Mesh(skyDomeGeo, skyDomeMat);
+  skyDome.name = "atmosphere-sky-dome";
+  skyDome.renderOrder = -10;
+  group.add(skyDome);
+
   group.traverse((object) => {
     object.userData["nonPickable"] = true;
   });
@@ -289,8 +314,27 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
     moonPosition = new THREE.Vector3();
   const drySky = new THREE.Color("#b9d4de"),
     wetSky = new THREE.Color("#a1b8bf"),
-    nightSky = new THREE.Color("#162335"),
-    sunsetSky = new THREE.Color("#c99379");
+    nightSky = new THREE.Color("#1c2d46"),
+    nightHemi = new THREE.Color("#4c668c"),
+    nightGround = new THREE.Color("#5e594f"),
+    dayGround = new THREE.Color("#626b68"),
+    sunsetSky = new THREE.Color("#c99379"),
+    sunsetHemi = new THREE.Color("#df9973"),
+    dayZenith = new THREE.Color("#5b94c8"),
+    dayHorizon = new THREE.Color("#dde8ef"),
+    dayNadir = new THREE.Color("#a4aeaa"),
+    wetZenith = new THREE.Color("#7594a8"),
+    wetHorizon = new THREE.Color("#becdd4"),
+    wetNadir = new THREE.Color("#959f9b"),
+    nightZenith = new THREE.Color("#0d182d"),
+    nightHorizon = new THREE.Color("#2a4166"),
+    nightNadir = new THREE.Color("#141c28"),
+    sunsetZenith = new THREE.Color("#364673"),
+    sunsetHorizon = new THREE.Color("#f19b5a"),
+    blendedZenith = new THREE.Color(),
+    blendedHorizon = new THREE.Color(),
+    blendedNadir = new THREE.Color(),
+    vertexSampleColor = new THREE.Color();
   const fog = new THREE.FogExp2("#b9c7cd", 0.001);
   let disposed = false,
     activeRain = false,
@@ -312,6 +356,9 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
     moonIntensity: 0,
     fogColor: new THREE.Color(),
     fogDensity: 0.001,
+    skyZenith: new THREE.Color(),
+    skyHorizon: new THREE.Color(),
+    skyNadir: new THREE.Color(),
   };
   const toLighting = {
     sky: new THREE.Color(),
@@ -326,7 +373,25 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
     fogColor: new THREE.Color(),
     fogDensity: 0.001,
     useFog: true,
+    skyZenith: new THREE.Color(),
+    skyHorizon: new THREE.Color(),
+    skyNadir: new THREE.Color(),
   };
+
+  function updateSkyDomeColors(zenith: THREE.Color, horizon: THREE.Color, nadir: THREE.Color) {
+    for (let i = 0; i < skyVertexCount; i += 1) {
+      const ny = skyVertexNy[i]!;
+      if (ny >= 0) {
+        vertexSampleColor.copy(horizon).lerp(zenith, Math.pow(ny, 0.65));
+      } else {
+        vertexSampleColor.copy(horizon).lerp(nadir, Math.min(1, -ny * 1.4));
+      }
+      skyColors[i * 3] = vertexSampleColor.r;
+      skyColors[i * 3 + 1] = vertexSampleColor.g;
+      skyColors[i * 3 + 2] = vertexSampleColor.b;
+    }
+    skyColorAttr.needsUpdate = true;
+  }
 
   function applyBlendedLighting(alpha: number) {
     const t = alpha >= 1 ? 1 : 1 - Math.pow(1 - Math.max(0, alpha), 3);
@@ -349,6 +414,13 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
         t,
       );
       moon.visible = moon.intensity > 0.001;
+    }
+    skyDome.visible = toLighting.useFog;
+    if (skyDome.visible) {
+      blendedZenith.copy(fromLighting.skyZenith).lerp(toLighting.skyZenith, t);
+      blendedHorizon.copy(fromLighting.skyHorizon).lerp(toLighting.skyHorizon, t);
+      blendedNadir.copy(fromLighting.skyNadir).lerp(toLighting.skyNadir, t);
+      updateSkyDomeColors(blendedZenith, blendedHorizon, blendedNadir);
     }
     if (toLighting.useFog) {
       fog.color.copy(fromLighting.fogColor).lerp(toLighting.fogColor, t);
@@ -415,16 +487,39 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
       }
       fromLighting.fogColor.copy(fog.color);
       fromLighting.fogDensity = fog.density;
+      fromLighting.skyZenith.copy(toLighting.skyZenith);
+      fromLighting.skyHorizon.copy(toLighting.skyHorizon);
+      fromLighting.skyNadir.copy(toLighting.skyNadir);
     }
 
     if (visible) {
+      const sunsetWeight =
+        solar.elevationDeg > -8 && solar.elevationDeg < 18
+          ? clamp(1 - Math.abs(solar.elevationDeg - 2) / 16)
+          : 0;
       toLighting.sky.copy(nightSky).lerp(season === "wet" ? wetSky : drySky, daylight);
-      if (solar.elevationDeg > -10 && solar.elevationDeg < 18)
-        toLighting.sky.lerp(sunsetSky, clamp(1 - Math.abs(solar.elevationDeg) / 18) * 0.45);
+      if (sunsetWeight > 0) toLighting.sky.lerp(sunsetSky, sunsetWeight * 0.45);
       toLighting.sky.multiplyScalar(0.8 + 0.2 * cloud);
-      toLighting.hemiColor.copy(toLighting.sky);
-      toLighting.hemiGround.set("#626b68");
-      toLighting.hemiIntensity = THREE.MathUtils.lerp(0.9, 0.55 + 1.3 * cloud, daylight);
+
+      toLighting.skyZenith
+        .copy(nightZenith)
+        .lerp(season === "wet" ? wetZenith : dayZenith, daylight);
+      toLighting.skyHorizon
+        .copy(nightHorizon)
+        .lerp(season === "wet" ? wetHorizon : dayHorizon, daylight);
+      toLighting.skyNadir.copy(nightNadir).lerp(season === "wet" ? wetNadir : dayNadir, daylight);
+      if (sunsetWeight > 0) {
+        toLighting.skyZenith.lerp(sunsetZenith, sunsetWeight * 0.8);
+        toLighting.skyHorizon.lerp(sunsetHorizon, sunsetWeight * 0.85);
+      }
+      const cloudShade = 0.85 + 0.15 * cloud;
+      toLighting.skyZenith.multiplyScalar(cloudShade);
+      toLighting.skyHorizon.multiplyScalar(cloudShade);
+
+      toLighting.hemiColor.copy(nightHemi).lerp(toLighting.sky, daylight);
+      if (sunsetWeight > 0) toLighting.hemiColor.lerp(sunsetHemi, sunsetWeight * 0.45);
+      toLighting.hemiGround.copy(nightGround).lerp(dayGround, daylight);
+      toLighting.hemiIntensity = THREE.MathUtils.lerp(0.95, 0.65 + 1.25 * cloud, daylight);
       enu(solar.azimuthDeg, solar.elevationDeg, sunDistance, sunPosition);
       toLighting.sunPos.copy(sunPosition);
       if (anchor) {
@@ -574,6 +669,10 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
         phase: moonMaterial.uniforms["phase"]!.value,
         opacity: moonMaterial.uniforms["opacity"]!.value,
       },
+      skyDome: {
+        visible: skyDome.visible,
+        colors: Float32Array.from(skyColors),
+      },
       hostDataset: host
         ? ["atmosphereEnabled", "season", "floodLevel", "night"].map(
             (key) => [key, host.dataset[key]] as const,
@@ -698,6 +797,9 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
       moonVisual.visible = previous.moonVisual.visible;
       moonMaterial.uniforms["phase"]!.value = previous.moonUniforms.phase;
       moonMaterial.uniforms["opacity"]!.value = previous.moonUniforms.opacity;
+      skyColors.set(previous.skyDome.colors);
+      skyColorAttr.needsUpdate = true;
+      skyDome.visible = previous.skyDome.visible;
       if (host)
         previous.hostDataset.forEach(([key, value]) => {
           if (value === undefined) delete host.dataset[key];

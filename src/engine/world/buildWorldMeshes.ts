@@ -30,6 +30,7 @@ import {
   createFocalStreetscape,
   type FocalStreetscapeBundle,
 } from "@/engine/world/focalStreetscape";
+import { createWorldNightWindows } from "@/engine/world/nightIllumination";
 import {
   planProceduralStreetTrim,
   resolveRoadSurfaceStyle,
@@ -1718,6 +1719,10 @@ export function buildWorldMeshes(
   if (focalStreetscape) {
     layers.buildings.add(focalStreetscape.group);
   }
+  const nightWindows = createWorldNightWindows(world, massingPlan ?? null, disposables);
+  if (nightWindows.group.children.length > 0) {
+    layers.props.add(nightWindows.group);
+  }
 
   group.traverse((object) => {
     if (!(object instanceof THREE.Mesh) || object.userData["mergedStatic"]) return;
@@ -1837,6 +1842,7 @@ export function buildWorldMeshes(
         }
       });
       focalStreetscape?.setNight(night);
+      nightWindows.setNight(night);
     },
     setConfidenceVisible(visible) {
       confidenceVisible = visible;

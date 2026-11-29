@@ -13,6 +13,7 @@ import { getAstronomy, phaseMoon } from "@/atmosphere/astronomy";
 import { getEffectiveSeason } from "@/atmosphere/calendar";
 import { buildWorldMeshes, type WorldMeshBundle } from "./world/buildWorldMeshes";
 import { createSurroundingsMeshes, type SurroundingsMeshes } from "./world/surroundingsMeshes";
+import { createSurroundingsNightLights } from "./world/nightIllumination";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing, type MassingPlan } from "@/world/enrichment/planMassing";
 import { planMassingFacades, type MassingFacadePlan } from "@/world/enrichment/planMassingFacades";
@@ -452,6 +453,7 @@ export function createDemoScene(
   let illustrativeDetails: ReturnType<typeof createIllustrativeDetails> | null = null;
   let illustrativeDetailsTier: DetailTier | null = null;
   let surroundings: SurroundingsMeshes | null = null;
+  let surroundingsNightLights: ReturnType<typeof createSurroundingsNightLights> | null = null;
   const currentDetailTier = (state = useAppStore.getState()): DetailTier =>
     resolveSceneDetailTier(
       state.detailTier,
@@ -460,11 +462,22 @@ export function createDemoScene(
     );
   let appliedDetailTier: DetailTier = currentDetailTier();
 
+  function isNightLighting(state = useAppStore.getState()) {
+    return (
+      state.atmosphereEnabled &&
+      worldRenderable() &&
+      state.viewMode !== "topdown" &&
+      (state.timeOfDayMinutes < 360 || state.timeOfDayMinutes >= 1050)
+    );
+  }
+
   /**
    * Seeded OSM surroundings (trees + street furniture) for the canonical home world only. The
    * layer is bound to G1 and fails closed to the base world; output is decoration, not collider.
    */
   function mountSurroundings(world: WorldData, bundle: WorldMeshBundle, tier: DetailTier) {
+    surroundingsNightLights?.dispose();
+    surroundingsNightLights = null;
     surroundings?.dispose();
     surroundings = null;
     host.dataset["detailTier"] = tier;
@@ -482,6 +495,9 @@ export function createDemoScene(
     surroundings = createSurroundingsMeshes(plan);
     bundle.layers.trees.add(surroundings.trees);
     bundle.layers.props.add(surroundings.props);
+    surroundingsNightLights = createSurroundingsNightLights(plan);
+    surroundingsNightLights.setNight(isNightLighting());
+    scene.add(surroundingsNightLights.group);
     host.dataset["surroundingsTier"] = tier;
     host.dataset["surroundingsTrees"] = String(plan.trees.length);
     host.dataset["surroundingsProps"] = String(plan.props.length);
@@ -537,6 +553,8 @@ export function createDemoScene(
     illustrativeDetails?.dispose();
     illustrativeDetails = null;
     illustrativeDetailsTier = null;
+    surroundingsNightLights?.dispose();
+    surroundingsNightLights = null;
     surroundings?.dispose();
     surroundings = null;
     worldBundle?.dispose();
@@ -606,6 +624,8 @@ export function createDemoScene(
     illustrativeDetails?.dispose();
     illustrativeDetails = null;
     illustrativeDetailsTier = null;
+    surroundingsNightLights?.dispose();
+    surroundingsNightLights = null;
     surroundings?.dispose();
     surroundings = null;
     worldBundle?.dispose();
@@ -737,12 +757,12 @@ export function createDemoScene(
     const effectiveSeason = getEffectiveSeason(state);
     const presentationVisible =
       state.atmosphereEnabled && worldRenderable() && state.viewMode !== "topdown";
+    const nightLighting = isNightLighting(state);
     worldBundle?.setAtmospherePresentation(
       presentationVisible ? effectiveSeason : null,
-      presentationVisible &&
-        (astronomy?.sun?.elevation ??
-          -Math.cos((state.timeOfDayMinutes / 1440) * Math.PI * 2) * 60) < -6,
+      nightLighting,
     );
+    surroundingsNightLights?.setNight(nightLighting);
     atmosphere.update(
       {
         timeOfDayMinutes: state.timeOfDayMinutes,
