@@ -25,6 +25,10 @@ import { FeatureInspectorCard } from "@/components/overlay/FeatureInspectorCard"
 import { SceneExtras } from "@/components/overlay/SceneExtras";
 import { useSceneShortcuts } from "@/components/overlay/useSceneShortcuts";
 import { createAtmosphereLayer } from "@/engine/atmosphere";
+import {
+  createFocalStreetscape,
+  HANDCRAFTED_FOCAL_BUILDING_IDS,
+} from "@/engine/world/focalStreetscape";
 import { resolveBuildingDisplayName, resolveRoadDisplayName } from "@/world/neighborhoodLabels";
 import { centerMarkerLabels } from "@/components/overlay/centerMarkerLabels";
 import { TopActions } from "@/components/overlay/TopActions";
@@ -518,5 +522,29 @@ describe("private-world default and reset camera frame", () => {
     });
     expect(frame.panBounds.minX).toBeLessThan(-620);
     expect(frame.panBounds.maxX).toBeGreaterThan(885);
+  });
+
+  it("handcrafts all 15 focal buildings and intersection signal lenses cleanly", () => {
+    expect(HANDCRAFTED_FOCAL_BUILDING_IDS.size).toBe(15);
+    const idsInWorld = new Set(HOME_NEIGHBORHOOD.buildings.map((b) => b.localId));
+    for (const id of HANDCRAFTED_FOCAL_BUILDING_IDS) {
+      expect(idsInWorld.has(id)).toBe(true);
+    }
+
+    const disposables: { dispose: () => void }[] = [];
+    const bundle = createFocalStreetscape(HOME_NEIGHBORHOOD, disposables);
+    expect(bundle).not.toBeNull();
+    const names = bundle!.group.children.map((child) => child.name);
+    expect(names).toContain("focal-streetscape:details");
+    expect(names).toContain("focal-streetscape:lanterns");
+    expect(names).toContain("focal-streetscape:signal-lenses");
+
+    bundle!.setNight(true);
+    bundle!.setInspecting(true);
+    expect(bundle!.group.visible).toBe(false);
+    bundle!.setInspecting(false);
+    expect(bundle!.group.visible).toBe(true);
+
+    for (const d of disposables) d.dispose();
   });
 });
