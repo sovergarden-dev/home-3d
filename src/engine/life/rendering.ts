@@ -398,13 +398,11 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
     materials.push(material);
     meshes.set(kind, mesh);
   }
-  const lampGeometry = new THREE.BoxGeometry(0.14, 0.08, 0.04),
-    lampMaterial = new THREE.MeshStandardMaterial({
-      color: 0xfff1b0,
-      emissive: 0xffc766,
-      emissiveIntensity: 1.8,
-    }),
-    lamps = new THREE.InstancedMesh(lampGeometry, lampMaterial, max * 2);
+  const lampGeometry = new THREE.BoxGeometry(0.16, 0.09, 0.05),
+    lampMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff }),
+    lamps = new THREE.InstancedMesh(lampGeometry, lampMaterial, max * 4),
+    headlampColor = new THREE.Color(0xfff3c4),
+    taillampColor = new THREE.Color(0xff3b30);
   lamps.name = "life-headlamps";
   lamps.count = 0;
   lamps.frustumCulled = false;
@@ -417,7 +415,7 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
     disposed = false;
   const updateMatrices = (settings: LifeSettings) => {
     const hour = Number.isFinite(settings.hour ?? NaN) ? settings.hour! : 12,
-      night = hour < 6 || hour >= 19,
+      night = hour < 6 || hour >= 17.5,
       limit = capFor(sim.diagnostics.tier);
     let lampCount = 0;
     for (const kind of kinds) {
@@ -470,7 +468,23 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
               lampDummy.rotation.set(0, -agent.rotation - Math.PI / 2, 0);
               lampDummy.scale.setScalar(agent.fade * size);
               lampDummy.updateMatrix();
-              if (lampCount < max * 2) lamps.setMatrixAt(lampCount++, lampDummy.matrix);
+              if (lampCount < max * 4) {
+                lamps.setMatrixAt(lampCount, lampDummy.matrix);
+                lamps.setColorAt(lampCount, headlampColor);
+                lampCount += 1;
+              }
+
+              lampDummy.position.set(
+                agent.x + (c * offset - s * front) * size,
+                agent.y + 0.32 * size,
+                agent.z + (s * offset + c * front) * size,
+              );
+              lampDummy.updateMatrix();
+              if (lampCount < max * 4) {
+                lamps.setMatrixAt(lampCount, lampDummy.matrix);
+                lamps.setColorAt(lampCount, taillampColor);
+                lampCount += 1;
+              }
             }
           }
         }
@@ -480,6 +494,7 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
     }
     lamps.count = lampCount;
     lamps.instanceMatrix.needsUpdate = true;
+    if (lamps.instanceColor) lamps.instanceColor.needsUpdate = true;
   };
   return {
     group,
