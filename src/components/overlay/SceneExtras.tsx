@@ -2,8 +2,6 @@ import { Camera, Clock, Download, Link2, SlidersHorizontal, Sparkles, Sunset } f
 import { useEffect, useRef, useState } from "react";
 import { SITE_CONFIG } from "@/config/site";
 import { useT } from "@/i18n";
-import { buildMemoryHash } from "@/memories/deepLink";
-import { createPostcard, shareOrDownload } from "@/memories/postcard";
 import { useAppStore, type Festival } from "@/state/appStore";
 import { CAMERA_PRESETS, readCurrentCameraPose, type CameraPresetId } from "@/world/cameraPresets";
 
@@ -71,6 +69,7 @@ export function SceneExtras() {
     setSaving(true);
     setNotice(null);
     try {
+      const { createPostcard, shareOrDownload } = await import("@/memories/postcard");
       const result = await createPostcard({
         ward: t.homePinSubtitle,
         date: selectedDate,
@@ -88,6 +87,7 @@ export function SceneExtras() {
 
   const handleCopyViewLink = async () => {
     if (!ready) return;
+    const { buildMemoryHash } = await import("@/memories/deepLink");
     const pose = readCurrentCameraPose();
     const hash = buildMemoryHash({
       ...(pose ? { pose } : {}),

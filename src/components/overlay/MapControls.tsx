@@ -16,7 +16,7 @@ import { useAppStore, type ViewMode } from "@/state/appStore";
 import type { DetailTier } from "@/world/enrichment/schema";
 import { useT } from "@/i18n";
 import { sendLifeCommand } from "@/engine/life/session";
-import { RealStreetControl } from "./RealStreetControl";
+import { HomeRealStreetButton } from "./HomeRealStreetButton";
 
 const modes: { id: ViewMode; Icon: typeof Box }[] = [
   { id: "diorama", Icon: Box },
@@ -151,7 +151,7 @@ export function MapControls() {
         >
           <Layers className="h-5 w-5" />
         </button>
-        <RealStreetControl worldSource="home" />
+        <HomeRealStreetButton />
         <button
           type="button"
           data-testid="sound-toggle"
