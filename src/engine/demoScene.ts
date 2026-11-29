@@ -1086,24 +1086,28 @@ export function createDemoScene(
     }
 
     let flyActive = false;
+    let flyStepped = false;
     if (flyAnim) {
       const progress = Math.min(1, Math.max(0, (now - flyAnim.startedAt) / flyAnim.durationMs));
       const eased = 1 - Math.pow(1 - progress, 3);
       applyPoseImmediate(interpolateCameraPose(flyAnim.from, flyAnim.to, eased));
+      flyStepped = true;
       if (progress >= 1) flyAnim = null;
       else flyActive = true;
     }
 
     const controlsChanged = controls.enabled ? updateControls() : false;
-    if (
+    const needsContinuation =
       flyActive ||
       controlsChanged ||
       atmosphere.rainVisible ||
       atmosphere.transitionActive ||
       lifeFrameRequested ||
-      lifeActive()
-    ) {
+      lifeActive();
+    if (flyStepped || needsContinuation) {
       render(true);
+    }
+    if (needsContinuation) {
       scheduleFrame();
     }
   }

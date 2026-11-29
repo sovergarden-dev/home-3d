@@ -533,6 +533,7 @@ describe("private-world default and reset camera frame", () => {
       expect(idsInWorld.has(id)).toBe(true);
     }
 
+    const instancedDisposeSpy = vi.spyOn(THREE.InstancedMesh.prototype, "dispose");
     const disposables: { dispose: () => void }[] = [];
     const bundle = createFocalStreetscape(HOME_NEIGHBORHOOD, disposables);
     expect(bundle).not.toBeNull();
@@ -548,6 +549,8 @@ describe("private-world default and reset camera frame", () => {
     expect(bundle!.group.visible).toBe(true);
 
     for (const d of disposables) d.dispose();
+    expect(instancedDisposeSpy).toHaveBeenCalledTimes(3);
+    instancedDisposeSpy.mockRestore();
   });
 
   it("supports time scrubbing, camera fly-to presets, and shareable deep links in SceneExtras", async () => {
@@ -594,18 +597,65 @@ describe("private-world default and reset camera frame", () => {
       mode: "diorama",
       zoom: 19,
     }));
-    useAppStore.setState({ sceneStatus: "ready" });
-    render(<HomeRealStreetButton />);
+    const popupDoc = document.implementation.createHTMLDocument("popup");
+    const linkClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+    const openSpy = vi.spyOn(window, "open").mockImplementation(
+      () =>
+        ({
+          closed: false,
+          opener: window,
+          document: popupDoc,
+          close: vi.fn(),
+        }) as unknown as Window,
+    );
+    try {
+      useAppStore.setState({ sceneStatus: "ready" });
+      render(<HomeRealStreetButton />);
 
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Phố thật" }));
-      await vi.dynamicImportSettled();
-    });
-    expect(await screen.findByTestId("real-street-preview")).toHaveTextContent(/10\.752\d+/);
-    fireEvent.click(screen.getByRole("button", { name: "Vệ tinh" }));
-    expect(screen.getByRole("button", { name: "Vệ tinh" })).toHaveAttribute("aria-pressed", "true");
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    bindRealStreetView(null);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Phố thật" }));
+        await vi.dynamicImportSettled();
+      });
+      expect(await screen.findByTestId("real-street-preview")).toHaveTextContent(/10\.752\d+/);
+      const satelliteBtn = screen.getByRole("button", { name: "Vệ tinh" });
+      fireEvent.click(satelliteBtn);
+      expect(satelliteBtn).toHaveAttribute("aria-pressed", "true");
+
+      const firstBtn = screen.getByRole("button", { name: "Street View" });
+      const confirmBtn = screen.getByRole("button", { name: "Mở Google" });
+      confirmBtn.focus();
+      fireEvent.keyDown(window, { key: "Tab" });
+      expect(document.activeElement).toBe(firstBtn);
+      fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(confirmBtn);
+
+      fireEvent.click(confirmBtn);
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      expect(linkClickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Phố thật" }));
+        await vi.dynamicImportSettled();
+      });
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Phố thật" }));
+        await vi.dynamicImportSettled();
+      });
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+      act(() => {
+        useAppStore.setState({ sceneStatus: "loading" });
+      });
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    } finally {
+      openSpy.mockRestore();
+      linkClickSpy.mockRestore();
+      bindRealStreetView(null);
+    }
   });
 });
