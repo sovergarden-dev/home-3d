@@ -1,17 +1,23 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Building2 } from "lucide-react";
+import type { GeodeticPoint } from "@/geo/enu";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/state/appStore";
 import { buildGoogleMapsUrl, resolveRealStreetView } from "@/geo/realStreet";
 import { openRealStreetWindow, readRealStreetView } from "@/engine/view/externalMapView";
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function HomeRealStreetButton() {
   const t = useT();
   const titleId = useId();
   const descId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const originRef = useRef<GeodeticPoint | null>(null);
   const ready = useAppStore((state) => state.sceneStatus === "ready");
   const [preview, setPreview] = useState<ReturnType<typeof resolveRealStreetView> | null>(null);
   const [kind, setKind] = useState<"streetview" | "satellite">("streetview");
@@ -24,12 +30,40 @@ export function HomeRealStreetButton() {
   };
 
   useEffect(() => {
+    if (!ready && preview) {
+      setPreview(null);
+      setError(false);
+    }
+  }, [ready, preview]);
+
+  useEffect(() => {
     if (!preview) return;
     cancelRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
         close();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const focusables = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement as HTMLElement | null;
+      if (event.shiftKey) {
+        if (active === first || !dialog.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -42,6 +76,7 @@ export function HomeRealStreetButton() {
     try {
       const { default: homeGeoreference } =
         await import("@/world/data/homeNeighborhood.georef.json");
+      originRef.current = homeGeoreference.origin;
       const next = resolveRealStreetView(view, homeGeoreference.origin);
       if (!next) return;
       setKind("streetview");
@@ -52,26 +87,21 @@ export function HomeRealStreetButton() {
     }
   };
 
-  const confirm = async () => {
+  const confirm = () => {
     const view = readRealStreetView();
-    if (!preview || !ready || !view) {
+    const origin = originRef.current;
+    if (!preview || !ready || !view || !origin) {
       close();
       return;
     }
-    try {
-      const { default: homeGeoreference } =
-        await import("@/world/data/homeNeighborhood.georef.json");
-      const resolved = resolveRealStreetView(view, homeGeoreference.origin);
-      if (!resolved) {
-        setError(true);
-        return;
-      }
-      const url = buildGoogleMapsUrl(kind, resolved);
-      if (openRealStreetWindow(url)) close();
-      else setError(true);
-    } catch {
+    const resolved = resolveRealStreetView(view, origin);
+    if (!resolved) {
       setError(true);
+      return;
     }
+    const url = buildGoogleMapsUrl(kind, resolved);
+    if (openRealStreetWindow(url)) close();
+    else setError(true);
   };
 
   return (
@@ -94,6 +124,7 @@ export function HomeRealStreetButton() {
             onClick={close}
           >
             <div
+              ref={dialogRef}
               role="dialog"
               aria-modal="true"
               aria-labelledby={titleId}

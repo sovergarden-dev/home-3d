@@ -248,7 +248,7 @@ function buildLanternInstancedMesh(
   );
   mesh.boundingBox = bounds;
   mesh.boundingSphere = bounds.getBoundingSphere(new THREE.Sphere());
-  disposables.push(geo, material);
+  disposables.push(geo, material, mesh);
   return { mesh, material };
 }
 
@@ -374,7 +374,7 @@ function buildLensInstancedMesh(items: readonly LensItem[], disposables: Disposa
   );
   mesh.boundingBox = bounds;
   mesh.boundingSphere = bounds.getBoundingSphere(new THREE.Sphere());
-  disposables.push(geo, material);
+  disposables.push(geo, material, mesh);
   return mesh;
 }
 
@@ -967,7 +967,7 @@ export function createFocalStreetscape(
   if (streetSignTex) {
     const signBoardMat = new THREE.MeshLambertMaterial({
       map: streetSignTex,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
     });
     disposables.push(signBoardMat);
     const cropPlaneV = (geo: THREE.PlaneGeometry, vMin: number, vMax: number) => {
@@ -980,24 +980,42 @@ export function createFocalStreetscape(
       }
       return geo;
     };
-    const cvlGeo = cropPlaneV(new THREE.PlaneGeometry(1.15, 0.36), 0.5, 1.0);
-    const cvlMesh = new THREE.Mesh(cvlGeo, signBoardMat);
-    cvlMesh.name = "focal-streetscape:sign-chau-van-liem";
-    cvlMesh.position.set(-2.3, 3.15, 4.2);
-    cvlMesh.rotation.y = Math.PI * 0.5;
-    cvlMesh.raycast = () => {};
-    cvlMesh.userData["nonPickable"] = true;
-
-    const thdGeo = cropPlaneV(new THREE.PlaneGeometry(1.15, 0.36), 0.0, 0.5);
-    const thdMesh = new THREE.Mesh(thdGeo, signBoardMat);
-    thdMesh.name = "focal-streetscape:sign-tran-hung-dao";
-    thdMesh.position.set(1.4, 3.15, 14.1);
-    thdMesh.rotation.y = 0;
-    thdMesh.raycast = () => {};
-    thdMesh.userData["nonPickable"] = true;
-
-    disposables.push(cvlGeo, thdGeo);
-    group.add(cvlMesh, thdMesh);
+    const addDoubleFaceSign = (
+      name: string,
+      x: number,
+      y: number,
+      z: number,
+      yawFront: number,
+      vMin: number,
+      vMax: number,
+    ) => {
+      const geo = cropPlaneV(new THREE.PlaneGeometry(1.15, 0.36), vMin, vMax);
+      disposables.push(geo);
+      const nx = Math.sin(yawFront) * 0.015;
+      const nz = Math.cos(yawFront) * 0.015;
+      for (const [suffix, signOffset, yaw] of [
+        ["", 1, yawFront],
+        ["-back", -1, yawFront + Math.PI],
+      ] as const) {
+        const mesh = new THREE.Mesh(geo, signBoardMat);
+        mesh.name = `${name}${suffix}`;
+        mesh.position.set(x + nx * signOffset, y, z + nz * signOffset);
+        mesh.rotation.y = yaw;
+        mesh.raycast = () => {};
+        mesh.userData["nonPickable"] = true;
+        group.add(mesh);
+      }
+    };
+    addDoubleFaceSign(
+      "focal-streetscape:sign-chau-van-liem",
+      -2.3,
+      3.15,
+      4.2,
+      Math.PI * 0.5,
+      0.5,
+      1.0,
+    );
+    addDoubleFaceSign("focal-streetscape:sign-tran-hung-dao", 1.4, 3.15, 14.1, 0, 0.0, 0.5);
   }
 
   // Planted median strip along South Châu Văn Liêm (strictly South of z = 44.5 to clear junction & alley link)
@@ -1039,9 +1057,14 @@ export function createFocalStreetscape(
   const detailMaterial = new THREE.MeshLambertMaterial();
   disposables.push(unitBox, detailMaterial);
   if (details.length > 0) {
-    group.add(
-      buildDetailInstancedMesh("focal-streetscape:details", unitBox, detailMaterial, details),
+    const detailMesh = buildDetailInstancedMesh(
+      "focal-streetscape:details",
+      unitBox,
+      detailMaterial,
+      details,
     );
+    disposables.push(detailMesh);
+    group.add(detailMesh);
   }
 
   let lanternMaterial: THREE.MeshLambertMaterial | null = null;
