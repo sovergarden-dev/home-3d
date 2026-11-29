@@ -22,7 +22,9 @@ vi.mock("@tanstack/react-router", () => ({
 import * as THREE from "three";
 import { Dock } from "@/components/overlay/Dock";
 import { FeatureInspectorCard } from "@/components/overlay/FeatureInspectorCard";
+import { HomeRealStreetButton } from "@/components/overlay/HomeRealStreetButton";
 import { SceneExtras } from "@/components/overlay/SceneExtras";
+import { bindRealStreetView } from "@/engine/view/externalMapView";
 import { useSceneShortcuts } from "@/components/overlay/useSceneShortcuts";
 import { createAtmosphereLayer } from "@/engine/atmosphere";
 import {
@@ -578,9 +580,32 @@ describe("private-world default and reset camera frame", () => {
     fireEvent.click(screen.getByTestId("scene-extras-toggle"));
     await act(async () => {
       fireEvent.click(screen.getByTestId("copy-view-link-btn"));
+      await vi.dynamicImportSettled();
     });
     expect(window.location.hash).toMatch(/^#v=1&/);
     expect(clipboardSpy).toHaveBeenCalledTimes(1);
     window.history.replaceState(null, "", "#");
+  });
+
+  it("opens lightweight HomeRealStreetButton confirmation without Radix or privateWorldSession", async () => {
+    bindRealStreetView(() => ({
+      target: { x: 0, y: 0, z: 0 },
+      direction: { x: 1, y: 0, z: 0 },
+      mode: "diorama",
+      zoom: 19,
+    }));
+    useAppStore.setState({ sceneStatus: "ready" });
+    render(<HomeRealStreetButton />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Phố thật" }));
+      await vi.dynamicImportSettled();
+    });
+    expect(await screen.findByTestId("real-street-preview")).toHaveTextContent(/10\.752\d+/);
+    fireEvent.click(screen.getByRole("button", { name: "Vệ tinh" }));
+    expect(screen.getByRole("button", { name: "Vệ tinh" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    bindRealStreetView(null);
   });
 });

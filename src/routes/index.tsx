@@ -6,14 +6,13 @@ import { TopInfo } from "@/components/overlay/TopInfo";
 import { TopActions } from "@/components/overlay/TopActions";
 import { MapControls } from "@/components/overlay/MapControls";
 import { FeatureInspectorCard } from "@/components/overlay/FeatureInspectorCard";
-import { PovControls } from "@/components/overlay/LifeControls";
+import { PovOverlay } from "@/components/overlay/PovOverlay";
 import { SceneExtras } from "@/components/overlay/SceneExtras";
 import { ScaleBar } from "@/components/overlay/ScaleBar";
 import { Dock } from "@/components/overlay/Dock";
 import { Splash } from "@/components/overlay/Splash";
 import { useClock } from "@/components/overlay/useClock";
 import { useSceneShortcuts } from "@/components/overlay/useSceneShortcuts";
-import { parseMemoryHash } from "@/memories/deepLink";
 import { useAppStore } from "@/state/appStore";
 
 export const Route = createFileRoute("/")({
@@ -99,16 +98,23 @@ function Home() {
   useEffect(() => {
     const hash = window.location.hash;
     if (!hash.startsWith("#v=")) return;
-    const parsed = parseMemoryHash(hash);
-    if (!parsed.valid || !parsed.state) return;
-    const store = useAppStore.getState();
-    if (parsed.state.time !== undefined) {
-      store.setRealTimeEnabled(false);
-      store.setTimeOfDayMinutes(parsed.state.time);
-    }
-    if (parsed.state.pose) {
-      store.flyToCamera({ ...parsed.state.pose, immediate: true });
-    }
+    let cancelled = false;
+    void import("@/memories/deepLink").then(({ parseMemoryHash }) => {
+      if (cancelled) return;
+      const parsed = parseMemoryHash(hash);
+      if (!parsed.valid || !parsed.state) return;
+      const store = useAppStore.getState();
+      if (parsed.state.time !== undefined) {
+        store.setRealTimeEnabled(false);
+        store.setTimeOfDayMinutes(parsed.state.time);
+      }
+      if (parsed.state.pose) {
+        store.flyToCamera({ ...parsed.state.pose, immediate: true });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -163,7 +169,7 @@ function Home() {
 
           <ScaleBar />
           <FeatureInspectorCard />
-          <PovControls worldSource="home" />
+          <PovOverlay isSynthetic={false} />
 
           {/* Right vertical camera controls (Diorama, Mặt bằng, Đi bộ, Ngồi sau xe ôm, zoom, reset, compass) */}
           <div className="h6-map-controls-anchor absolute right-[max(1rem,env(safe-area-inset-right))] top-1/2 z-30 -translate-y-1/2">
