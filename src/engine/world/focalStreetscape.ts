@@ -8,6 +8,16 @@ export const HANDCRAFTED_FOCAL_BUILDING_IDS = new Set([
   "building-focal-north-orange",
   "building-focal-north-awning",
   "building-focal-corner-se-teal",
+  "building-focal-corner-se-red",
+  "building-focal-corner-sw",
+  "building-focal-corner-nw",
+  "building-focal-south-838e6ff5",
+  "building-focal-south-2ce8d238",
+  "building-focal-north-66871f17",
+  "building-focal-north-d017af94",
+  "building-focal-north-0c10a948",
+  "building-focal-east-a093f2f1",
+  "building-focal-east-c10f630e",
 ]);
 
 type Disposable = { dispose: () => void };
@@ -277,6 +287,228 @@ function addZebraCrosswalk(
   }
 }
 
+interface LensItem {
+  x: number;
+  y: number;
+  z: number;
+  color: string;
+}
+
+interface ShophouseStyle {
+  shopColor: string;
+  fasciaColor: string;
+  windowColor: string;
+  ledgeColor: string;
+  parapetColor?: string;
+  floors: number;
+}
+
+function createSignCanvasTexture(
+  width: number,
+  height: number,
+  draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void,
+  disposables: Disposable[],
+): THREE.CanvasTexture | null {
+  if (
+    typeof document === "undefined" ||
+    (typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent))
+  ) {
+    return null;
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  draw(ctx, width, height);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 4;
+  texture.needsUpdate = true;
+  disposables.push(texture);
+  return texture;
+}
+
+function buildLensInstancedMesh(items: readonly LensItem[], disposables: Disposable[]) {
+  const geo = new THREE.SphereGeometry(0.11, 6, 4);
+  const material = new THREE.MeshBasicMaterial({ color: "#ffffff" });
+  const mesh = new THREE.InstancedMesh(geo, material, items.length);
+  mesh.name = "focal-streetscape:signal-lenses";
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.raycast = () => {};
+  mesh.userData["nonPickable"] = true;
+
+  const dummy = new THREE.Object3D();
+  const colorCache = new Map<string, THREE.Color>();
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    dummy.position.set(item.x, item.y, item.z);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+    let color = colorCache.get(item.color);
+    if (!color) {
+      color = new THREE.Color(item.color);
+      colorCache.set(item.color, color);
+    }
+    mesh.setColorAt(i, color);
+    minX = Math.min(minX, item.x - 0.2);
+    maxX = Math.max(maxX, item.x + 0.2);
+    minY = Math.min(minY, item.y - 0.2);
+    maxY = Math.max(maxY, item.y + 0.2);
+    minZ = Math.min(minZ, item.z - 0.2);
+    maxZ = Math.max(maxZ, item.z + 0.2);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  const bounds = new THREE.Box3(
+    new THREE.Vector3(minX, minY, minZ),
+    new THREE.Vector3(maxX, maxY, maxZ),
+  );
+  mesh.boundingBox = bounds;
+  mesh.boundingSphere = bounds.getBoundingSphere(new THREE.Sphere());
+  disposables.push(geo, material);
+  return mesh;
+}
+
+function pushCurbMotorbike(
+  details: DetailBox[],
+  face: FaceFrame,
+  along: number,
+  outDist: number,
+  bodyColor: string,
+  angleOffset = 0.35,
+) {
+  const cx = face.midX + face.ex * along + face.nx * outDist;
+  const cz = face.midZ + face.ez * along + face.nz * outDist;
+  const yaw = face.yaw + angleOffset;
+  const dirX = Math.cos(yaw);
+  const dirZ = -Math.sin(yaw);
+  details.push(
+    {
+      x: cx - dirX * 0.52,
+      y: 0.25,
+      z: cz - dirZ * 0.52,
+      sx: 0.44,
+      sy: 0.44,
+      sz: 0.14,
+      yaw,
+      color: "#1d2226",
+    },
+    {
+      x: cx + dirX * 0.52,
+      y: 0.25,
+      z: cz + dirZ * 0.52,
+      sx: 0.44,
+      sy: 0.44,
+      sz: 0.14,
+      yaw,
+      color: "#1d2226",
+    },
+    { x: cx, y: 0.52, z: cz, sx: 1.16, sy: 0.34, sz: 0.36, yaw, color: bodyColor },
+    {
+      x: cx - dirX * 0.14,
+      y: 0.71,
+      z: cz - dirZ * 0.14,
+      sx: 0.62,
+      sy: 0.11,
+      sz: 0.28,
+      yaw,
+      color: "#232528",
+    },
+    {
+      x: cx + dirX * 0.38,
+      y: 0.94,
+      z: cz + dirZ * 0.38,
+      sx: 0.16,
+      sy: 0.24,
+      sz: 0.64,
+      yaw,
+      color: "#c2c9cf",
+    },
+  );
+}
+
+function addMultiStoryShophouse(
+  details: DetailBox[],
+  geometry: SurfaceGeometry,
+  dirs: ReadonlyArray<readonly [number, number]>,
+  style: ShophouseStyle,
+) {
+  for (const [tx, tz] of dirs) {
+    const face = resolveOutwardFace(geometry, tx, tz);
+    if (!face) continue;
+    const span = Math.max(2.6, face.length * 0.86);
+    const cols = Math.max(1, Math.floor(face.length / 2.6));
+    const step = span / cols;
+    // Ground-floor shopfront & awning fascia
+    pushFaceBox(details, face, 0, 1.38, 0.01, 0.09, span * 0.92, 2.65, style.shopColor);
+    pushFaceBox(details, face, 0, 2.94, 0.02, 0.44, span * 0.96, 0.28, style.fasciaColor);
+    // Upper window bays + sunshade ledges
+    for (let floor = 1; floor < style.floors; floor += 1) {
+      const y = 3.6 + (floor - 1) * 3.05 + 0.72;
+      pushFaceBox(details, face, 0, y + 0.86, 0.02, 0.26, span * 0.92, 0.12, style.ledgeColor);
+      for (let c = 0; c < cols; c += 1) {
+        const along = -span * 0.5 + (c + 0.5) * step;
+        pushFaceBox(details, face, along, y, 0.01, 0.08, step * 0.54, 1.48, style.windowColor);
+      }
+    }
+    if (style.parapetColor) {
+      const topY = style.floors * 3.25 + 0.15;
+      pushFaceBox(details, face, 0, topY, 0.01, 0.16, span * 1.02, 0.24, style.parapetColor);
+    }
+  }
+}
+
+function addTrafficSignalPole(
+  details: DetailBox[],
+  lenses: LensItem[],
+  x: number,
+  z: number,
+  armDirX: number,
+  armDirZ: number,
+) {
+  const len = Math.hypot(armDirX, armDirZ) || 1;
+  const ax = armDirX / len;
+  const az = armDirZ / len;
+  const yaw = -Math.atan2(az, ax);
+  // Concrete plinth + upright mast + cantilevered cross arm
+  details.push(
+    { x, y: 0.22, z, sx: 0.42, sy: 0.44, sz: 0.42, yaw: 0, color: "#a6adb2" },
+    { x, y: 2.85, z, sx: 0.16, sy: 5.5, sz: 0.16, yaw: 0, color: "#4c545b" },
+    {
+      x: x + ax * 1.45,
+      y: 5.45,
+      z: z + az * 1.45,
+      sx: 2.95,
+      sy: 0.14,
+      sz: 0.14,
+      yaw,
+      color: "#4c545b",
+    },
+  );
+  // Signal housing hung midway along arm, with lenses protruding on both opposing faces
+  const hx = x + ax * 1.9;
+  const hz = z + az * 1.9;
+  const px = -az;
+  const pz = ax;
+  details.push({ x: hx, y: 5.05, z: hz, sx: 0.34, sy: 0.92, sz: 0.34, yaw, color: "#1c2126" });
+  const lensColors = ["#ff473a", "#ffb732", "#37e06d"] as const;
+  for (let i = 0; i < 3; i += 1) {
+    const ly = 5.32 - i * 0.27;
+    const color = lensColors[i]!;
+    lenses.push({ x: hx + px * 0.165, y: ly, z: hz + pz * 0.165, color });
+    lenses.push({ x: hx - px * 0.165, y: ly, z: hz - pz * 0.165, color });
+  }
+}
+
 export function createFocalStreetscape(
   world: WorldData,
   disposables: Disposable[],
@@ -291,6 +523,10 @@ export function createFocalStreetscape(
 
   const details: DetailBox[] = [];
   const lanterns: LanternItem[] = [];
+  const lenses: LensItem[] = [];
+  let signMaterial: THREE.MeshLambertMaterial | null = null;
+  let showroomGlowMat: THREE.MeshBasicMaterial | null = null;
+  let sidewalkGlowMat: THREE.MeshBasicMaterial | null = null;
 
   // 1. 58 Châu Văn Liêm (Cửa hàng Đèn Trang Trí Sang Sáng)
   const homeFrontGeo = home.parts?.[0]?.geometry ?? home.geometry;
@@ -300,11 +536,119 @@ export function createFocalStreetscape(
     pushFaceBox(details, homeFace, 0, 1.35, 0.01, 0.08, w, 2.7, "#1e2625");
     pushFaceBox(details, homeFace, 0, 3.22, 0.02, 0.24, w * 1.02, 0.68, "#297485");
     pushFaceBox(details, homeFace, 0, 3.55, 0.02, 0.27, w * 1.03, 0.08, "#eef2f4");
-    // Tall rooftop advertising board ("SANG SÁNG")
+    // Tall rooftop advertising board ("SANG SÁNG") + fallback stripes
     pushFaceBox(details, homeFace, 0, 5.55, 0.03, 0.22, w * 0.96, 3.7, "#edf1f4");
     pushFaceBox(details, homeFace, 0, 6.25, 0.21, 0.28, w * 0.84, 0.62, "#c95342");
     pushFaceBox(details, homeFace, 0, 5.15, 0.21, 0.27, w * 0.86, 0.34, "#2f5f91");
     pushFaceBox(details, homeFace, 0, 4.45, 0.21, 0.27, w * 0.78, 0.28, "#2f5f91");
+
+    const faceYaw = Math.atan2(homeFace.nx, homeFace.nz);
+    const signTex = createSignCanvasTexture(
+      256,
+      256,
+      (ctx, cw, ch) => {
+        ctx.fillStyle = "#eef3f6";
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.strokeStyle = "#243d4d";
+        ctx.lineWidth = 8;
+        ctx.strokeRect(6, 6, cw - 12, ch - 12);
+
+        ctx.fillStyle = "#297485";
+        ctx.fillRect(14, 14, cw - 28, 34);
+        ctx.fillStyle = "#ffffff";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = "bold 19px sans-serif";
+        ctx.fillText("CHUYÊN SỈ & LẺ", cw * 0.5, 31);
+
+        ctx.fillStyle = "#c94032";
+        ctx.font = "bold 40px sans-serif";
+        ctx.fillText("SANG SÁNG", cw * 0.5, 92);
+
+        ctx.fillStyle = "#205082";
+        ctx.font = "bold 24px sans-serif";
+        ctx.fillText("ĐÈN TRANG TRÍ", cw * 0.5, 138);
+        ctx.fillStyle = "#29699e";
+        ctx.font = "bold 18px sans-serif";
+        ctx.fillText("ĐÈN LED · QUẠT TRẦN", cw * 0.5, 174);
+
+        ctx.fillStyle = "#243d4d";
+        ctx.fillRect(20, 202, cw - 40, 36);
+        ctx.fillStyle = "#fff6de";
+        ctx.font = "bold 18px sans-serif";
+        ctx.fillText("58 CHÂU VĂN LIÊM", cw * 0.5, 220);
+      },
+      disposables,
+    );
+    if (signTex) {
+      const signGeo = new THREE.PlaneGeometry(w * 0.94, 3.55);
+      signMaterial = new THREE.MeshLambertMaterial({
+        map: signTex,
+        emissive: "#ffe9c6",
+        emissiveMap: signTex,
+        emissiveIntensity: 0.16,
+      });
+      const signMesh = new THREE.Mesh(signGeo, signMaterial);
+      signMesh.name = "focal-streetscape:sang-sang-sign";
+      signMesh.position.set(
+        homeFace.midX + homeFace.nx * 0.295,
+        5.55,
+        homeFace.midZ + homeFace.nz * 0.295,
+      );
+      signMesh.rotation.y = faceYaw;
+      signMesh.raycast = () => {};
+      signMesh.userData["nonPickable"] = true;
+      disposables.push(signGeo, signMaterial);
+      group.add(signMesh);
+    }
+
+    // Recessed showroom warm window glow + sidewalk spill at 58
+    const glowGeo = new THREE.PlaneGeometry(w * 0.86, 2.3);
+    showroomGlowMat = new THREE.MeshBasicMaterial({
+      color: "#ffd89b",
+      transparent: true,
+      opacity: 0.24,
+      depthWrite: false,
+    });
+    const glowMesh = new THREE.Mesh(glowGeo, showroomGlowMat);
+    glowMesh.name = "focal-streetscape:home-showroom-glow";
+    glowMesh.position.set(
+      homeFace.midX + homeFace.nx * 0.095,
+      1.35,
+      homeFace.midZ + homeFace.nz * 0.095,
+    );
+    glowMesh.rotation.y = faceYaw;
+    glowMesh.raycast = () => {};
+    glowMesh.userData["nonPickable"] = true;
+    disposables.push(glowGeo, showroomGlowMat);
+    group.add(glowMesh);
+
+    const spillGeo = new THREE.PlaneGeometry(w * 0.92, 1.9);
+    sidewalkGlowMat = new THREE.MeshBasicMaterial({
+      color: "#ffcc7a",
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+    const spillMesh = new THREE.Mesh(spillGeo, sidewalkGlowMat);
+    spillMesh.name = "focal-streetscape:home-sidewalk-spill";
+    spillMesh.position.set(
+      homeFace.midX + homeFace.nx * 1.05,
+      0.045,
+      homeFace.midZ + homeFace.nz * 1.05,
+    );
+    spillMesh.rotation.order = "YXZ";
+    spillMesh.rotation.y = faceYaw;
+    spillMesh.rotation.x = -Math.PI / 2;
+    spillMesh.raycast = () => {};
+    spillMesh.userData["nonPickable"] = true;
+    disposables.push(spillGeo, sidewalkGlowMat);
+    group.add(spillMesh);
+
+    // Parked motorbikes on the sidewalk curb outside 58
+    pushCurbMotorbike(details, homeFace, -0.95, 1.15, "#b83a2d", 0.32);
+    pushCurbMotorbike(details, homeFace, 1.05, 1.15, "#2c5b84", 0.22);
+
     for (let i = 0; i < 6; i += 1) {
       const along = -w * 0.36 + (i * w * 0.72) / 5;
       const out = i % 2 === 0 ? 0.38 : 0.28;
@@ -357,6 +701,7 @@ export function createFocalStreetscape(
       pushFaceBox(details, face, 0, 1.32, 0.01, 0.08, w * 0.92, 2.52, "#4f8f74");
       pushFaceBox(details, face, 0, 2.95, 0.02, 0.62, w * 1.02, 0.56, "#de682a");
       pushFaceBox(details, face, 0, 4.75, 0.01, 0.14, w * 0.85, 1.25, "#676c63");
+      pushCurbMotorbike(details, face, 0.85, 1.15, "#474e54", -0.25);
       const [rx, rz] = surfaceCentroid(orangeGeo);
       details.push({ x: rx, y: 6.75, z: rz, sx: 1.5, sy: 0.72, sz: 1.6, yaw: 0, color: "#4a7748" });
       for (let i = 0; i < 4; i += 1) {
@@ -388,6 +733,7 @@ export function createFocalStreetscape(
       const step = w / stripCount;
       pushFaceBox(details, face, 0, 1.25, 0.01, 0.08, w * 0.92, 2.4, "#252927");
       pushFaceBox(details, face, 0, 3.25, 0.01, 0.14, w * 0.96, 0.72, "#8f6142");
+      pushCurbMotorbike(details, face, -1.6, 0.85, "#2d614e", 0.28);
       for (let i = 0; i < stripCount; i += 1) {
         const along = -w * 0.5 + (i + 0.5) * step;
         pushFaceBox(
@@ -441,6 +787,219 @@ export function createFocalStreetscape(
     }
   }
 
+  // 6–15. Remaining focal perimeter shophouses and corner blocks
+  const shophouseSpecs: ReadonlyArray<
+    readonly [string, ReadonlyArray<readonly [number, number]>, ShophouseStyle]
+  > = [
+    [
+      "building-focal-corner-se-red",
+      [
+        [0, -1],
+        [-1, 0],
+      ],
+      {
+        shopColor: "#5c2820",
+        fasciaColor: "#d99d7a",
+        windowColor: "#263840",
+        ledgeColor: "#e8dfd3",
+        parapetColor: "#b85741",
+        floors: 4,
+      },
+    ],
+    [
+      "building-focal-corner-sw",
+      [
+        [1, 0],
+        [0, -1],
+      ],
+      {
+        shopColor: "#2b4a52",
+        fasciaColor: "#7b614e",
+        windowColor: "#2d3d45",
+        ledgeColor: "#ebe3d5",
+        parapetColor: "#c9b8a1",
+        floors: 4,
+      },
+    ],
+    [
+      "building-focal-corner-nw",
+      [
+        [1, 0],
+        [0, 1],
+      ],
+      {
+        shopColor: "#232c33",
+        fasciaColor: "#6e7b85",
+        windowColor: "#2b3c48",
+        ledgeColor: "#d4dce2",
+        parapetColor: "#c2cbd2",
+        floors: 4,
+      },
+    ],
+    [
+      "building-focal-south-838e6ff5",
+      [[0, 1]],
+      {
+        shopColor: "#2f6b58",
+        fasciaColor: "#c78f52",
+        windowColor: "#293940",
+        ledgeColor: "#e6dccd",
+        floors: 3,
+      },
+    ],
+    [
+      "building-focal-south-2ce8d238",
+      [
+        [0, 1],
+        [-1, 0],
+      ],
+      {
+        shopColor: "#4a3225",
+        fasciaColor: "#c95c38",
+        windowColor: "#2a3942",
+        ledgeColor: "#e2d6c5",
+        floors: 3,
+      },
+    ],
+    [
+      "building-focal-north-66871f17",
+      [[-1, 0]],
+      {
+        shopColor: "#2c5178",
+        fasciaColor: "#9c6e4b",
+        windowColor: "#2b3b44",
+        ledgeColor: "#dfd4c2",
+        floors: 3,
+      },
+    ],
+    [
+      "building-focal-north-d017af94",
+      [[-1, 0]],
+      {
+        shopColor: "#266057",
+        fasciaColor: "#cf8d40",
+        windowColor: "#2a3a42",
+        ledgeColor: "#e4dac9",
+        floors: 3,
+      },
+    ],
+    [
+      "building-focal-north-0c10a948",
+      [
+        [-1, 0],
+        [0, 1],
+      ],
+      {
+        shopColor: "#2d3a46",
+        fasciaColor: "#b3543b",
+        windowColor: "#263540",
+        ledgeColor: "#d6dde3",
+        floors: 3,
+      },
+    ],
+    [
+      "building-focal-east-a093f2f1",
+      [
+        [0, -1],
+        [0, 1],
+      ],
+      {
+        shopColor: "#5a4232",
+        fasciaColor: "#8b7a68",
+        windowColor: "#2f3d44",
+        ledgeColor: "#e3dacb",
+        floors: 2,
+      },
+    ],
+    [
+      "building-focal-east-c10f630e",
+      [
+        [-1, 0],
+        [1, 0],
+      ],
+      {
+        shopColor: "#36463a",
+        fasciaColor: "#7f6f5c",
+        windowColor: "#2b3a40",
+        ledgeColor: "#e1d7c6",
+        floors: 2,
+      },
+    ],
+  ];
+  for (const [id, dirs, style] of shophouseSpecs) {
+    const b = byId.get(id);
+    if (!b) continue;
+    addMultiStoryShophouse(details, b.parts?.[0]?.geometry ?? b.geometry, dirs, style);
+  }
+
+  // 4 sidewalk-safe traffic signal poles at Châu Văn Liêm × Trần Hưng Đạo corners
+  addTrafficSignalPole(details, lenses, -2.1, 14.1, 0, 1);
+  addTrafficSignalPole(details, lenses, 0.6, 24.4, 0, -1);
+  addTrafficSignalPole(details, lenses, -33.4, 14.2, 1, 0);
+  addTrafficSignalPole(details, lenses, -31.8, 25.0, 0, -1);
+
+  // 2 blue-white Vietnamese street-name signs on sidewalks near the intersection
+  details.push(
+    { x: -2.3, y: 1.55, z: 4.2, sx: 0.08, sy: 3.1, sz: 0.08, yaw: 0, color: "#606a72" },
+    { x: 1.4, y: 1.55, z: 14.1, sx: 0.08, sy: 3.1, sz: 0.08, yaw: 0, color: "#606a72" },
+  );
+  const streetSignTex = createSignCanvasTexture(
+    256,
+    128,
+    (ctx, cw, ch) => {
+      const drawBlade = (y0: number, label: string) => {
+        ctx.fillStyle = "#184b8c";
+        ctx.fillRect(0, y0, cw, ch * 0.5);
+        ctx.strokeStyle = "#f3f7fa";
+        ctx.lineWidth = 4;
+        ctx.strokeRect(4, y0 + 4, cw - 8, ch * 0.5 - 8);
+        ctx.fillStyle = "#ffffff";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = "bold 20px sans-serif";
+        ctx.fillText(label, cw * 0.5, y0 + ch * 0.25);
+      };
+      drawBlade(0, "Đ. CHÂU VĂN LIÊM");
+      drawBlade(ch * 0.5, "Đ. TRẦN HƯNG ĐẠO");
+    },
+    disposables,
+  );
+  if (streetSignTex) {
+    const signBoardMat = new THREE.MeshLambertMaterial({
+      map: streetSignTex,
+      side: THREE.DoubleSide,
+    });
+    disposables.push(signBoardMat);
+    const cropPlaneV = (geo: THREE.PlaneGeometry, vMin: number, vMax: number) => {
+      const uv = geo.attributes["uv"];
+      if (uv) {
+        for (let i = 0; i < uv.count; i += 1) {
+          uv.setY(i, vMin + (vMax - vMin) * uv.getY(i));
+        }
+        uv.needsUpdate = true;
+      }
+      return geo;
+    };
+    const cvlGeo = cropPlaneV(new THREE.PlaneGeometry(1.15, 0.36), 0.5, 1.0);
+    const cvlMesh = new THREE.Mesh(cvlGeo, signBoardMat);
+    cvlMesh.name = "focal-streetscape:sign-chau-van-liem";
+    cvlMesh.position.set(-2.3, 3.15, 4.2);
+    cvlMesh.rotation.y = Math.PI * 0.5;
+    cvlMesh.raycast = () => {};
+    cvlMesh.userData["nonPickable"] = true;
+
+    const thdGeo = cropPlaneV(new THREE.PlaneGeometry(1.15, 0.36), 0.0, 0.5);
+    const thdMesh = new THREE.Mesh(thdGeo, signBoardMat);
+    thdMesh.name = "focal-streetscape:sign-tran-hung-dao";
+    thdMesh.position.set(1.4, 3.15, 14.1);
+    thdMesh.rotation.y = 0;
+    thdMesh.raycast = () => {};
+    thdMesh.userData["nonPickable"] = true;
+
+    disposables.push(cvlGeo, thdGeo);
+    group.add(cvlMesh, thdMesh);
+  }
+
   // Planted median strip along South Châu Văn Liêm (strictly South of z = 44.5 to clear junction & alley link)
   for (let i = 0; i < 6; i += 1) {
     const z0 = 46 + i * 14.5;
@@ -492,11 +1051,24 @@ export function createFocalStreetscape(
     group.add(built.mesh);
   }
 
+  if (lenses.length > 0) {
+    group.add(buildLensInstancedMesh(lenses, disposables));
+  }
+
   return {
     group,
     setNight(night: boolean) {
       if (lanternMaterial) {
         lanternMaterial.emissiveIntensity = night ? 2.2 : 0.4;
+      }
+      if (signMaterial) {
+        signMaterial.emissiveIntensity = night ? 0.85 : 0.16;
+      }
+      if (showroomGlowMat) {
+        showroomGlowMat.opacity = night ? 0.78 : 0.24;
+      }
+      if (sidewalkGlowMat) {
+        sidewalkGlowMat.opacity = night ? 0.36 : 0;
       }
     },
     setInspecting(inspecting: boolean) {
