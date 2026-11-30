@@ -570,11 +570,11 @@ function createAsphaltGrainTexture(disposables: Disposable[]): THREE.CanvasTextu
     return null;
   }
   const canvas = document.createElement("canvas");
-  canvas.width = 128;
-  canvas.height = 128;
+  canvas.width = 64;
+  canvas.height = 64;
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
-  const image = ctx.createImageData(128, 128);
+  const image = ctx.createImageData(64, 64);
   const data = image.data;
   let seed = 0x41a8e207;
   const nextRand = () => {
@@ -594,7 +594,7 @@ function createAsphaltGrainTexture(disposables: Disposable[]): THREE.CanvasTextu
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.RepeatWrapping;
   texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 4;
+  texture.minFilter = THREE.LinearMipmapNearestFilter;
   texture.needsUpdate = true;
   disposables.push(texture);
   return texture;

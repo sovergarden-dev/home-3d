@@ -181,7 +181,7 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
       }
     }
   }
-  const streakCount = options.tier === "low" ? 900 : options.tier === "high" ? 2800 : 2000;
+  const streakCount = options.tier === "low" ? 750 : options.tier === "high" ? 2400 : 1600;
   const rainBoxSpan = 150;
   const rainBoxHeight = 52;
   let weatherSeed = 0x5a7e19c3;
@@ -275,7 +275,7 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
   );
   puddles.name = "simulation-puddles";
 
-  const rippleCount = options.tier === "low" ? 28 : 52;
+  const rippleCount = options.tier === "low" ? 24 : 44;
   const rippleGeo = geometry(new THREE.PlaneGeometry(1.7, 1.7).rotateX(-Math.PI / 2));
   const ripplePhases = new Float32Array(rippleCount);
   for (let i = 0; i < rippleCount; i++) ripplePhases[i] = nextWeatherRand();
