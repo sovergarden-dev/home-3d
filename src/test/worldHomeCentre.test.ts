@@ -4,6 +4,7 @@ import {
   deriveShadowCameraBounds,
   dioramaFocusSpan,
   homeMarkerElevation,
+  isSoftwareWebGLContext,
   worldCameraCentre,
   worldCameraFrame,
   worldHomeCentre,
@@ -214,5 +215,67 @@ describe("shadow camera bounds", () => {
       expect(maxAbsY).toBeLessThanOrEqual(1);
       expect(maxAbsZ).toBeLessThanOrEqual(1);
     }
+  });
+});
+
+describe("software WebGL context detection", () => {
+  it("detects SwiftShader, llvmpipe, and Basic Render Driver from WebGL renderer strings", () => {
+    const RENDERER = 0x1f01 as const;
+    const UNMASKED = 0x9246 as const;
+    const makeCtx = (
+      rendererName: unknown,
+      unmasked: unknown,
+      debugExtension: { UNMASKED_RENDERER_WEBGL: number } | null = {
+        UNMASKED_RENDERER_WEBGL: UNMASKED,
+      },
+    ) => ({
+      RENDERER,
+      getExtension: (name: string) =>
+        name === "WEBGL_debug_renderer_info" ? (debugExtension as never) : null,
+      getParameter: (pname: number) =>
+        pname === RENDERER ? rendererName : pname === UNMASKED ? unmasked : null,
+    });
+
+    expect(
+      isSoftwareWebGLContext(
+        makeCtx(
+          "WebKit WebGL",
+          "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+        ),
+      ),
+    ).toBe(true);
+    expect(isSoftwareWebGLContext(makeCtx("llvmpipe (LLVM 15.0.7, 256 bits)", null))).toBe(true);
+    expect(isSoftwareWebGLContext(makeCtx("Microsoft Basic Render Driver", null, null))).toBe(true);
+  });
+
+  it("returns false for hardware GPUs and handles missing extension or parameter errors safely", () => {
+    const RENDERER = 0x1f01 as const;
+    const UNMASKED = 0x9246 as const;
+    expect(
+      isSoftwareWebGLContext({
+        RENDERER,
+        getExtension: () => ({ UNMASKED_RENDERER_WEBGL: UNMASKED }) as never,
+        getParameter: (pname: number) =>
+          pname === UNMASKED ? "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11)" : "WebGL 2.0",
+      }),
+    ).toBe(false);
+    expect(
+      isSoftwareWebGLContext({
+        RENDERER,
+        getExtension: () => null,
+        getParameter: () => "Apple M3",
+      }),
+    ).toBe(false);
+    expect(
+      isSoftwareWebGLContext({
+        RENDERER,
+        getExtension: () => {
+          throw new Error("CONTEXT_LOST");
+        },
+        getParameter: () => {
+          throw new Error("CONTEXT_LOST");
+        },
+      }),
+    ).toBe(false);
   });
 });
