@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { resolveTrafficSignalPhase, type TrafficSignalPhase } from "@/engine/life/simulation";
 import { polygonsOf, ringWithoutClosure, signedRingArea, surfaceCentroid } from "@/world/geometry";
 import type { Position2, SurfaceGeometry, WorldData } from "@/world/schema";
 
@@ -48,6 +49,7 @@ export interface FocalStreetscapeBundle {
   group: THREE.Group;
   setNight: (night: boolean) => void;
   setInspecting: (inspecting: boolean) => void;
+  setTrafficSignal: (phase: TrafficSignalPhase) => void;
 }
 
 interface FaceFrame {
@@ -291,6 +293,8 @@ interface LensItem {
   x: number;
   y: number;
   z: number;
+  axis: "ns" | "ew";
+  aspect: "red" | "yellow" | "green";
   color: string;
 }
 
@@ -378,64 +382,6 @@ function buildLensInstancedMesh(items: readonly LensItem[], disposables: Disposa
   return mesh;
 }
 
-function pushCurbMotorbike(
-  details: DetailBox[],
-  face: FaceFrame,
-  along: number,
-  outDist: number,
-  bodyColor: string,
-  angleOffset = 0.35,
-) {
-  const cx = face.midX + face.ex * along + face.nx * outDist;
-  const cz = face.midZ + face.ez * along + face.nz * outDist;
-  const yaw = face.yaw + angleOffset;
-  const dirX = Math.cos(yaw);
-  const dirZ = -Math.sin(yaw);
-  details.push(
-    {
-      x: cx - dirX * 0.52,
-      y: 0.25,
-      z: cz - dirZ * 0.52,
-      sx: 0.44,
-      sy: 0.44,
-      sz: 0.14,
-      yaw,
-      color: "#1d2226",
-    },
-    {
-      x: cx + dirX * 0.52,
-      y: 0.25,
-      z: cz + dirZ * 0.52,
-      sx: 0.44,
-      sy: 0.44,
-      sz: 0.14,
-      yaw,
-      color: "#1d2226",
-    },
-    { x: cx, y: 0.52, z: cz, sx: 1.16, sy: 0.34, sz: 0.36, yaw, color: bodyColor },
-    {
-      x: cx - dirX * 0.14,
-      y: 0.71,
-      z: cz - dirZ * 0.14,
-      sx: 0.62,
-      sy: 0.11,
-      sz: 0.28,
-      yaw,
-      color: "#232528",
-    },
-    {
-      x: cx + dirX * 0.38,
-      y: 0.94,
-      z: cz + dirZ * 0.38,
-      sx: 0.16,
-      sy: 0.24,
-      sz: 0.64,
-      yaw,
-      color: "#c2c9cf",
-    },
-  );
-}
-
 function addMultiStoryShophouse(
   details: DetailBox[],
   geometry: SurfaceGeometry,
@@ -500,12 +446,15 @@ function addTrafficSignalPole(
   const px = -az;
   const pz = ax;
   details.push({ x: hx, y: 5.05, z: hz, sx: 0.34, sy: 0.92, sz: 0.34, yaw, color: "#1c2126" });
+  const axis: "ns" | "ew" = Math.abs(armDirX) >= Math.abs(armDirZ) ? "ns" : "ew";
+  const aspects = ["red", "yellow", "green"] as const;
   const lensColors = ["#ff473a", "#ffb732", "#37e06d"] as const;
   for (let i = 0; i < 3; i += 1) {
     const ly = 5.32 - i * 0.27;
+    const aspect = aspects[i]!;
     const color = lensColors[i]!;
-    lenses.push({ x: hx + px * 0.165, y: ly, z: hz + pz * 0.165, color });
-    lenses.push({ x: hx - px * 0.165, y: ly, z: hz - pz * 0.165, color });
+    lenses.push({ x: hx + px * 0.165, y: ly, z: hz + pz * 0.165, axis, aspect, color });
+    lenses.push({ x: hx - px * 0.165, y: ly, z: hz - pz * 0.165, axis, aspect, color });
   }
 }
 
@@ -645,10 +594,6 @@ export function createFocalStreetscape(
     disposables.push(spillGeo, sidewalkGlowMat);
     group.add(spillMesh);
 
-    // Parked motorbikes on the sidewalk curb outside 58
-    pushCurbMotorbike(details, homeFace, -0.95, 1.15, "#b83a2d", 0.32);
-    pushCurbMotorbike(details, homeFace, 1.05, 1.15, "#2c5b84", 0.22);
-
     for (let i = 0; i < 6; i += 1) {
       const along = -w * 0.36 + (i * w * 0.72) / 5;
       const out = i % 2 === 0 ? 0.38 : 0.28;
@@ -701,7 +646,6 @@ export function createFocalStreetscape(
       pushFaceBox(details, face, 0, 1.32, 0.01, 0.08, w * 0.92, 2.52, "#4f8f74");
       pushFaceBox(details, face, 0, 2.95, 0.02, 0.62, w * 1.02, 0.56, "#de682a");
       pushFaceBox(details, face, 0, 4.75, 0.01, 0.14, w * 0.85, 1.25, "#676c63");
-      pushCurbMotorbike(details, face, 0.85, 1.15, "#474e54", -0.25);
       const [rx, rz] = surfaceCentroid(orangeGeo);
       details.push({ x: rx, y: 6.75, z: rz, sx: 1.5, sy: 0.72, sz: 1.6, yaw: 0, color: "#4a7748" });
       for (let i = 0; i < 4; i += 1) {
@@ -733,7 +677,6 @@ export function createFocalStreetscape(
       const step = w / stripCount;
       pushFaceBox(details, face, 0, 1.25, 0.01, 0.08, w * 0.92, 2.4, "#252927");
       pushFaceBox(details, face, 0, 3.25, 0.01, 0.14, w * 0.96, 0.72, "#8f6142");
-      pushCurbMotorbike(details, face, -1.6, 0.85, "#2d614e", 0.28);
       for (let i = 0; i < stripCount; i += 1) {
         const along = -w * 0.5 + (i + 0.5) * step;
         pushFaceBox(
@@ -934,7 +877,7 @@ export function createFocalStreetscape(
 
   // 4 sidewalk-safe traffic signal poles at Châu Văn Liêm × Trần Hưng Đạo corners
   addTrafficSignalPole(details, lenses, -2.1, 14.1, 0, 1);
-  addTrafficSignalPole(details, lenses, 0.6, 24.4, 0, -1);
+  addTrafficSignalPole(details, lenses, 0.6, 24.4, -1, 0);
   addTrafficSignalPole(details, lenses, -33.4, 14.2, 1, 0);
   addTrafficSignalPole(details, lenses, -31.8, 25.0, 0, -1);
 
@@ -1074,9 +1017,34 @@ export function createFocalStreetscape(
     group.add(built.mesh);
   }
 
+  let lensMesh: THREE.InstancedMesh | null = null;
   if (lenses.length > 0) {
-    group.add(buildLensInstancedMesh(lenses, disposables));
+    lensMesh = buildLensInstancedMesh(lenses, disposables);
+    group.add(lensMesh);
   }
+
+  let lastSignalPhaseIndex = -1;
+  const activeLensColor = {
+    red: new THREE.Color("#ff3b30"),
+    yellow: new THREE.Color("#ffca28"),
+    green: new THREE.Color("#2ee66b"),
+  } as const;
+  const dimLensColor = {
+    red: new THREE.Color("#2d1616"),
+    yellow: new THREE.Color("#2d2514"),
+    green: new THREE.Color("#132b1c"),
+  } as const;
+  const setTrafficSignal = (phase: TrafficSignalPhase) => {
+    if (!lensMesh || phase.phaseIndex === lastSignalPhaseIndex) return;
+    lastSignalPhaseIndex = phase.phaseIndex;
+    for (let i = 0; i < lenses.length; i += 1) {
+      const lens = lenses[i]!;
+      const lit = phase[lens.axis] === lens.aspect;
+      lensMesh.setColorAt(i, lit ? activeLensColor[lens.aspect] : dimLensColor[lens.aspect]);
+    }
+    if (lensMesh.instanceColor) lensMesh.instanceColor.needsUpdate = true;
+  };
+  setTrafficSignal(resolveTrafficSignalPhase(0));
 
   return {
     group,
@@ -1097,5 +1065,6 @@ export function createFocalStreetscape(
     setInspecting(inspecting: boolean) {
       group.visible = !inspecting;
     },
+    setTrafficSignal,
   };
 }

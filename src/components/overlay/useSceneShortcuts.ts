@@ -34,12 +34,6 @@ export function useSceneShortcuts() {
       if (key === "3") {
         event.preventDefault();
         state.setRealTimeEnabled(false);
-        state.setTimeOfDayMinutes(SITE_CONFIG.timePresets[2].minutes);
-        return;
-      }
-      if (key === "4") {
-        event.preventDefault();
-        state.setRealTimeEnabled(false);
         state.setTimeOfDayMinutes(SITE_CONFIG.sunsetMinutes);
         return;
       }
@@ -48,14 +42,9 @@ export function useSceneShortcuts() {
         state.setWeather(SITE_CONFIG.weatherPresets[0].weather);
         return;
       }
-      if (key === "w" && !(event.target instanceof HTMLCanvasElement)) {
-        event.preventDefault();
-        state.setWeather(SITE_CONFIG.weatherPresets[1].weather);
-        return;
-      }
       if (key === "e") {
         event.preventDefault();
-        state.setWeather(SITE_CONFIG.weatherPresets[2].weather);
+        state.setWeather(SITE_CONFIG.weatherPresets[1].weather);
         return;
       }
       if (state.sceneStatus !== "ready") return;

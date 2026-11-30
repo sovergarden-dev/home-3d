@@ -36,7 +36,7 @@ export function TopInfo() {
         {t.mapAttribution}
       </a>
       <span className="mt-1 block text-[10px] text-muted-foreground" data-testid="build-info">
-        {PUBLIC_BUILD_VERSION} · SHA {BUILD_SHA ?? t.localPreview.buildUnknown}
+        {BUILD_SHA ? `${PUBLIC_BUILD_VERSION} · SHA ${BUILD_SHA}` : PUBLIC_BUILD_VERSION}
       </span>
     </div>
   );

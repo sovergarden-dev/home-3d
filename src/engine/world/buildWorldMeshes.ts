@@ -1,3 +1,4 @@
+import type { TrafficSignalPhase } from "@/engine/life/simulation";
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { FEATURE_PICK_LAYER } from "@/engine/interaction/featurePicking";
@@ -55,6 +56,7 @@ export interface WorldMeshBundle {
   setAtmospherePresentation: (season: "dry" | "wet" | null, night: boolean) => void;
   setConfidenceVisible: (visible: boolean) => void;
   setSelectedFeature: (featureId: string | null) => void;
+  setTrafficSignal: (phase: TrafficSignalPhase) => void;
   dispose: () => void;
 }
 
@@ -1851,6 +1853,9 @@ export function buildWorldMeshes(
     setSelectedFeature(featureId) {
       selectedFeatureId = featureId;
       updatePresentation();
+    },
+    setTrafficSignal(phase) {
+      focalStreetscape?.setTrafficSignal(phase);
     },
     dispose() {
       if (disposed) return;

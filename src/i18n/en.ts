@@ -349,8 +349,8 @@ export const en: Dict = {
   ],
   aboutShortcutsTitle: "Keyboard shortcuts",
   aboutShortcuts: [
-    { keys: "1 / 2 / 3 / 4", action: "Switch Morning · Afternoon · Evening · Sunset 17:45" },
-    { keys: "Q / W / E", action: "Switch Sunny · Cloudy · Rain" },
+    { keys: "1 / 2 / 3", action: "Switch Afternoon · Evening · Sunset 17:45" },
+    { keys: "Q / E", action: "Switch Sunny · Rain" },
     { keys: "M", action: "Toggle Diorama ↔ Plan view" },
     { keys: "H / R / Esc", action: "Reset camera, clear selection, or exit POV" },
     { keys: "+ / -", action: "Zoom in or out" },

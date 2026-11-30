@@ -158,7 +158,7 @@ export const BUILDING_DISPLAY_NAMES: Record<string, LocalizedLabel> = {
 
 export const FOCAL_BUILDING_SUBTITLES: Record<string, LocalizedLabel> = {
   "building-focal-home": {
-    vi: "Đèn trang trí Sáng Sáng · cụm tâm điểm",
+    vi: "Đèn trang trí Sang Sáng · cụm tâm điểm",
     en: "Sang Sang Lighting Shop · focal landmark",
   },
   "building-focal-north-orange": {

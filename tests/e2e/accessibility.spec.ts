@@ -96,9 +96,9 @@ for (const viewport of [
     expect(await page.locator(":focus").evaluate((node) => node.matches(":focus-visible"))).toBe(
       true,
     );
-    await expect(page.getByRole("radiogroup", { name: "Time" }).getByRole("radio")).toHaveCount(3);
+    await expect(page.getByRole("radiogroup", { name: "Time" }).getByRole("radio")).toHaveCount(2);
     await expect(page.getByRole("radiogroup", { name: "Weather" }).getByRole("radio")).toHaveCount(
-      3,
+      2,
     );
     expect(await page.evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches)).toBe(
       true,

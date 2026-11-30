@@ -31,7 +31,12 @@ import {
   createFocalStreetscape,
   HANDCRAFTED_FOCAL_BUILDING_IDS,
 } from "@/engine/world/focalStreetscape";
-import { resolveBuildingDisplayName, resolveRoadDisplayName } from "@/world/neighborhoodLabels";
+import { createLifeSimulation, resolveTrafficSignalPhase } from "@/engine/life/simulation";
+import {
+  FOCAL_BUILDING_SUBTITLES,
+  resolveBuildingDisplayName,
+  resolveRoadDisplayName,
+} from "@/world/neighborhoodLabels";
 import { centerMarkerLabels } from "@/components/overlay/centerMarkerLabels";
 import { TopActions } from "@/components/overlay/TopActions";
 import { TopInfo } from "@/components/overlay/TopInfo";
@@ -70,18 +75,16 @@ function ShortcutHarness() {
 }
 
 describe("fixed home experience", () => {
-  it("shows exactly six always-visible time and weather presets without live backdrop blur", () => {
+  it("shows four always-visible time and weather presets without live backdrop blur", () => {
     const { container } = render(<Dock />);
     expect(container.querySelector("[role='region']")?.className).not.toMatch(/backdrop-blur/);
     expect(
       screen.getAllByRole("radiogroup").map((group) => group.getAttribute("aria-label")),
     ).toEqual(["Thời gian", "Thời tiết"]);
     expect(screen.getAllByRole("radio").map((radio) => radio.textContent?.trim())).toEqual([
-      "Sáng",
       "Chiều",
       "Tối",
       "Nắng",
-      "Mây",
       "Mưa",
     ]);
     expect(screen.queryByRole("tab")).not.toBeInTheDocument();
@@ -95,7 +98,7 @@ describe("fixed home experience", () => {
     expect(useAppStore.getState()).toMatchObject({ timeOfDayMinutes: 1170, weather: "storm" });
   });
 
-  it("localizes the fixed home label and all six presets", () => {
+  it("localizes the fixed home label, omits unknown SHA, and renders all four presets", () => {
     render(
       <>
         <TopInfo />
@@ -104,6 +107,7 @@ describe("fixed home experience", () => {
       </>,
     );
     expect(screen.getByText("Nhà của tôi")).toBeInTheDocument();
+    expect(screen.getByTestId("build-info")).not.toHaveTextContent(/SHA|không xác định/);
     expect(screen.getByRole("link", { name: /OpenStreetMap contributors/ })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /OpenStreetMap contributors/ })).toHaveAttribute(
       "href",
@@ -113,7 +117,7 @@ describe("fixed home experience", () => {
     act(() => useAppStore.getState().setLanguage("en"));
     expect(screen.getByText("My house")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "About" })).toHaveAttribute("href", "/gioi-thieu");
-    for (const label of ["Morning", "Afternoon", "Evening", "Sunny", "Cloudy", "Rain"]) {
+    for (const label of ["Afternoon", "Evening", "Sunny", "Rain"]) {
       expect(screen.getByRole("radio", { name: label })).toBeInTheDocument();
     }
   });
@@ -204,18 +208,18 @@ describe("fixed home experience", () => {
 
   it("handles global keyboard shortcuts after startup while ignoring interactive elements and modifiers", () => {
     render(<ShortcutHarness />);
-    fireEvent.keyDown(window, { key: "3" });
-    expect(useAppStore.getState().timeOfDayMinutes).toBe(420);
+    fireEvent.keyDown(window, { key: "2" });
+    expect(useAppStore.getState().timeOfDayMinutes).toBe(930);
 
     act(() =>
       useAppStore.setState({ loadingProgress: 1, sceneStatus: "ready", realTimeEnabled: true }),
     );
-    fireEvent.keyDown(window, { key: "4" });
+    fireEvent.keyDown(window, { key: "3" });
     expect(useAppStore.getState()).toMatchObject({
       timeOfDayMinutes: 1065,
       realTimeEnabled: false,
     });
-    fireEvent.keyDown(window, { key: "3" });
+    fireEvent.keyDown(window, { key: "2" });
     expect(useAppStore.getState().timeOfDayMinutes).toBe(1170);
     fireEvent.keyDown(window, { key: "e" });
     expect(useAppStore.getState().weather).toBe("storm");
@@ -258,8 +262,8 @@ describe("fixed home experience", () => {
     fireEvent.click(screen.getByTestId("live-clock-toggle"));
     expect(useAppStore.getState().realTimeEnabled).toBe(true);
 
-    fireEvent.click(screen.getByRole("radio", { name: "Sáng" }));
-    expect(useAppStore.getState()).toMatchObject({ timeOfDayMinutes: 420, realTimeEnabled: false });
+    fireEvent.click(screen.getByRole("radio", { name: "Chiều" }));
+    expect(useAppStore.getState()).toMatchObject({ timeOfDayMinutes: 930, realTimeEnabled: false });
   });
 
   it("interpolates sky and sunlight over ~350ms when switching presets unless immediate", () => {
@@ -404,6 +408,9 @@ describe("fixed home experience", () => {
     ).toBe("Tran Hung Dao St");
     expect(resolveBuildingDisplayName("building-focal-home", "vi")).toContain("58 Châu Văn Liêm");
     expect(resolveBuildingDisplayName("building-focal-home", "en")).toContain("58 Chau Van Liem");
+    expect(FOCAL_BUILDING_SUBTITLES["building-focal-home"]?.vi).toBe(
+      "Đèn trang trí Sang Sáng · cụm tâm điểm",
+    );
   });
 
   it("renders FeatureInspectorCard for a tapped feature and dismisses via close button or Escape", () => {
@@ -542,6 +549,8 @@ describe("private-world default and reset camera frame", () => {
     expect(names).toContain("focal-streetscape:lanterns");
     expect(names).toContain("focal-streetscape:signal-lenses");
 
+    bundle!.setTrafficSignal(resolveTrafficSignalPhase(0));
+    bundle!.setTrafficSignal(resolveTrafficSignalPhase(12));
     bundle!.setNight(true);
     bundle!.setInspecting(true);
     expect(bundle!.group.visible).toBe(false);
@@ -552,6 +561,31 @@ describe("private-world default and reset camera frame", () => {
     expect(instancedDisposeSpy).toHaveBeenCalledTimes(3);
     instancedDisposeSpy.mockRestore();
   });
+
+  it("keeps home-neighborhood traffic dense in the core without intersection deadlock and cycles traffic signals", () => {
+    expect(resolveTrafficSignalPhase(0)).toEqual({ phaseIndex: 0, ns: "green", ew: "red" });
+    expect(resolveTrafficSignalPhase(10)).toEqual({ phaseIndex: 1, ns: "yellow", ew: "red" });
+    expect(resolveTrafficSignalPhase(12)).toEqual({ phaseIndex: 2, ns: "red", ew: "green" });
+    expect(resolveTrafficSignalPhase(22)).toEqual({ phaseIndex: 3, ns: "red", ew: "yellow" });
+
+    const sim = createLifeSimulation(HOME_NEIGHBORHOOD, 90421, {
+      motorbikeToCarRatio: 6,
+      pedestriansPer100m: 3.5,
+      coreFocusRadius: 200,
+      signalIntersection: { centerX: -17, centerZ: 19, innerRadius: 14 },
+    });
+    for (let s = 0; s < 120; s++) sim.update(0.25, { tier: "mid", hour: 15.5, weather: "sunny" });
+    const snapshot = new Map(sim.agents.map((a) => [a.id, [a.x, a.z] as const]));
+    for (let s = 0; s < 120; s++) sim.update(0.25, { tier: "mid", hour: 15.5, weather: "sunny" });
+    const active = sim.agents.filter((a) => a.active);
+    const stalled = active.filter((a) => {
+      const prev = snapshot.get(a.id)!;
+      return a.kind !== "vendor" && Math.hypot(a.x - prev[0], a.z - prev[1]) < 0.1;
+    });
+    expect(active.filter((a) => Math.hypot(a.x, a.z) <= 220).length).toBeGreaterThanOrEqual(100);
+    expect(stalled).toHaveLength(0);
+    sim.dispose();
+  }, 20_000);
 
   it("supports time scrubbing, camera fly-to presets, and shareable deep links in SceneExtras", async () => {
     const clipboardSpy = vi.fn(async () => {});
