@@ -296,6 +296,24 @@ export function deriveShadowCameraBounds(
   };
 }
 
+const SOFTWARE_WEBGL_PATTERN = /swiftshader|llvmpipe|softpipe|software|basic render driver/i;
+
+export function isSoftwareWebGLContext(
+  context: Pick<WebGL2RenderingContext, "RENDERER" | "getParameter" | "getExtension">,
+): boolean {
+  try {
+    const rendererName = context.getParameter(context.RENDERER);
+    if (typeof rendererName === "string" && SOFTWARE_WEBGL_PATTERN.test(rendererName)) {
+      return true;
+    }
+    const debugInfo = context.getExtension("WEBGL_debug_renderer_info");
+    const unmasked = debugInfo ? context.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) : null;
+    return typeof unmasked === "string" && SOFTWARE_WEBGL_PATTERN.test(unmasked);
+  } catch {
+    return false;
+  }
+}
+
 export function createDemoScene(
   host: HTMLDivElement,
   marker: HTMLDivElement,
@@ -304,11 +322,14 @@ export function createDemoScene(
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("webgl2", { antialias: true, alpha: false });
   if (!context) throw new Error("WEBGL_UNAVAILABLE");
+  const softwareRenderer = isSoftwareWebGLContext(context);
 
   const renderer = new THREE.WebGLRenderer({ canvas, context, antialias: true });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, window.innerWidth < 768 ? 1 : 1.5));
+  renderer.setPixelRatio(
+    softwareRenderer ? 1 : Math.min(window.devicePixelRatio, window.innerWidth < 768 ? 1 : 1.5),
+  );
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.shadowMap.type = softwareRenderer ? THREE.BasicShadowMap : THREE.PCFShadowMap;
   renderer.shadowMap.autoUpdate = false;
   renderer.shadowMap.needsUpdate = true;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -350,7 +371,11 @@ export function createDemoScene(
   const hemisphere = new THREE.HemisphereLight("#fff8e8", "#5e6658", 2.2);
   const sun = new THREE.DirectionalLight("#fff0cd", 3.3);
   const moon = new THREE.DirectionalLight("#b9d5ff", 0);
-  const shadowMapSize = renderer.capabilities.maxTextureSize <= 4096 ? 1024 : 2048;
+  const shadowMapSize = softwareRenderer
+    ? 512
+    : renderer.capabilities.maxTextureSize <= 4096
+      ? 1024
+      : 2048;
   sun.position.set(-45, 70, 36);
   sun.castShadow = true;
   sun.shadow.mapSize.set(shadowMapSize, shadowMapSize);
@@ -430,6 +455,7 @@ export function createDemoScene(
   // Nothing draws before the startup sequence's first frame; see runStartupSequence().
   let firstFrameReady = false;
   let animationFrame = 0;
+  let softwareFrameTimer = 0;
   let lastFrame = 0;
   let renderRevision = 0;
   const audio = createDemoAudio({
@@ -859,7 +885,7 @@ export function createDemoScene(
       surroundingsNightLights?.setWet(wet);
     },
     host,
-    tier: renderer.capabilities.maxTextureSize <= 4096 ? "low" : "mid",
+    tier: softwareRenderer || renderer.capabilities.maxTextureSize <= 4096 ? "low" : "mid",
     festivalsEnabled: true,
     enabledFestivals: ["normal", "tet", "midautumn"],
     warmFestivals: false,
@@ -971,6 +997,8 @@ export function createDemoScene(
     }
     if (
       activeCamera !== planCamera &&
+      sun.intensity > 0.01 &&
+      !atmosphere.transitionActive &&
       (lastShadowWorld !== worldBundle ||
         lastShadowFrustum !== sun.shadow.camera.right ||
         !lastShadowSunPos.equals(sun.position) ||
@@ -1046,15 +1074,34 @@ export function createDemoScene(
     return life?.active() ?? false;
   }
 
+  function cancelScheduledFrame() {
+    if (softwareFrameTimer !== 0) {
+      window.clearTimeout(softwareFrameTimer);
+      softwareFrameTimer = 0;
+    }
+    cancelAnimationFrame(animationFrame);
+    animationFrame = 0;
+  }
+
   function scheduleFrame() {
     if (
       disposed ||
       !firstFrameReady ||
       document.hidden ||
       (isReducedMotion() && !lifeActive()) ||
-      animationFrame !== 0
+      animationFrame !== 0 ||
+      softwareFrameTimer !== 0
     )
       return;
+    if (softwareRenderer) {
+      softwareFrameTimer = window.setTimeout(() => {
+        softwareFrameTimer = 0;
+        if (!disposed && !document.hidden && animationFrame === 0) {
+          animationFrame = requestAnimationFrame(tick);
+        }
+      }, 48);
+      return;
+    }
     animationFrame = requestAnimationFrame(tick);
   }
 
@@ -1082,6 +1129,7 @@ export function createDemoScene(
     const delta = lastFrame === 0 ? 0.016 : Math.min(0.1, (now - lastFrame) / 1000);
     lastFrame = now;
 
+    const atmosphereTransitionWasActive = atmosphere.transitionActive;
     atmosphere.tick(delta);
     // Input can dirty a stationary POV without requiring another moving frame.
     // Keep that final draw even when update() consumes the pending pose change.
@@ -1118,7 +1166,7 @@ export function createDemoScene(
       atmosphere.transitionActive ||
       lifeFrameRequested ||
       lifeActive();
-    if (flyStepped || needsContinuation) {
+    if (flyStepped || atmosphereTransitionWasActive || needsContinuation) {
       render(true);
     }
     if (needsContinuation) {
@@ -1351,8 +1399,7 @@ export function createDemoScene(
   }
 
   function onVisibility() {
-    cancelAnimationFrame(animationFrame);
-    animationFrame = 0;
+    cancelScheduledFrame();
     lastFrame = 0;
     frameMetrics.reset();
     applyEnvironment(true);
@@ -1364,8 +1411,7 @@ export function createDemoScene(
   }
 
   function onMotion() {
-    cancelAnimationFrame(animationFrame);
-    animationFrame = 0;
+    cancelScheduledFrame();
     lastFrame = 0;
     frameMetrics.reset();
     life?.configure();
@@ -1720,7 +1766,7 @@ export function createDemoScene(
       bindRealStreetView(null);
       window.clearTimeout(interactionTimer);
       startup.stop();
-      cancelAnimationFrame(animationFrame);
+      cancelScheduledFrame();
       unsubscribeStore();
       unsubscribeWorld();
       resizeObserver.disconnect();
