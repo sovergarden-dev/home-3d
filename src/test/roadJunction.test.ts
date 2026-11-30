@@ -408,23 +408,31 @@ describe("road ribbon geometry and same-layer junction coverage", () => {
         return material;
       },
     );
-    const mesh = bundle.group.getObjectByName("road:weather-road")?.children[0];
+    const mesh = bundle.group.getObjectByName("road:weather-road")?.children[0] as THREE.Mesh;
     expect(mesh).toBeInstanceOf(THREE.Mesh);
-    const displayedMaterial = (mesh as THREE.Mesh).material as THREE.MeshStandardMaterial;
-    const cachedSource = sourceMaterials.get("#4c5551:0.92:0");
+    const uvAttr = mesh.geometry.getAttribute("uv");
+    expect(uvAttr).toBeDefined();
+    expect(uvAttr.count).toBe(mesh.geometry.getAttribute("position").count);
+    const displayedMaterial = mesh.material as THREE.MeshStandardMaterial;
+    const cachedSource = sourceMaterials.get("#67716c:0.92:0");
     expect(cachedSource).toBeDefined();
     expect(displayedMaterial).not.toBe(cachedSource);
 
     bundle.setRoadWet(false); // sunny
     expect(displayedMaterial.roughness).toBeCloseTo(0.92);
+    expect(displayedMaterial.metalness).toBeCloseTo(0);
     expect(cachedSource!.roughness).toBeCloseTo(0.92);
+    expect(cachedSource!.metalness).toBeCloseTo(0);
 
     bundle.setRoadWet(true); // rain
     expect(displayedMaterial.roughness).toBeCloseTo(0.32);
+    expect(displayedMaterial.metalness).toBeCloseTo(0.14);
     expect(cachedSource!.roughness).toBeCloseTo(0.92);
+    expect(cachedSource!.metalness).toBeCloseTo(0);
 
     bundle.setRoadWet(false); // sunny again
     expect(displayedMaterial.roughness).toBeCloseTo(0.92);
+    expect(displayedMaterial.metalness).toBeCloseTo(0);
     expect(cachedSource!.roughness).toBeCloseTo(0.92);
 
     bundle.dispose();
@@ -463,8 +471,11 @@ describe("road ribbon geometry and same-layer junction coverage", () => {
         ?.children[0] as THREE.Mesh;
       expect(avenueMesh.userData["junctionPatchCount"]).toBe(1);
       expect(alleyMesh.userData["junctionPatchCount"]).toBeUndefined();
+      expect(avenueMesh.geometry.getAttribute("uv").count).toBe(
+        avenueMesh.geometry.getAttribute("position").count,
+      );
       expect((avenueMesh.material as THREE.MeshStandardMaterial).color.getHexString()).toBe(
-        "3d4542",
+        "57605c",
       );
       expect((alleyMesh.material as THREE.MeshStandardMaterial).color.getHexString()).toBe(
         "8b887e",

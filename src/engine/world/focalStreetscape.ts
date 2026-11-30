@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { resolveTrafficSignalPhase, type TrafficSignalPhase } from "@/engine/life/simulation";
 import { polygonsOf, ringWithoutClosure, signedRingArea, surfaceCentroid } from "@/world/geometry";
 import type { Position2, SurfaceGeometry, WorldData } from "@/world/schema";
+import { assessWallHeight } from "@/world/wallHeight";
 
 export const HANDCRAFTED_FOCAL_BUILDING_IDS = new Set([
   "building-focal-home",
@@ -413,6 +414,51 @@ function addMultiStoryShophouse(
   }
 }
 
+function addWallAcUnit(details: DetailBox[], face: FaceFrame, along: number, y: number) {
+  pushFaceBox(details, face, along, y, 0.01, 0.28, 0.72, 0.5, "#e2e6e9");
+  pushFaceBox(details, face, along - 0.12, y, 0.27, 0.3, 0.34, 0.34, "#2d353b");
+}
+
+function addRooftopEquipment(
+  details: DetailBox[],
+  x: number,
+  roofY: number,
+  z: number,
+  yaw: number,
+) {
+  const cos = Math.cos(yaw);
+  const sin = Math.sin(yaw);
+  const pushOriented = (
+    dx: number,
+    yCenter: number,
+    dz: number,
+    sx: number,
+    sy: number,
+    sz: number,
+    color: string,
+  ) => {
+    details.push({
+      x: x + dx * cos + dz * sin,
+      y: yCenter,
+      z: z - dx * sin + dz * cos,
+      sx,
+      sy,
+      sz,
+      yaw,
+      color,
+    });
+  };
+  // Steel leg frame + octagonal horizontal stainless tank + rooftop AC condenser
+  pushOriented(0, roofY + 0.2, 0, 1.28, 0.4, 0.68, "#4d555c");
+  pushOriented(0, roofY + 0.72, 0, 1.66, 0.78, 0.78, "#d4dce0");
+  pushOriented(0, roofY + 0.72, 0, 1.44, 0.88, 0.62, "#dce3e7");
+  pushOriented(0, roofY + 0.72, 0, 1.44, 0.62, 0.88, "#dce3e7");
+  pushOriented(-0.84, roofY + 0.72, 0, 0.08, 0.7, 0.7, "#adb7be");
+  pushOriented(0.84, roofY + 0.72, 0, 0.08, 0.7, 0.7, "#adb7be");
+  pushOriented(-1.45, roofY + 0.26, 0.1, 0.66, 0.52, 0.44, "#dde2e6");
+  pushOriented(-1.45, roofY + 0.28, 0.33, 0.32, 0.32, 0.04, "#333b42");
+}
+
 function addTrafficSignalPole(
   details: DetailBox[],
   lenses: LensItem[],
@@ -608,8 +654,22 @@ export function createFocalStreetscape(
       });
     }
   }
+  const homeRearPart = home.parts?.[1];
+  if (homeRearPart) {
+    const southWall = resolveOutwardFace(homeRearPart.geometry, 0, 1);
+    if (southWall) {
+      const wallSpan = southWall.length * 0.88;
+      pushFaceBox(details, southWall, 0, 3.55, 0.01, 0.14, wallSpan, 0.16, "#d9cfc0");
+      for (const along of [-4.2, -0.6, 3.0]) {
+        pushFaceBox(details, southWall, along, 5.2, 0.01, 0.08, 1.9, 0.95, "#314046");
+        pushFaceBox(details, southWall, along, 5.75, 0.02, 0.22, 2.05, 0.12, "#e6dfd2");
+      }
+      addWallAcUnit(details, southWall, -2.4, 4.25);
+      addWallAcUnit(details, southWall, 1.2, 4.25);
+    }
+  }
 
-  // 2. Corner NE yard lot (green-and-white striped sidewalk tarp awning)
+  // 2. Corner NE yard lot (striped awning, south shutters, fascia trims, AC unit)
   const cornerNe = byId.get("building-focal-corner-ne");
   if (cornerNe) {
     const face = resolveOutwardFace(cornerNe.geometry, -1, 0);
@@ -633,6 +693,22 @@ export function createFocalStreetscape(
         );
       }
       pushFaceBox(details, face, 0, 1.85, 0.01, 0.07, face.length * 0.96, 3.6, "#7b837f");
+      addWallAcUnit(details, face, -3.35, 2.65);
+    }
+    const cornerNePart0 = cornerNe.parts?.[0];
+    const cornerNePart1 = cornerNe.parts?.[1];
+    const neSouth0 = cornerNePart0 ? resolveOutwardFace(cornerNePart0.geometry, 0, 1) : null;
+    if (neSouth0) {
+      pushFaceBox(details, neSouth0, 0, 1.25, 0.01, 0.08, neSouth0.length * 0.86, 2.3, "#5c6662");
+      pushFaceBox(details, neSouth0, 0, 2.65, 0.02, 0.22, neSouth0.length * 0.92, 0.28, "#3f6359");
+      pushFaceBox(details, neSouth0, 0, 2.98, 0.01, 0.14, neSouth0.length * 0.96, 0.14, "#cfd6d0");
+    }
+    const neSouth1 = cornerNePart1 ? resolveOutwardFace(cornerNePart1.geometry, 0, 1) : null;
+    if (neSouth1) {
+      pushFaceBox(details, neSouth1, 0, 1.4, 0.01, 0.08, neSouth1.length * 0.86, 2.4, "#666e69");
+      pushFaceBox(details, neSouth1, 0, 2.9, 0.02, 0.22, neSouth1.length * 0.92, 0.28, "#61736b");
+      pushFaceBox(details, neSouth1, 0, 3.65, 0.01, 0.14, neSouth1.length * 0.96, 0.14, "#cfd6d0");
+      addWallAcUnit(details, neSouth1, 1.8, 2.45);
     }
   }
 
@@ -663,7 +739,7 @@ export function createFocalStreetscape(
     }
   }
 
-  // 4. 64 Châu Văn Liêm (blue-white striped retractable awning + dark shop recess)
+  // 4. 64 Châu Văn Liêm (blue-white striped awning + upper 3-story rear block details)
   const northAwning = byId.get("building-focal-north-awning");
   if (northAwning) {
     const face = resolveOutwardFace(
@@ -691,6 +767,43 @@ export function createFocalStreetscape(
           i % 2 === 0 ? "#2e5d93" : "#ebf0f4",
           0.32,
         );
+      }
+    }
+    const awningRearPart = northAwning.parts?.[1];
+    if (awningRearPart) {
+      const westUpper = resolveOutwardFace(awningRearPart.geometry, -1, 0);
+      if (westUpper) {
+        const span = westUpper.length * 0.8;
+        pushFaceBox(details, westUpper, 0, 9.55, 0.01, 0.16, span * 1.02, 0.24, "#cfd7d2");
+        for (const floorY of [5.1, 7.9]) {
+          pushFaceBox(
+            details,
+            westUpper,
+            0,
+            floorY + 0.88,
+            0.02,
+            0.24,
+            span * 0.92,
+            0.12,
+            "#dfe6e1",
+          );
+          for (const along of [-1.8, 0, 1.8]) {
+            pushFaceBox(details, westUpper, along, floorY, 0.01, 0.08, 1.15, 1.38, "#2c3c44");
+          }
+        }
+        addWallAcUnit(details, westUpper, -2.5, 4.65);
+        addWallAcUnit(details, westUpper, 2.5, 7.55);
+      }
+      const southUpper = resolveOutwardFace(awningRearPart.geometry, 0, 1);
+      if (southUpper) {
+        const span = southUpper.length * 0.82;
+        pushFaceBox(details, southUpper, 0, 9.55, 0.01, 0.16, span * 1.02, 0.24, "#cfd7d2");
+        pushFaceBox(details, southUpper, 0, 8.95, 0.02, 0.24, span * 0.9, 0.12, "#dfe6e1");
+        for (const along of [-2.4, 0, 2.4]) {
+          pushFaceBox(details, southUpper, along, 8.1, 0.01, 0.08, 1.35, 1.3, "#2c3c44");
+        }
+        addWallAcUnit(details, southUpper, -1.2, 7.3);
+        addWallAcUnit(details, southUpper, 1.4, 7.3);
       }
     }
   }
@@ -845,6 +958,7 @@ export function createFocalStreetscape(
       [
         [0, -1],
         [0, 1],
+        [-1, 0],
       ],
       {
         shopColor: "#5a4232",
@@ -873,6 +987,32 @@ export function createFocalStreetscape(
     const b = byId.get(id);
     if (!b) continue;
     addMultiStoryShophouse(details, b.parts?.[0]?.geometry ?? b.geometry, dirs, style);
+  }
+
+  const flatRoofTargets: ReadonlyArray<readonly [string, number | null, number]> = [
+    ["building-focal-north-orange", 1, 0],
+    ["building-focal-east-a093f2f1", null, 0],
+    ["building-focal-south-2ce8d238", null, 0],
+    ["building-focal-south-838e6ff5", null, 0],
+    ["building-focal-corner-se-red", null, Math.PI * 0.5],
+    ["building-focal-corner-nw", null, 0],
+    ["building-focal-north-0c10a948", null, 0],
+  ];
+  for (const [id, partIndex, yaw] of flatRoofTargets) {
+    const b = byId.get(id);
+    if (!b) continue;
+    const part = partIndex !== null ? b.parts?.[partIndex] : b;
+    if (!part || part.roofType !== "flat") continue;
+    const baseY =
+      (partIndex !== null ? b.parts?.[partIndex]?.baseElevation : undefined) ??
+      b.baseElevation ??
+      0;
+    const roofColor =
+      (partIndex !== null ? b.parts?.[partIndex]?.roofColor : undefined) ?? b.roofColor;
+    const wallHeight = assessWallHeight(part, world.manifest.isSynthetic).renderedHeight;
+    const roofY = baseY + wallHeight + (roofColor ? 0.16 : 0);
+    const [cx, cz] = surfaceCentroid(part.geometry);
+    addRooftopEquipment(details, cx, roofY, cz, yaw);
   }
 
   // 4 sidewalk-safe traffic signal poles at Châu Văn Liêm × Trần Hưng Đạo corners

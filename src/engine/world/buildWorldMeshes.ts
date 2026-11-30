@@ -552,6 +552,54 @@ function offsetPolyline(points: Position2[], offset: number) {
   });
 }
 
+function computePlanarRoadUvs(positions: ArrayLike<number>, scale = 6) {
+  const count = Math.floor(positions.length / 3);
+  const uvs = new Float32Array(count * 2);
+  for (let i = 0; i < count; i += 1) {
+    uvs[i * 2] = positions[i * 3]! / scale;
+    uvs[i * 2 + 1] = positions[i * 3 + 2]! / scale;
+  }
+  return uvs;
+}
+
+function createAsphaltGrainTexture(disposables: Disposable[]): THREE.CanvasTexture | null {
+  if (
+    typeof document === "undefined" ||
+    (typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent))
+  ) {
+    return null;
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  const image = ctx.createImageData(64, 64);
+  const data = image.data;
+  let seed = 0x41a8e207;
+  const nextRand = () => {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < data.length; i += 4) {
+    const roll = nextRand();
+    const shade = roll < 0.08 ? 216 : roll < 0.28 ? 232 : roll > 0.92 ? 255 : 242;
+    data[i] = shade;
+    data[i + 1] = shade;
+    data[i + 2] = shade;
+    data[i + 3] = 255;
+  }
+  ctx.putImageData(image, 0, 0);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.wrapT = THREE.RepeatWrapping;
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.minFilter = THREE.LinearMipmapNearestFilter;
+  texture.needsUpdate = true;
+  disposables.push(texture);
+  return texture;
+}
+
 function createStrip(
   left: Position2[],
   right: Position2[],
@@ -575,6 +623,7 @@ function createStrip(
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute("uv", new THREE.Float32BufferAttribute(computePlanarRoadUvs(positions), 2));
   geometry.computeVertexNormals();
   const mesh = new THREE.Mesh(geometry, material);
   mesh.receiveShadow = true;
@@ -878,6 +927,10 @@ function addRoadJunctionCoverage(roads: RoadSegment[], roadMeshes: Map<RoadSegme
 
   positionsByMesh.forEach((positions, mesh) => {
     mesh.geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    mesh.geometry.setAttribute(
+      "uv",
+      new THREE.Float32BufferAttribute(computePlanarRoadUvs(positions), 2),
+    );
     mesh.geometry.deleteAttribute("normal");
     mesh.geometry.computeVertexNormals();
     mesh.geometry.computeBoundingBox();
@@ -1488,11 +1541,21 @@ export function buildWorldMeshes(
     }
     return material;
   };
+  const asphaltGrainTexture =
+    world.roads.length > 0 ? createAsphaltGrainTexture(disposables) : null;
   const roadSurfaceMaterial = (style: ReturnType<typeof resolveRoadSurfaceStyle>) => {
     const key = `${style.styleClass}:${style.color}:${style.roughness}:${style.metalness}`;
     let material = roadMaterials.get(key);
     if (!material) {
       material = materialFactory(style.color, style.roughness, style.metalness).clone();
+      if (
+        asphaltGrainTexture &&
+        style.styleClass !== "surveyed_concrete" &&
+        style.styleClass !== "surveyed_paving" &&
+        style.styleClass !== "alley_concrete"
+      ) {
+        material.map = asphaltGrainTexture;
+      }
       material.polygonOffset = true;
       material.polygonOffsetFactor = style.polygonOffsetFactor;
       material.polygonOffsetUnits = style.polygonOffsetUnits;
@@ -1809,10 +1872,12 @@ export function buildWorldMeshes(
     },
     setRoadWet(wet) {
       const roughness = wet ? 0.32 : 0.92;
+      const metalness = wet ? 0.14 : 0;
       roadMeshes.forEach((mesh) => {
         const original = confidenceOriginals.get(mesh) ?? mesh.material;
         if (original instanceof THREE.MeshStandardMaterial) {
           original.roughness = roughness;
+          original.metalness = metalness;
         }
       });
       if (streetTrimBatch.material) {

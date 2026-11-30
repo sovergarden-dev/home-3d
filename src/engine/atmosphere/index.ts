@@ -181,69 +181,146 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
       }
     }
   }
-  const count = options.tier === "low" ? 180 : options.tier === "high" ? 900 : 480;
-  const positions = new Float32Array(count * 3);
-  for (let i = 0; i < count; i++) {
-    positions[i * 3] = (Math.random() - 0.5) * 100;
-    positions[i * 3 + 1] = Math.random() * 36;
-    positions[i * 3 + 2] = (Math.random() - 0.5) * 100;
+  const streakCount = options.tier === "low" ? 750 : options.tier === "high" ? 2400 : 1600;
+  const rainBoxSpan = 150;
+  const rainBoxHeight = 52;
+  let weatherSeed = 0x5a7e19c3;
+  const nextWeatherRand = () => {
+    weatherSeed = (Math.imul(1664525, weatherSeed) + 1013904223) >>> 0;
+    return weatherSeed / 4294967296;
+  };
+  const sampleRoadCorridorXZ = (spread: number): readonly [number, number] => {
+    const lanePick = nextWeatherRand();
+    if (lanePick < 0.45) {
+      const z = (nextWeatherRand() - 0.5) * 72 + 2;
+      const laneCenter = nextWeatherRand() < 0.55 ? -8.2 - z * 0.16 : -20.5 - z * 0.16;
+      return [laneCenter + (nextWeatherRand() - 0.5) * spread, z];
+    }
+    if (lanePick < 0.8) {
+      const x = -52 + nextWeatherRand() * 92;
+      const z = 18.8 + (nextWeatherRand() - 0.5) * (spread * 1.15);
+      return [x, z];
+    }
+    const z = -16 + nextWeatherRand() * 28;
+    const x = -9.8 + (nextWeatherRand() - 0.5) * (spread * 0.95);
+    return [x, z];
+  };
+  const rainPositions = new Float32Array(streakCount * 6);
+  const rainStreaks = new Float32Array(streakCount * 8);
+  for (let i = 0; i < streakCount; i++) {
+    const x = (nextWeatherRand() - 0.5) * rainBoxSpan;
+    const y = nextWeatherRand() * rainBoxHeight;
+    const z = (nextWeatherRand() - 0.5) * rainBoxSpan;
+    const speed = 26 + nextWeatherRand() * 14;
+    const streakLen = 2.2 + nextWeatherRand() * 2.2;
+    const alphaWeight = 0.65 + nextWeatherRand() * 0.35;
+    for (let v = 0; v < 2; v++) {
+      const pOff = (i * 2 + v) * 3;
+      rainPositions[pOff] = x;
+      rainPositions[pOff + 1] = y;
+      rainPositions[pOff + 2] = z;
+      const aOff = (i * 2 + v) * 4;
+      rainStreaks[aOff] = v;
+      rainStreaks[aOff + 1] = speed;
+      rainStreaks[aOff + 2] = streakLen;
+      rainStreaks[aOff + 3] = alphaWeight;
+    }
   }
   const rainGeometry = geometry(new THREE.BufferGeometry());
-  rainGeometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  rainGeometry.setAttribute("position", new THREE.BufferAttribute(rainPositions, 3));
+  rainGeometry.setAttribute("aStreak", new THREE.BufferAttribute(rainStreaks, 4));
+  const rainDayTint = new THREE.Color("#e6f2fa");
+  const rainNightTint = new THREE.Color("#c4ddf5");
   const rainMaterial = material(
     new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
       uniforms: {
         time: { value: 0 },
-        opacity: { value: 0.6 },
-        size: { value: options.tier === "low" ? 3 : 5 },
+        opacity: { value: 0.78 },
+        windX: { value: 5.5 },
+        windZ: { value: 2.2 },
+        boxHeight: { value: rainBoxHeight },
+        boxSpan: { value: rainBoxSpan },
+        intensity: { value: 0.65 },
+        tint: { value: rainDayTint.clone() },
       },
-      vertexShader: `uniform float time; uniform float size; void main(){vec3 p=position;p.y=mod(p.y-time*32.0,36.0);gl_Position=projectionMatrix*modelViewMatrix*vec4(p,1.0);gl_PointSize=size;}`,
-      fragmentShader: `uniform float opacity; void main(){if(abs(gl_PointCoord.x-.5)>.16)discard;gl_FragColor=vec4(.68,.79,.86,opacity);}`,
+      vertexShader: `attribute vec4 aStreak;uniform float time;uniform float windX;uniform float windZ;uniform float boxHeight;uniform float boxSpan;uniform float intensity;varying float vAlpha;void main(){float h=mod(position.y-time*aStreak.y,boxHeight);float halfSpan=boxSpan*0.5;float dx=mod(position.x+time*windX+halfSpan,boxSpan)-halfSpan;float dz=mod(position.z+time*windZ+halfSpan,boxSpan)-halfSpan;vec3 vel=normalize(vec3(-windX,aStreak.y,-windZ));vec3 worldPos=vec3(dx,h,dz)+vel*(aStreak.z*aStreak.x*mix(0.85,1.3,intensity));vec4 mvPosition=modelViewMatrix*vec4(worldPos,1.0);float heightFade=smoothstep(0.0,2.0,h)*(1.0-smoothstep(boxHeight-4.0,boxHeight,h));float distFade=1.0-smoothstep(140.0,320.0,-mvPosition.z);float endTaper=mix(1.0,0.25,aStreak.x);vAlpha=aStreak.w*heightFade*distFade*endTaper;gl_Position=projectionMatrix*mvPosition;}`,
+      fragmentShader: `uniform float opacity;uniform vec3 tint;varying float vAlpha;void main(){if(vAlpha*opacity<0.01)discard;gl_FragColor=vec4(tint,vAlpha*opacity);}`,
     }),
   );
-  const rain = new THREE.Points(rainGeometry, rainMaterial);
+  const rain = new THREE.LineSegments(rainGeometry, rainMaterial);
   rain.name = "rain-particles";
   rain.frustumCulled = false;
   group.add(rain);
+
+  const puddleCount = 14;
   const puddleMaterial = material(
     new THREE.MeshStandardMaterial({
-      color: "#6d8998",
-      roughness: 0.16,
-      metalness: 0.1,
+      color: "#5c788a",
+      roughness: 0.1,
+      metalness: 0.28,
       transparent: true,
-      opacity: 0.28,
+      opacity: 0.3,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
     }),
   );
   const puddles = new THREE.InstancedMesh(
-    geometry(new THREE.CircleGeometry(1.8, 12).rotateX(-Math.PI / 2)),
+    geometry(new THREE.CircleGeometry(1.45, 14).rotateX(-Math.PI / 2)),
     puddleMaterial,
-    8,
+    puddleCount,
   );
   puddles.name = "simulation-puddles";
-  const rings = new THREE.InstancedMesh(
-    geometry(new THREE.RingGeometry(1.7, 1.85, 12).rotateX(-Math.PI / 2)),
-    material(
-      new THREE.MeshBasicMaterial({
-        color: "#d4e3e5",
-        transparent: true,
-        opacity: 0.2,
-        depthWrite: false,
-      }),
-    ),
-    8,
+
+  const rippleCount = options.tier === "low" ? 24 : 44;
+  const rippleGeo = geometry(new THREE.PlaneGeometry(1.7, 1.7).rotateX(-Math.PI / 2));
+  const ripplePhases = new Float32Array(rippleCount);
+  for (let i = 0; i < rippleCount; i++) ripplePhases[i] = nextWeatherRand();
+  rippleGeo.setAttribute("aPhase", new THREE.InstancedBufferAttribute(ripplePhases, 1));
+  const rippleDayTint = new THREE.Color("#e8f3fa");
+  const rippleNightTint = new THREE.Color("#cfe2f5");
+  const rippleMaterial = material(
+    new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: {
+        time: { value: 0 },
+        opacity: { value: 0.58 },
+        tint: { value: rippleDayTint.clone() },
+      },
+      vertexShader: `attribute float aPhase;varying vec2 vUv;varying float vPhase;void main(){vUv=uv;vPhase=aPhase;vec4 worldPos=vec4(position,1.0);\n#ifdef USE_INSTANCING\nworldPos=instanceMatrix*worldPos;\n#endif\ngl_Position=projectionMatrix*modelViewMatrix*worldPos;}`,
+      fragmentShader: `uniform float time;uniform float opacity;uniform vec3 tint;varying vec2 vUv;varying float vPhase;void main(){vec2 p=vUv*2.0-1.0;float d=length(p);if(d>1.0)discard;float c=fract(time*1.15+vPhase);float r1=smoothstep(0.11,0.0,abs(d-c*0.92));float c2=max(0.0,c-0.22);float r2=smoothstep(0.09,0.0,abs(d-c2*0.78))*step(0.22,c)*0.65;float fade=pow(1.0-c,1.35);float a=(r1+r2)*fade*opacity;if(a<0.01)discard;gl_FragColor=vec4(tint,a);}`,
+    }),
   );
+  const rings = new THREE.InstancedMesh(rippleGeo, rippleMaterial, rippleCount);
   rings.name = "simulation-water-edges";
   const dummy = new THREE.Object3D();
-  for (let i = 0; i < 8; i++) {
-    dummy.position.set((i - 3.5) * 4.5, 0.055, ((i % 3) - 1) * 3.5);
-    dummy.scale.set(1 + (i % 3) * 0.3, 1, 0.6 + (i % 2) * 0.25);
+  for (let i = 0; i < puddleCount; i++) {
+    const [px, pz] = sampleRoadCorridorXZ(4.8);
+    dummy.position.set(px, 0.054, pz);
+    dummy.rotation.set(0, nextWeatherRand() * Math.PI, 0);
+    dummy.scale.set(0.75 + nextWeatherRand() * 0.7, 1, 0.65 + nextWeatherRand() * 0.6);
     dummy.updateMatrix();
     puddles.setMatrixAt(i, dummy.matrix);
+  }
+  puddles.instanceMatrix.needsUpdate = true;
+  puddles.computeBoundingBox();
+  puddles.computeBoundingSphere();
+  for (let i = 0; i < rippleCount; i++) {
+    const [rx, rz] = sampleRoadCorridorXZ(5.6);
+    dummy.position.set(rx, 0.06, rz);
+    dummy.rotation.set(0, 0, 0);
+    const s = 0.9 + nextWeatherRand() * 0.6;
+    dummy.scale.set(s, 1, s);
+    dummy.updateMatrix();
     rings.setMatrixAt(i, dummy.matrix);
   }
+  rings.instanceMatrix.needsUpdate = true;
+  rings.computeBoundingBox();
+  rings.computeBoundingSphere();
   group.add(puddles, rings);
   const floodMaterial = floodEnabled
     ? material(
@@ -317,7 +394,7 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
     nightSky = new THREE.Color("#1c2d46"),
     nightHemi = new THREE.Color("#4c668c"),
     nightGround = new THREE.Color("#5e594f"),
-    dayGround = new THREE.Color("#626b68"),
+    dayGround = new THREE.Color("#7c8580"),
     sunsetSky = new THREE.Color("#c99379"),
     sunsetHemi = new THREE.Color("#df9973"),
     dayZenith = new THREE.Color("#5b94c8"),
@@ -331,6 +408,8 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
     nightNadir = new THREE.Color("#141c28"),
     sunsetZenith = new THREE.Color("#364673"),
     sunsetHorizon = new THREE.Color("#f19b5a"),
+    rainSkyZenith = new THREE.Color("#435769"),
+    rainSkyHorizon = new THREE.Color("#8598a6"),
     blendedZenith = new THREE.Color(),
     blendedHorizon = new THREE.Color(),
     blendedNadir = new THREE.Color(),
@@ -469,8 +548,8 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
         : state.weather === "cloudy"
           ? 0.8
           : state.weather === "rain"
-            ? 0.65
-            : 0.5;
+            ? 0.52
+            : 0.38;
     const canSmooth =
       hasAppliedInitial && !warming && transitionMs > 0 && visible && toLighting.useFog;
     if (canSmooth) {
@@ -512,6 +591,12 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
         toLighting.skyZenith.lerp(sunsetZenith, sunsetWeight * 0.8);
         toLighting.skyHorizon.lerp(sunsetHorizon, sunsetWeight * 0.85);
       }
+      const rainMood = state.weather === "storm" ? 0.58 : state.weather === "rain" ? 0.42 : 0;
+      if (rainMood > 0 && daylight > 0) {
+        toLighting.skyZenith.lerp(rainSkyZenith, daylight * rainMood);
+        toLighting.skyHorizon.lerp(rainSkyHorizon, daylight * rainMood);
+        toLighting.sky.lerp(rainSkyHorizon, daylight * rainMood * 0.45);
+      }
       const cloudShade = 0.85 + 0.15 * cloud;
       toLighting.skyZenith.multiplyScalar(cloudShade);
       toLighting.skyHorizon.multiplyScalar(cloudShade);
@@ -540,7 +625,14 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
         toLighting.moonIntensity = moonSolar.elevationDeg > 0 ? (1 - daylight) * 0.25 : 0;
       }
       toLighting.fogColor.copy(toLighting.sky);
-      toLighting.fogDensity = season === "wet" ? 0.0016 : 0.0007;
+      toLighting.fogDensity =
+        state.weather === "storm"
+          ? 0.0034
+          : state.weather === "rain"
+            ? 0.0024
+            : season === "wet"
+              ? 0.0016
+              : 0.0007;
       toLighting.useFog = true;
     } else {
       toLighting.sky.set("#b8c2c8");
@@ -564,10 +656,21 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
       applyBlendedLighting(1);
     }
     if (anchor) group.position.copy(anchor);
+    const storm = state.weather === "storm";
     activeRain = wet;
     rain.visible = wet;
-    rainGeometry.setDrawRange(0, state.weather === "storm" ? count : Math.floor(count * 0.55));
-    rainMaterial.uniforms["opacity"]!.value = state.weather === "storm" ? 0.85 : 0.55;
+    rainGeometry.setDrawRange(0, (storm ? streakCount : Math.floor(streakCount * 0.75)) * 2);
+    rainMaterial.uniforms["opacity"]!.value = storm ? 0.92 : 0.78;
+    rainMaterial.uniforms["intensity"]!.value = storm ? 1.0 : 0.65;
+    rainMaterial.uniforms["windX"]!.value = storm ? 8.5 : 5.5;
+    rainMaterial.uniforms["windZ"]!.value = storm ? 3.4 : 2.2;
+    (rainMaterial.uniforms["tint"]!.value as THREE.Color)
+      .copy(rainNightTint)
+      .lerp(rainDayTint, daylight);
+    rippleMaterial.uniforms["opacity"]!.value = storm ? 0.72 : 0.58;
+    (rippleMaterial.uniforms["tint"]!.value as THREE.Color)
+      .copy(rippleNightTint)
+      .lerp(rippleDayTint, daylight);
     puddles.visible = visible && (wet || (floodEnabled && level > 0));
     rings.visible = puddles.visible;
     if (flood && floodMaterial) {
@@ -598,7 +701,10 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
   const tick = (delta: number) => {
     if (disposed) return;
     const clamped = Math.max(0, Math.min(0.1, delta));
-    if (activeRain) rainMaterial.uniforms["time"]!.value += clamped;
+    if (activeRain) {
+      rainMaterial.uniforms["time"]!.value += clamped;
+      rippleMaterial.uniforms["time"]!.value += clamped;
+    }
     if (transitionElapsed < TRANSITION_DURATION) {
       transitionElapsed = Math.min(TRANSITION_DURATION, transitionElapsed + Math.max(0, delta));
       applyBlendedLighting(transitionElapsed / TRANSITION_DURATION);
@@ -654,6 +760,12 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
       lastWet,
       rainRange: { start: rainGeometry.drawRange.start, count: rainGeometry.drawRange.count },
       rainOpacity: rainMaterial.uniforms["opacity"]!.value,
+      rainIntensity: rainMaterial.uniforms["intensity"]!.value,
+      rainWindX: rainMaterial.uniforms["windX"]!.value,
+      rainWindZ: rainMaterial.uniforms["windZ"]!.value,
+      rainTint: (rainMaterial.uniforms["tint"]!.value as THREE.Color).clone(),
+      rippleOpacity: rippleMaterial.uniforms["opacity"]!.value,
+      rippleTint: (rippleMaterial.uniforms["tint"]!.value as THREE.Color).clone(),
       flood:
         flood && floodMaterial
           ? { visible: flood.visible, y: flood.position.y, opacity: floodMaterial.opacity }
@@ -785,6 +897,12 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
       lastWet = previous.lastWet;
       rainGeometry.setDrawRange(previous.rainRange.start, previous.rainRange.count);
       rainMaterial.uniforms["opacity"]!.value = previous.rainOpacity;
+      rainMaterial.uniforms["intensity"]!.value = previous.rainIntensity;
+      rainMaterial.uniforms["windX"]!.value = previous.rainWindX;
+      rainMaterial.uniforms["windZ"]!.value = previous.rainWindZ;
+      (rainMaterial.uniforms["tint"]!.value as THREE.Color).copy(previous.rainTint);
+      rippleMaterial.uniforms["opacity"]!.value = previous.rippleOpacity;
+      (rippleMaterial.uniforms["tint"]!.value as THREE.Color).copy(previous.rippleTint);
       if (flood && floodMaterial && previous.flood) {
         flood.visible = previous.flood.visible;
         flood.position.y = previous.flood.y;

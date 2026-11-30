@@ -203,6 +203,7 @@ export function createSurroundingsNightLights(plan: SurroundingsPlan): {
   group: THREE.Group;
   bulbCount: number;
   setNight: (active: boolean) => void;
+  setWet: (wet: boolean) => void;
   dispose: () => void;
 } {
   const group = new THREE.Group();
@@ -212,6 +213,7 @@ export function createSurroundingsNightLights(plan: SurroundingsPlan): {
 
   const lamps = plan.props.filter((prop) => prop.kind === "street_light");
   const ownedDisposables: Disposable[] = [];
+  let poolMat: THREE.MeshBasicMaterial | null = null;
 
   if (lamps.length > 0) {
     const bulbGeo = new THREE.BoxGeometry(0.56, 0.16, 0.36);
@@ -226,7 +228,7 @@ export function createSurroundingsNightLights(plan: SurroundingsPlan): {
     const poolGeo = new THREE.CircleGeometry(4.4, 12);
     poolGeo.rotateX(-Math.PI / 2);
     const poolTexture = createLightPoolTexture();
-    const poolMat = new THREE.MeshBasicMaterial({
+    poolMat = new THREE.MeshBasicMaterial({
       color: "#ffd98c",
       ...(poolTexture ? { map: poolTexture } : {}),
       transparent: true,
@@ -278,6 +280,9 @@ export function createSurroundingsNightLights(plan: SurroundingsPlan): {
     bulbCount: lamps.length,
     setNight(active: boolean) {
       if (!disposed) group.visible = active;
+    },
+    setWet(wet: boolean) {
+      if (!disposed && poolMat) poolMat.opacity = wet ? 0.72 : 0.32;
     },
     dispose() {
       if (disposed) return;

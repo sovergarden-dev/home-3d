@@ -109,7 +109,7 @@ export function roadSurfaceRenderElevation(road: RoadSegment): number {
   return round3(base + (ROAD_SURFACE_ELEVATION_OFFSET_BY_CLASS[road.roadClass] ?? 0));
 }
 
-// Residential unknown/asphalt preserves #4c5551 (roughness 0.92, offset -1) required by weather/junction contracts.
+// Residential unknown/asphalt preserves #67716c (roughness 0.92, offset -1) required by weather/junction contracts.
 export function resolveRoadSurfaceStyle(road: RoadSegment): RoadSurfaceStyle {
   if (road.surface === "concrete") {
     const isAlley = road.roadClass === "alley";
@@ -136,7 +136,7 @@ export function resolveRoadSurfaceStyle(road: RoadSegment): RoadSurfaceStyle {
     if (road.roadClass === "primary") {
       return {
         styleClass: "primary_asphalt",
-        color: "#3d4542",
+        color: "#57605c",
         roughness: 0.92,
         metalness: 0,
         polygonOffsetFactor: -2,
@@ -146,7 +146,7 @@ export function resolveRoadSurfaceStyle(road: RoadSegment): RoadSurfaceStyle {
     if (road.roadClass === "secondary") {
       return {
         styleClass: "secondary_asphalt",
-        color: "#444d49",
+        color: "#5f6864",
         roughness: 0.92,
         metalness: 0,
         polygonOffsetFactor: -1.5,
@@ -155,7 +155,7 @@ export function resolveRoadSurfaceStyle(road: RoadSegment): RoadSurfaceStyle {
     }
     return {
       styleClass: "residential_asphalt",
-      color: "#4c5551",
+      color: "#67716c",
       roughness: 0.92,
       metalness: 0,
       polygonOffsetFactor: -1,
@@ -167,7 +167,7 @@ export function resolveRoadSurfaceStyle(road: RoadSegment): RoadSurfaceStyle {
     case "primary":
       return {
         styleClass: "primary_asphalt",
-        color: "#3d4542",
+        color: "#57605c",
         roughness: 0.92,
         metalness: 0,
         polygonOffsetFactor: -2,
@@ -176,7 +176,7 @@ export function resolveRoadSurfaceStyle(road: RoadSegment): RoadSurfaceStyle {
     case "secondary":
       return {
         styleClass: "secondary_asphalt",
-        color: "#444d49",
+        color: "#5f6864",
         roughness: 0.92,
         metalness: 0,
         polygonOffsetFactor: -1.5,
@@ -186,7 +186,7 @@ export function resolveRoadSurfaceStyle(road: RoadSegment): RoadSurfaceStyle {
     case "unknown":
       return {
         styleClass: "residential_asphalt",
-        color: "#4c5551",
+        color: "#67716c",
         roughness: 0.92,
         metalness: 0,
         polygonOffsetFactor: -1,
@@ -195,7 +195,7 @@ export function resolveRoadSurfaceStyle(road: RoadSegment): RoadSurfaceStyle {
     case "service":
       return {
         styleClass: "service_pavement",
-        color: "#636862",
+        color: "#767b75",
         roughness: 0.92,
         metalness: 0,
         polygonOffsetFactor: -0.5,

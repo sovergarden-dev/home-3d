@@ -56,24 +56,36 @@ describe("P8 atmosphere rendering contract", () => {
     atmosphere.dispose();
   });
 
-  it("keeps one rain buffer/material and applies dry-wet-dry without mutating world geometry", () => {
+  it("keeps one rain streak buffer/material, animates splash ripples, and applies dry-wet-dry without mutating world geometry", () => {
     const { atmosphere, scene, wet } = layer();
     const group = atmosphere.group;
-    const rain = group.getObjectByName("rain-particles") as THREE.Points;
+    const rain = group.getObjectByName("rain-particles") as THREE.LineSegments;
+    expect(rain).toBeInstanceOf(THREE.LineSegments);
     const positions = rain.geometry.getAttribute("position");
+    expect(positions.count).toBeGreaterThanOrEqual(1200);
     const material = rain.material;
+    const rings = group.getObjectByName("simulation-water-edges") as THREE.InstancedMesh;
+    const rippleMat = rings.material as THREE.ShaderMaterial;
+    expect(rippleMat).toBeInstanceOf(THREE.ShaderMaterial);
+    expect(rippleMat.vertexShader).toContain("\n#ifdef USE_INSTANCING\n");
+
+    atmosphere.update(state({ weather: "sunny" }), true);
+    const sunnyFogDensity = (scene.fog as THREE.FogExp2).density;
     atmosphere.update(state({ weather: "rain" }), true);
     expect(rain.visible).toBe(true);
+    expect((scene.fog as THREE.FogExp2).density).toBeGreaterThan(sunnyFogDensity);
+    const rippleTimeBefore = rippleMat.uniforms["time"]!.value as number;
     atmosphere.tick(0.016);
+    expect(rippleMat.uniforms["time"]!.value).toBeCloseTo(rippleTimeBefore + 0.016);
     atmosphere.update(state(), true);
     expect(rain.visible).toBe(false);
     atmosphere.update(state({ weather: "rain" }), true);
     expect(rain.geometry.getAttribute("position")).toBe(positions);
     expect(rain.material).toBe(material);
-    expect(wet).toEqual([true, false, true]);
+    expect(wet).toEqual([false, true, false, true]);
     atmosphere.invalidateWorld();
     atmosphere.update(state({ weather: "rain" }), true);
-    expect(wet).toEqual([true, false, true, true]);
+    expect(wet).toEqual([false, true, false, true, true]);
     atmosphere.dispose();
     expect(scene.getObjectByName("atmosphere-layer")).toBeUndefined();
   });
