@@ -177,9 +177,9 @@ test("startup keeps input closed until every shader variant settles, across cont
   const [, total] = (await scene.getAttribute("data-startup-variants"))!.split("/").map(Number);
   expect(total).toBe(6);
   await expect(scene).toHaveAttribute("data-startup-variants", "6/6");
-  await expect(scene).toHaveAttribute("data-time-minutes", "420");
-  await page.getByRole("radio", { name: "Chiều", exact: true }).click();
   await expect(scene).toHaveAttribute("data-time-minutes", "930");
+  await page.getByRole("radio", { name: "Tối", exact: true }).click();
+  await expect(scene).toHaveAttribute("data-time-minutes", "1170");
   await expect(splash).toHaveCount(0);
   expect(await pointerTargets(page)).toEqual(["itself", "itself"]);
 });

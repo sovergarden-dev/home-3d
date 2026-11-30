@@ -33,12 +33,12 @@ test("fixed-home shell exposes only the supported controls and build identity", 
     page.locator(".h6-top-info").getByText("Nhà của tôi", { exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("radiogroup", { name: "Thời gian" }).getByRole("radio")).toHaveCount(
-    3,
+    2,
   );
   await expect(page.getByRole("radiogroup", { name: "Thời tiết" }).getByRole("radio")).toHaveCount(
-    3,
+    2,
   );
-  for (const label of ["Sáng", "Chiều", "Tối", "Nắng", "Mây", "Mưa"])
+  for (const label of ["Chiều", "Tối", "Nắng", "Mưa"])
     await expect(page.getByRole("radio", { name: label, exact: true })).toBeVisible();
   await expect(page.getByRole("radio", { name: "Diorama", exact: true })).toBeVisible();
   await expect(page.getByRole("radio", { name: "Mặt bằng", exact: true })).toBeVisible();
@@ -312,6 +312,8 @@ test("owner-provided OSM neighborhood renders and survives a route remount", asy
   await expect(page.locator("#scene-root canvas")).toHaveCount(1);
 
   await page.keyboard.press("2");
+  await expect(scene).toHaveAttribute("data-time-minutes", "1170");
+  await page.keyboard.press("1");
   await expect(scene).toHaveAttribute("data-time-minutes", "930");
   await page.keyboard.press("e");
   await expect(scene).toHaveAttribute("data-weather", "storm");

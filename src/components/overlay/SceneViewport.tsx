@@ -10,6 +10,7 @@ function ViewportInner() {
   const lang = useAppStore((s) => s.language);
   const sceneStatus = useAppStore((s) => s.sceneStatus);
   const viewMode = useAppStore((s) => s.viewMode);
+  const hasSelectedFeature = useAppStore((s) => s.selectedFeature !== null);
   const host = useRef<HTMLDivElement>(null);
   const marker = useRef<HTMLDivElement>(null);
   const runtime = useRef<ReturnType<typeof import("@/engine/demoScene").createDemoScene> | null>(
@@ -156,7 +157,7 @@ function ViewportInner() {
             </button>
           </div>
         </div>
-      ) : viewMode === "diorama" ? (
+      ) : viewMode === "diorama" && !hasSelectedFeature ? (
         <p
           data-testid="scene-hint"
           className="h6-scene-hint pointer-events-none absolute bottom-36 left-4 hidden max-w-56 rounded-lg bg-background/80 px-3 py-2 text-xs text-foreground md:block lg:bottom-5"

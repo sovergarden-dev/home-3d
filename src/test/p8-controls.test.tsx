@@ -13,7 +13,7 @@ beforeEach(() => {
 });
 
 describe("P8 integrated controls (streamlined)", () => {
-  it("switches between the 3 time presets and 3 weather modes without mutating package state", () => {
+  it("switches between the 2 time presets and 2 weather modes without mutating package state", () => {
     const text = JSON.stringify({
       manifest: SYNTHETIC_NEIGHBORHOOD.manifest,
       world: SYNTHETIC_NEIGHBORHOOD,
@@ -28,20 +28,20 @@ describe("P8 integrated controls (streamlined)", () => {
       </>,
     );
     expect(screen.getAllByRole("radio").map((radio) => radio.textContent?.trim())).toEqual([
-      "Sáng",
       "Chiều",
       "Tối",
       "Nắng",
-      "Mây",
       "Mưa",
     ]);
-    fireEvent.click(screen.getByRole("radio", { name: "Chiều" }));
-    expect(useAppStore.getState().timeOfDayMinutes).toBe(930);
     fireEvent.click(screen.getByRole("radio", { name: "Tối" }));
     expect(useAppStore.getState().timeOfDayMinutes).toBe(1170);
+    fireEvent.click(screen.getByRole("radio", { name: "Chiều" }));
+    expect(useAppStore.getState().timeOfDayMinutes).toBe(930);
 
-    fireEvent.click(screen.getByRole("radio", { name: "Mây" }));
-    expect(useAppStore.getState().weather).toBe("cloudy");
+    fireEvent.click(screen.getByRole("radio", { name: "Mưa" }));
+    expect(useAppStore.getState().weather).toBe("storm");
+    fireEvent.click(screen.getByRole("radio", { name: "Nắng" }));
+    expect(useAppStore.getState().weather).toBe("sunny");
     fireEvent.click(screen.getByRole("radio", { name: "Mưa" }));
     expect(useAppStore.getState().weather).toBe("storm");
 
@@ -59,13 +59,13 @@ describe("P8 integrated controls (streamlined)", () => {
     expect(screen.getByRole("radio", { name: "Mưa" })).toHaveAttribute("aria-checked", "true");
   });
 
-  it("supports complete English copy for the 3 time presets and 3 weather modes", () => {
+  it("supports complete English copy for the 2 time presets and 2 weather modes", () => {
     render(<Dock />);
     act(() => useAppStore.getState().setLanguage("en"));
-    for (const name of ["Morning", "Afternoon", "Evening"]) {
+    for (const name of ["Afternoon", "Evening"]) {
       expect(screen.getByRole("radio", { name })).toBeInTheDocument();
     }
-    for (const name of ["Sunny", "Cloudy", "Rain"]) {
+    for (const name of ["Sunny", "Rain"]) {
       expect(screen.getByRole("radio", { name })).toBeInTheDocument();
     }
   });

@@ -56,6 +56,29 @@ export interface LifeDiagnostics {
 export interface LifeGenerationProfile {
   motorbikeToCarRatio: number;
   pedestriansPer100m: number;
+  coreFocusRadius?: number;
+  signalIntersection?: {
+    centerX: number;
+    centerZ: number;
+    innerRadius: number;
+  };
+}
+export type SignalLightState = "green" | "yellow" | "red";
+export interface TrafficSignalPhase {
+  phaseIndex: 0 | 1 | 2 | 3;
+  ns: SignalLightState;
+  ew: SignalLightState;
+}
+const SIGNAL_CYCLE_SECONDS = 24;
+export function resolveTrafficSignalPhase(clockSeconds: number): TrafficSignalPhase {
+  const t =
+    (((Number.isFinite(clockSeconds) ? clockSeconds : 0) % SIGNAL_CYCLE_SECONDS) +
+      SIGNAL_CYCLE_SECONDS) %
+    SIGNAL_CYCLE_SECONDS;
+  if (t < 10) return { phaseIndex: 0, ns: "green", ew: "red" };
+  if (t < 12) return { phaseIndex: 1, ns: "yellow", ew: "red" };
+  if (t < 22) return { phaseIndex: 2, ns: "red", ew: "green" };
+  return { phaseIndex: 3, ns: "red", ew: "yellow" };
 }
 export interface LifeSimulation {
   readonly graph: LifeGraph;
@@ -194,6 +217,7 @@ const pointOnEdge = (
   out: { x: number; z: number; angle: number },
   direction: number,
   kind: LifeKind,
+  seed = 0,
 ) => {
   const d = clamp(distance, 0, edge.length);
   let i = 1;
@@ -206,12 +230,35 @@ const pointOnEdge = (
     bx = edge.points[i * 2]!,
     bz = edge.points[i * 2 + 1]!;
   const angle = Math.atan2(bz - az, bx - ax);
-  // Vehicles converge smoothly to the node before changing edge; sidewalks cross only at graph nodes.
-  const taper = Math.min(1, d / 5, (edge.length - d) / 5);
-  const offset =
-    (isWalker(kind) ? edge.width / 2 + Math.max(0.35, edge.sidewalkWidth / 2) : edge.width / 4) *
-    direction *
-    Math.max(0, taper);
+  const walker = isWalker(kind);
+  // Keep vehicle lanes separated across junctions instead of funneling opposite flows onto a node point.
+  const taper = walker ? Math.max(0, Math.min(1, d / 2.5, (edge.length - d) / 2.5)) : 1;
+  let offset = walker
+    ? (edge.width / 2 + Math.max(0.35, edge.sidewalkWidth / 2)) * direction * taper
+    : edge.direction !== "both"
+      ? 0
+      : (edge.width / 4) * direction;
+  if (!walker && seed !== 0 && edge.width >= 7) {
+    const laneJitter =
+      edge.direction !== "both"
+        ? edge.width >= 9
+          ? kind === "motorbike" || kind === "bicycle"
+            ? ((seed % 3) - 1) * Math.min(2.2, edge.width * 0.22)
+            : ((seed % 2) * 2 - 1) * Math.min(1.4, edge.width * 0.14)
+          : kind === "motorbike" || kind === "bicycle"
+            ? ((seed % 2) * 2 - 1) * Math.min(1.1, edge.width * 0.16)
+            : 0
+        : kind === "motorbike" || kind === "bicycle"
+          ? ((seed % 2) * 2 - 1) * Math.min(0.65, edge.width * 0.08)
+          : 0;
+    const candidate = offset + laneJitter;
+    const maxOffset = Math.max(0, edge.width * 0.48 - lifeRadius(kind));
+    const minOffset =
+      edge.direction === "both" && direction > 0 ? lifeRadius(kind) + 0.1 : -maxOffset;
+    const maxTwoWay =
+      edge.direction === "both" && direction < 0 ? -(lifeRadius(kind) + 0.1) : maxOffset;
+    offset = clamp(candidate, minOffset, maxTwoWay);
+  }
   out.x = ax + (bx - ax) * t - Math.sin(angle) * offset;
   out.z = az + (bz - az) * t + Math.cos(angle) * offset;
   out.angle = direction < 0 ? angle + Math.PI : angle;
@@ -349,6 +396,52 @@ export function createLifeSimulation(
     if (edge.direction !== "forward") outgoing[edge.to]!.push(edge.id * 2 + 1);
   }
   const junctionOwners = new Int32Array(graph.nodes.length).fill(-1);
+  const junctionHeld = new Float32Array(graph.nodes.length);
+  const stuckTime = new Float32Array(caps.ultra);
+  const coreRadius =
+    profile?.coreFocusRadius &&
+    Number.isFinite(profile.coreFocusRadius) &&
+    profile.coreFocusRadius > 0
+      ? profile.coreFocusRadius
+      : null;
+  const coreEdgeIndices: number[] = [];
+  if (coreRadius !== null) {
+    for (const edge of graph.edges) {
+      const fromNode = graph.nodes[edge.from]!;
+      const toNode = graph.nodes[edge.to]!;
+      const midX = (fromNode.x + toNode.x) * 0.5;
+      const midZ = (fromNode.z + toNode.z) * 0.5;
+      if (Math.hypot(midX, midZ) <= coreRadius) coreEdgeIndices.push(edge.id);
+    }
+  }
+  const signalApproachAxis = new Map<number, "ns" | "ew">();
+  if (profile?.signalIntersection) {
+    const { centerX, centerZ, innerRadius } = profile.signalIntersection;
+    for (const edge of graph.edges) {
+      if (edge.length < 14) continue;
+      const fromNode = graph.nodes[edge.from]!;
+      const toNode = graph.nodes[edge.to]!;
+      const dFrom = Math.hypot(fromNode.x - centerX, fromNode.z - centerZ);
+      const dTo = Math.hypot(toNode.x - centerX, toNode.z - centerZ);
+      const axis: "ns" | "ew" =
+        Math.abs(toNode.z - fromNode.z) >= Math.abs(toNode.x - fromNode.x) ? "ns" : "ew";
+      if (edge.direction !== "reverse" && dFrom > innerRadius && dTo <= innerRadius) {
+        signalApproachAxis.set(edge.id * 2, axis);
+      }
+      if (edge.direction !== "forward" && dTo > innerRadius && dFrom <= innerRadius) {
+        signalApproachAxis.set(edge.id * 2 + 1, axis);
+      }
+    }
+  }
+  const releaseJunction = (agent: LifeAgent) => {
+    if (agent.junction >= 0) {
+      if (junctionOwners[agent.junction] === agent.id) {
+        junctionOwners[agent.junction] = -1;
+        junctionHeld[agent.junction] = 0;
+      }
+      agent.junction = -1;
+    }
+  };
   let state = seed >>> 0;
   const random = () => {
     state = (1664525 * state + 1013904223) >>> 0;
@@ -384,9 +477,14 @@ export function createLifeSimulation(
   };
   const place = (agent: LifeAgent, initial: boolean) => {
     const n = graph.edges.length;
-    for (let tries = 0; tries < Math.max(32, n * 4); tries++) {
-      const index = Math.floor(random() * n),
-        edge = graph.edges[index]!;
+    const maxTries = Math.max(32, n * 4);
+    const coreBudget = Math.floor(maxTries * 0.85);
+    for (let tries = 0; tries < maxTries; tries++) {
+      const useCore = coreEdgeIndices.length > 0 && tries < coreBudget;
+      const index = useCore
+        ? coreEdgeIndices[Math.floor(random() * coreEdgeIndices.length)]!
+        : Math.floor(random() * n);
+      const edge = graph.edges[index]!;
       const direction =
         edge.direction === "reverse"
           ? -1
@@ -398,11 +496,16 @@ export function createLifeSimulation(
       if (!suitable(index, agent.kind, direction)) continue;
       const distance = Math.min(edge.length - 0.1, Math.max(0.1, random() * edge.length));
       if (
-        (outgoing[edge.from]!.length > 1 && distance < 6) ||
-        (outgoing[edge.to]!.length > 1 && edge.length - distance < 6)
+        edge.length > 14 &&
+        ((outgoing[edge.from]!.length > 2 && distance < 5) ||
+          (outgoing[edge.to]!.length > 2 && edge.length - distance < 5))
       )
         continue;
-      pointOnEdge(edge, distance, point, direction, agent.kind);
+      pointOnEdge(edge, distance, point, direction, agent.kind, agent.seed);
+      if (!safeAt(point.x, point.z, lifeRadius(agent.kind))) {
+        pointOnEdge(edge, distance, point, direction, agent.kind, 0);
+        if (!safeAt(point.x, point.z, lifeRadius(agent.kind))) continue;
+      }
       if (!roomAt(agent, agent.kind, point.x, point.z)) continue;
       agent.edge = index;
       agent.direction = direction;
@@ -413,9 +516,8 @@ export function createLifeSimulation(
       agent.speed = 0;
       agent.targetSpeed = 0;
       agent.ending = false;
-      if (agent.junction >= 0 && junctionOwners[agent.junction] === agent.id)
-        junctionOwners[agent.junction] = -1;
-      agent.junction = -1;
+      releaseJunction(agent);
+      stuckTime[agent.id] = 0;
       agent.active = true;
       agent.fade = initial ? 1 : 0;
       return true;
@@ -423,11 +525,14 @@ export function createLifeSimulation(
     agent.active = false;
     agent.fade = 0;
     agent.speed = 0;
+    stuckTime[agent.id] = 0;
     return false;
   };
   const populate = (tier: LifeTier) => {
     agents.length = 0;
     junctionOwners.fill(-1);
+    junctionHeld.fill(0);
+    stuckTime.fill(0);
     populatedTier = tier;
     if (!graph.enabled || density === 0) return;
     let totalRoad = 0;
@@ -473,18 +578,28 @@ export function createLifeSimulation(
     const hour = Number.isFinite(settings.hour) ? clamp(settings.hour!, 0, 24) : 12;
     const timeDensity =
       hour < 5 || hour >= 23
-        ? 0.3
-        : (hour >= 6 && hour < 9) || (hour >= 16 && hour < 19)
-          ? 1
-          : 0.75;
+        ? 0.35
+        : coreRadius !== null
+          ? hour >= 6 && hour < 22
+            ? 1
+            : 0.75
+          : (hour >= 6 && hour < 9) || (hour >= 16 && hour < 19)
+            ? 1
+            : 0.75;
     const wet = settings.weather === "rain" || settings.weather === "storm";
     const desired = Math.ceil(agents.length * density * timeDensity * (wet ? 0.85 : 1));
+    const signalPhase = signalApproachAxis.size > 0 ? resolveTrafficSignalPhase(clock) : null;
     for (const agent of agents) {
       if (agent.junction >= 0) {
+        junctionHeld[agent.junction]! += dt;
         const node = graph.nodes[agent.junction]!;
-        if (!agent.active || Math.hypot(agent.x - node.x, agent.z - node.z) > 6.5) {
-          junctionOwners[agent.junction] = -1;
-          agent.junction = -1;
+        if (
+          !agent.active ||
+          Math.hypot(agent.x - node.x, agent.z - node.z) > 4.5 ||
+          junctionHeld[agent.junction]! > 2.8 ||
+          stuckTime[agent.id]! > 1.2
+        ) {
+          releaseJunction(agent);
         }
       }
       const eligible = agent.id < desired && schedule(agent, hour);
@@ -494,10 +609,8 @@ export function createLifeSimulation(
         agent.fade = Math.max(0, agent.fade - 5 * dt);
         if (agent.fade === 0) {
           agent.active = false;
-          if (agent.junction >= 0) {
-            junctionOwners[agent.junction] = -1;
-            agent.junction = -1;
-          }
+          releaseJunction(agent);
+          stuckTime[agent.id] = 0;
           if (agent.ending && eligible) place(agent, false);
         }
         continue;
@@ -529,19 +642,43 @@ export function createLifeSimulation(
         : base * (wet ? 0.78 : 1) * clamp(1 - (settings.floodLevel ?? 0) * 0.55, 0.2, 1);
       const nextNode = agent.direction > 0 ? edge.to : edge.from;
       const remaining = agent.direction > 0 ? edge.length - agent.distance : agent.distance;
+      let waitingAtRed = false;
+      if (signalPhase && !isWalker(agent.kind) && remaining >= 2.2 && remaining <= 7.5) {
+        const directedKey = agent.edge * 2 + (agent.direction < 0 ? 1 : 0);
+        const axis = signalApproachAxis.get(directedKey);
+        if (axis) {
+          const aspect = signalPhase[axis];
+          if (aspect === "red" || (aspect === "yellow" && remaining > 3.2)) {
+            agent.targetSpeed = 0;
+            waitingAtRed = true;
+          }
+        }
+      }
       let mustYield = false;
-      if (remaining < 7 && outgoing[nextNode]!.length > 1 && agent.kind !== "vendor") {
+      if (remaining < 4.5 && outgoing[nextNode]!.length > 2 && agent.kind !== "vendor") {
+        if (agent.junction !== nextNode) releaseJunction(agent);
         if (junctionOwners[nextNode] === -1) {
           junctionOwners[nextNode] = agent.id;
+          junctionHeld[nextNode] = 0;
           agent.junction = nextNode;
         } else if (junctionOwners[nextNode] !== agent.id) {
           agent.targetSpeed = 0;
           mustYield = true;
         }
       }
-      agent.speed += clamp(agent.targetSpeed - agent.speed, -5 * dt, 2 * dt);
-      if (mustYield && remaining < 6.5) {
+      agent.speed += clamp(agent.targetSpeed - agent.speed, -6 * dt, 2.5 * dt);
+      if (waitingAtRed && remaining < 3.4) {
         agent.speed = 0;
+        stuckTime[agent.id] = 0;
+        continue;
+      }
+      if (mustYield && remaining >= 1.2 && remaining < 4.2) {
+        agent.speed = 0;
+        stuckTime[agent.id]! += dt;
+        if (stuckTime[agent.id]! > 4.5) {
+          agent.ending = true;
+          releaseJunction(agent);
+        }
         continue;
       }
       let distance = agent.distance + agent.speed * dt * agent.direction;
@@ -551,33 +688,72 @@ export function createLifeSimulation(
         const node = agent.direction > 0 ? edge.to : edge.from;
         const choices = outgoing[node]!;
         let chosen = -1;
+        const nodeDist = Math.hypot(graph.nodes[node]!.x, graph.nodes[node]!.z);
+        if (coreRadius !== null && nodeDist > coreRadius + 55) {
+          let bestDist = Infinity;
+          for (let j = 0; j < choices.length; j++) {
+            const encoded = choices[(j + agent.id + agent.transitions) % choices.length]!;
+            const index = Math.floor(encoded / 2),
+              direction = encoded % 2 ? -1 : 1;
+            if (index === agent.edge || !suitable(index, agent.kind, direction)) continue;
+            const candEdge = graph.edges[index]!;
+            const farNode = graph.nodes[direction > 0 ? candEdge.to : candEdge.from]!;
+            const farDist = Math.hypot(farNode.x, farNode.z);
+            if (farDist < bestDist) {
+              bestDist = farDist;
+              chosen = encoded;
+            }
+          }
+          if (chosen >= 0 && bestDist > nodeDist && nodeDist > coreRadius + 75) {
+            agent.ending = true;
+            agent.speed = 0;
+            releaseJunction(agent);
+            continue;
+          }
+        }
         // Deterministic rotating priority; no disconnected jump and no U-turn into a following queue.
-        for (let j = 0; j < choices.length; j++) {
-          const encoded = choices[(j + agent.id + agent.transitions) % choices.length]!;
-          const index = Math.floor(encoded / 2),
-            direction = encoded % 2 ? -1 : 1;
-          if (index !== agent.edge && suitable(index, agent.kind, direction)) {
-            chosen = encoded;
-            break;
+        if (chosen < 0) {
+          for (let j = 0; j < choices.length; j++) {
+            const encoded = choices[(j + agent.id + agent.transitions) % choices.length]!;
+            const index = Math.floor(encoded / 2),
+              direction = encoded % 2 ? -1 : 1;
+            if (index !== agent.edge && suitable(index, agent.kind, direction)) {
+              chosen = encoded;
+              break;
+            }
           }
         }
         if (chosen < 0) {
           agent.ending = true;
           agent.speed = 0;
+          releaseJunction(agent);
           continue;
         }
         nextEdge = Math.floor(chosen / 2);
         nextDirection = chosen % 2 ? -1 : 1;
         distance = nextDirection > 0 ? 0.001 : graph.edges[nextEdge]!.length - 0.001;
       }
-      pointOnEdge(graph.edges[nextEdge]!, distance, point, nextDirection, agent.kind);
+      const edgeObj = graph.edges[nextEdge]!;
+      pointOnEdge(edgeObj, distance, point, nextDirection, agent.kind, agent.seed);
+      if (!safeAt(point.x, point.z, lifeRadius(agent.kind))) {
+        pointOnEdge(edgeObj, distance, point, nextDirection, agent.kind, 0);
+      }
       if (
         !safeAt(point.x, point.z, lifeRadius(agent.kind)) ||
         !roomAt(agent, agent.kind, point.x, point.z)
       ) {
-        agent.speed = 0;
+        agent.speed = Math.max(0, agent.speed - 9 * dt);
+        if (!waitingAtRed && agent.kind !== "vendor" && !waitAtCrossing) {
+          stuckTime[agent.id]! += dt;
+          if (stuckTime[agent.id]! > 4.5) {
+            agent.ending = true;
+            releaseJunction(agent);
+          }
+        }
         continue;
       }
+      const moved = Math.hypot(point.x - agent.x, point.z - agent.z);
+      stuckTime[agent.id] = moved > 0.02 || waitingAtRed ? 0 : stuckTime[agent.id]! + dt;
       if (nextEdge !== agent.edge) {
         agent.transitions++;
         diagnostics.edgeTransitions!++;

@@ -341,8 +341,8 @@ export const vi = {
   ],
   aboutShortcutsTitle: "Phím tắt nhanh",
   aboutShortcuts: [
-    { keys: "1 / 2 / 3 / 4", action: "Đổi nhanh Sáng · Chiều · Tối · Hoàng hôn 17:45" },
-    { keys: "Q / W / E", action: "Đổi thời tiết Nắng · Mây · Mưa" },
+    { keys: "1 / 2 / 3", action: "Đổi nhanh Chiều · Tối · Hoàng hôn 17:45" },
+    { keys: "Q / E", action: "Đổi thời tiết Nắng · Mưa" },
     { keys: "M", action: "Chuyển góc nhìn Diorama ↔ Mặt bằng" },
     { keys: "H / R / Esc", action: "Về tâm Nhà mình, đóng chọn hoặc thoát POV" },
     { keys: "+ / -", action: "Phóng to hoặc thu nhỏ góc nhìn" },

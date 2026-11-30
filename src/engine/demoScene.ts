@@ -1,6 +1,7 @@
 import { createIllustrativeDetails } from "./illustration/details";
 import { createLifeRuntime } from "./life/runtime";
 import { bindLifeCommands, resetLifeSession, updateLifeStatus } from "./life/session";
+import { resolveTrafficSignalPhase } from "./life/simulation";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { bindCapture } from "./capture";
@@ -603,7 +604,14 @@ export function createDemoScene(
     span = frame.span;
     dioramaSpan = dioramaFocusSpan(snapshot.world);
     const lifeProfile =
-      snapshot.world === HOME_NEIGHBORHOOD ? HOME_ENRICHMENT?.generator.life : undefined;
+      snapshot.world === HOME_NEIGHBORHOOD
+        ? {
+            motorbikeToCarRatio: 6,
+            pedestriansPer100m: HOME_ENRICHMENT?.generator?.life?.pedestriansPer100m ?? 3.5,
+            coreFocusRadius: 200,
+            signalIntersection: { centerX: -17, centerZ: 19, innerRadius: 14 },
+          }
+        : undefined;
     life = createLifeRuntime({
       world: snapshot.world,
       camera: perspectiveCamera,
@@ -619,6 +627,7 @@ export function createDemoScene(
       invalidate: scheduleFrame,
     });
     scene.add(life.group);
+    worldBundle?.setTrafficSignal(resolveTrafficSignalPhase(life.simulation.clock));
     planPanRevision = 0;
     // Effects anchor to the mounted world frame instead of a fixed origin.
     atmosphere.group.position.set(homeCentre.x, 0, homeCentre.z);
@@ -1074,6 +1083,7 @@ export function createDemoScene(
     // Keep that final draw even when update() consumes the pending pose change.
     const lifeFrameRequested = lifeActive();
     life?.update(delta, frameSnapshot.p50Ms ? 1000 / frameSnapshot.p50Ms : 60);
+    if (life) worldBundle?.setTrafficSignal(resolveTrafficSignalPhase(life.simulation.clock));
     if (life && now - lastPassbyAt > 1000 && useAppStore.getState().soundOn) {
       lastPassbyAt = now;
       const agent = life.simulation.agents.find((a) => a.active && a.kind === "motorbike");

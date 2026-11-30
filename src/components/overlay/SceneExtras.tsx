@@ -107,13 +107,16 @@ export function SceneExtras() {
   };
 
   return (
-    <div ref={containerRef} className="h6-scene-extras pointer-events-auto relative">
+    <div
+      ref={containerRef}
+      className="h6-scene-extras pointer-events-none relative flex items-end self-stretch"
+    >
       {open && (
         <div
           id="scene-extras-popover"
           role="dialog"
           aria-label={t.extras.label}
-          className="glass absolute bottom-full right-0 mb-2 flex max-h-[70vh] min-w-60 max-w-[calc(100vw-2rem)] flex-col gap-1.5 overflow-y-auto rounded-2xl bg-background/95 p-2.5 shadow-lg"
+          className="glass pointer-events-auto absolute bottom-full right-0 mb-2 flex max-h-[70vh] min-w-60 max-w-[calc(100vw-2rem)] flex-col gap-1.5 overflow-y-auto rounded-2xl bg-background/95 p-2.5 shadow-lg"
         >
           <div className="flex flex-col gap-1 px-1 py-1">
             <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
@@ -250,8 +253,8 @@ export function SceneExtras() {
         onClick={() => setOpen((value) => !value)}
         className={
           active
-            ? "ctl h-11 w-11 rounded-2xl bg-primary text-primary-foreground shadow-lg"
-            : "ctl glass h-11 w-11 rounded-2xl text-foreground hover:bg-secondary shadow-lg"
+            ? "ctl pointer-events-auto h-11 w-11 rounded-2xl bg-primary text-primary-foreground shadow-lg"
+            : "ctl glass pointer-events-auto h-11 w-11 rounded-2xl text-foreground hover:bg-secondary shadow-lg"
         }
       >
         <SlidersHorizontal className="h-4 w-4" />
