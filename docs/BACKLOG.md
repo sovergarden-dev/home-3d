@@ -1,8 +1,8 @@
 # Backlog — Codex tiếp quản
 
-## Hiện hành từ 29/11/2026 — Khu phố lõi 180 m, cụm tâm & chuỗi nâng cấp Wave 1–5 (PR #35 → #47)
+## Hiện hành từ 30/11/2026 — Khu phố lõi 180 m, cụm tâm & chuỗi nâng cấp Wave 1–5 (PR #35 → #49)
 
-- **Trạng thái `main`:** đã hợp nhất PR #47 tại `6aa7b139f8a09f4ee041f4588ed250bf4a2978b9` (PR CI `46236392252` 4/4 PASS sau 1 lượt rerun WebKit H6; `main` CI `46237642378` 4/4 PASS, WebKit H6 `17.731 / 18.600 ms`, `−4,67 %`). Toàn bộ tag lịch sử (`audit/2026-11-09`, `audit/2026-11-10`, `audit/2026-11-11`, `audit/2026-11-11-receipts`, `baseline/p10-published`, `handoff/2026-11-11-grok`, `handoff/2026-11-12-grok`) và bất biến G1 (`cd4f0146fd3399d0995111bd19a46751c86e0347a56d3e2a770a4832852a7ce3`) đều giữ nguyên.
+- **Trạng thái `main`:** đã hợp nhất PR #49 tại `7f291c5396a69ebe744717ac4125c8d12a7f068a` (PR CI `46375515130` 4/4 PASS sau 1 lượt rerun WebKit `141709796604`; `main` CI `46378713957` 4/4 PASS). Toàn bộ tag lịch sử (`audit/2026-11-09`, `audit/2026-11-10`, `audit/2026-11-11`, `audit/2026-11-11-receipts`, `baseline/p10-published`, `handoff/2026-11-11-grok`, `handoff/2026-11-12-grok`) và bất biến G1 (`cd4f0146fd3399d0995111bd19a46751c86e0347a56d3e2a770a4832852a7ce3`) đều giữ nguyên.
 - **Các bước đã hoàn tất từ PR #35 → #47:**
   - PR #35 (`7e869db1`) & #36 (`7a69e36a`): khép 3 mục P3 tồn đọng (khôi phục focus sau `<main inert>`, chặn phím POV dưới splash, căn `.h6-scene-hint`), rút gọn nhãn nhà tâm và loại z-fighting đường đồng phẳng.
   - PR #37 (`8db9242b`) & #38 (`8700fc98`): kết hợp khối Overture / Open Buildings với 15 công trình cụm tâm, thu gọn phạm vi hiển thị về lõi 180 m, loại slab ngầm và tách scene E2E giữ CI xanh 4/4.
@@ -15,6 +15,8 @@
   - Wave 5C — PR #45 (`04e4a357`, CI `46228660693` 4/4): thanh kéo giờ liên tục `00:00–23:55` trong `SceneExtras`, 4 preset camera fly-to (`Mặt tiền 58`, `Ngã tư`, `Trần Hưng Đạo`, `Toàn khu`), và nút sao chép/khôi phục góc nhìn `#v=1&...`. (Bỏ qua Wave 5D thời tiết realtime theo quyết định chủ sở hữu.)
   - Wave 5E — PR #46 (`e41d0bf9`, CI `46231402307` 4/4): thay `RealStreetControl` trên `/` bằng `HomeRealStreetButton` (portal thuần, không kéo Radix/session/georef lúc tải đầu), tách `PovOverlay`, dynamic import `postcard` & `deepLink`, giảm vỏ JS từ `157.375 B` xuống **`136.473 B` gzip** (`-13,3 %`).
   - Wave 5 polish — PR #47 (`6aa7b139`, CI `46237642378` 4/4): xử lý 6 điểm rà soát sau Wave 5 (`confirm()` đồng bộ + focus trap `Tab`/`Shift+Tab` + tự đóng khi rời `ready` ở `HomeRealStreetButton`, biển tên đường `FrontSide` 2 mặt, đăng ký dispose 3 `InstancedMesh`, render frame cuối fly-to `t = 1,0`, và đồng bộ biên nhận PR #46; `check:bundle` **`136.678 B` gzip**).
+  - PR #48 (`99f7af53`, CI `46242594484` 4/4): đồng bộ biên nhận PR #47 và tổng kết Wave 5.
+  - PR #49 (`7f291c53`, CI `46378713957` 4/4): bỏ 4 xe máy vỉa hè trước nhà #58–#64, sửa deadlock giao lộ (`junctionOwners` qua cạnh ngắn OSM), dồn mật độ lõi `<= 200 m` & đồng bộ 4 cột đèn giao thông, tinh gọn dock còn `Chiều | Tối` / `Nắng | Mưa` (`defaultTime: 930`), sửa chính tả `Sang Sáng`, ẩn `SHA` rỗng, ẩn `scene-hint` khi mở inspector & căn `#scene-extras-popover` không đè `<Dock />` (`check:bundle` **`136.540 B` gzip**).
 - **Biên nhận GPU vật lý & Lighthouse Wave 5E (`179dc259`, Chrome `158` headed, `NVIDIA GeForce GTX 1660 Ti`, driver `32.0.16.1074`, `1440×900`, `DPR 1`, `harnessTreeClean: true`):** cả `4/4` kịch bản × 600 bước đều **`MET`** (`fps.p50 = 141,61–143,99 >= 55`, `frameMs.max = 13,20–21,00 ms <= 50 ms`, `drawCalls = 60–121 <= 200`, `triangles = 105.106–128.832 <= 800.000`, `adapterUpperBoundBytes = 291.688.448 B <= 350.000.000 B` `MET`, `perProcessPeakBytes = 298.704.896 B`, `errors: []`, `externalHosts: []`). Lighthouse local gzip (`179dc259`, `13.6.0`): Accessibility `100/100` (Mobile & Desktop), Performance Mobile **`68`** (`FCP/LCP 908,8 ms`), Desktop **`80`** (`FCP/LCP 250,0 ms`).
 - **Lộ trình nền trước đó (PR #24 → #34):**
   - PR #24 (`74ca7149`) & PR-0 (#25 `64952ee8`): tích hợp khu phố OSM canonical (`138` đường, `317` công trình, ODbL 1.0) + companion G1 do chủ dự án phê duyệt ([GROK_HANDOFF.md](GROK_HANDOFF.md)), khoá `g1-pin.test.ts` và ngân sách hình học trong CI.
@@ -26,7 +28,7 @@
   - PR #32 (`a0e5fda6`): đồng bộ nhật ký PR #23–#31, làm rõ `AGENTS.md`, dọn export/type nội bộ thừa.
   - PR-6 (#33 `c5cbeeb5`, runtime `17c93f83`): `planMassingFacades` (`70` nhà có ban công + `8` cửa hàng trục chính = `242` hộp trong `1` `InstancedMesh`, golden `27323e0c…`) + mở khoá `desktop-benchmark.mjs` cho `mode === "home"` (vẫn chặn cứng `mode === "private"`).
   - PR #34 (`a0adff11`, CI `44228405210` 4/4): đồng bộ `AUDIT_PACKET.md`, `CODEX_LOG.md`, `BACKLOG.md` và `docs/index.md` (`24/24` tài liệu).
-- **Các mục giữ nhãn trung thực cho giai đoạn sau (`NOT_VERIFIED` / `REAL_WORLD_NOT_VERIFIED` / `NOT_DONE`):** khảo sát thực địa, ranh lô, cao độ đo đạc, model kiến trúc sư (P6) và bản quét nhà hoàn thiện (P11) tại lô tâm; đo lại trên trình duyệt/GPU khác hoặc `DPR > 1`; thiết bị thật iOS Safari / Android; chọn `LICENSE`; Publish lên `nhacvl.lovable.app` và deploy riêng tư Cloudflare Workers + Access ([AUDIT_PACKET.md](AUDIT_PACKET.md)).
+- **Các mục giữ nhãn trung thực cho giai đoạn sau (`NOT_VERIFIED` / `REAL_WORLD_NOT_VERIFIED` / `NOT_DONE`):** khảo sát thực địa, ranh lô, cao độ đo đạc, model kiến trúc sư (P6) và bản quét nhà hoàn thiện (P11) tại lô tâm; đo lại trên trình duyệt/GPU khác hoặc `DPR > 1`; thiết bị thật iOS Safari / Android; chọn `LICENSE`; bấm Publish lại `nhacvl.lovable.app` sau PR #49/#50 và deploy riêng tư Cloudflare Workers + Access ([AUDIT_PACKET.md](AUDIT_PACKET.md)).
 
 ## Hiện hành từ 11/11/2026 (lịch sử đóng băng trước khi nạp khu phố canonical)
 

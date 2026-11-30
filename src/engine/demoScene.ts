@@ -507,6 +507,7 @@ export function createDemoScene(
     bundle.layers.props.add(surroundings.props);
     surroundingsNightLights = createSurroundingsNightLights(plan);
     surroundingsNightLights.setNight(isNightLighting());
+    surroundingsNightLights.setWet(atmosphere.rainVisible);
     scene.add(surroundingsNightLights.group);
     host.dataset["surroundingsTier"] = tier;
     host.dataset["surroundingsTrees"] = String(plan.trees.length);
@@ -853,7 +854,10 @@ export function createDemoScene(
     hemisphere,
     sun,
     moon,
-    onRoadWet: (wet) => worldBundle?.setRoadWet(wet),
+    onRoadWet: (wet) => {
+      worldBundle?.setRoadWet(wet);
+      surroundingsNightLights?.setWet(wet);
+    },
     host,
     tier: renderer.capabilities.maxTextureSize <= 4096 ? "low" : "mid",
     festivalsEnabled: true,
