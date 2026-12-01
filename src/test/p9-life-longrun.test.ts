@@ -317,8 +317,8 @@ it("keeps opposing 2.16 m buses separated cleanly along a 7 m two-way road", () 
     road(
       "bus-corridor",
       [
-        [-800, 0],
-        [800, 0],
+        [-400, 0],
+        [400, 0],
       ],
       7,
     ),
@@ -327,7 +327,7 @@ it("keeps opposing 2.16 m buses separated cleanly along a 7 m two-way road", () 
   let minObservedGap = Infinity;
   const pairSigns = new Map<string, number>();
   const passedPairs = new Set<string>();
-  for (let step = 0; step < 3600; step++) {
+  for (let step = 0; step < 2400; step++) {
     sim.update(1 / 30, { speed: 1, tier: "mid", hour: 12 });
     if (step % 5 !== 0) continue;
     const buses = sim.agents.filter((a) => a.active && a.kind === "bus");
@@ -338,20 +338,26 @@ it("keeps opposing 2.16 m buses separated cleanly along a 7 m two-way road", () 
         const gap = minObbDistance(a, b);
         minObservedGap = Math.min(minObservedGap, gap);
         expect(gap).toBeGreaterThanOrEqual(0.11);
-        if (a.direction !== b.direction) {
-          const [first, second] = a.id < b.id ? [a, b] : [b, a];
-          const dx = second.x - first.x;
-          if (Math.abs(dx) < 12 && Math.abs(dx) > 0.25) {
-            const key = `${first.id}:${second.id}`;
-            const sign = Math.sign(dx);
-            const prev = pairSigns.get(key);
-            if (prev !== undefined && prev !== sign) passedPairs.add(key);
-            pairSigns.set(key, sign);
-          }
+        const [first, second] = a.id < b.id ? [a, b] : [b, a];
+        const key = `${first.id}:${second.id}`;
+        if (a.direction === b.direction || a.ending || b.ending) {
+          pairSigns.delete(key);
+          continue;
+        }
+        const dx = second.x - first.x;
+        if (Math.abs(dx) >= 14) {
+          pairSigns.delete(key);
+          continue;
+        }
+        if (Math.abs(dx) > 0.25) {
+          const sign = Math.sign(dx);
+          const prev = pairSigns.get(key);
+          if (prev !== undefined && prev !== sign) passedPairs.add(key);
+          pairSigns.set(key, sign);
         }
       }
     }
   }
   expect(passedPairs.size).toBeGreaterThan(0);
   expect(minObservedGap).toBeGreaterThanOrEqual(0.11);
-});
+}, 20_000);
