@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { createLifeSimulation, lifeRadius, type LifeKind } from "@/engine/life/simulation";
+import { LIFE_DIMENSIONS } from "@/engine/life/dimensions";
+import { createLifeSimulation, type LifeKind } from "@/engine/life/simulation";
 import type { Lot, Position2, RoadSegment, WorldData } from "@/world/schema";
 
 import { provenance, road, world } from "./fixtures/p9-longrun-world";
@@ -13,6 +14,97 @@ const emptyLot = (status: Lot["status"] = "empty"): Lot => ({
   geometry: { type: "Polygon", coordinates: [[]] },
   provenance,
 });
+
+const pointToSegDist = (px: number, pz: number, ax: number, az: number, bx: number, bz: number) => {
+  const vx = bx - ax;
+  const vz = bz - az;
+  const lenSq = vx * vx + vz * vz || 1;
+  const t = Math.max(0, Math.min(1, ((px - ax) * vx + (pz - az) * vz) / lenSq));
+  return Math.hypot(px - (ax + vx * t), pz - (az + vz * t));
+};
+
+const cornersOf = (x: number, z: number, angle: number, halfLength: number, halfWidth: number) => {
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  const fx = c * halfLength;
+  const fz = s * halfLength;
+  const sx = -s * halfWidth;
+  const sz = c * halfWidth;
+  return [
+    [x + fx + sx, z + fz + sz],
+    [x + fx - sx, z + fz - sz],
+    [x - fx - sx, z - fz - sz],
+    [x - fx + sx, z - fz + sz],
+  ] as const;
+};
+
+const segmentsIntersect = (
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  cx: number,
+  cz: number,
+  dx: number,
+  dz: number,
+) => {
+  const ccw = (p1x: number, p1z: number, p2x: number, p2z: number, p3x: number, p3z: number) =>
+    (p3z - p1z) * (p2x - p1x) - (p2z - p1z) * (p3x - p1x);
+  const d1 = ccw(cx, cz, dx, dz, ax, az);
+  const d2 = ccw(cx, cz, dx, dz, bx, bz);
+  const d3 = ccw(ax, az, bx, bz, cx, cz);
+  const d4 = ccw(ax, az, bx, bz, dx, dz);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+};
+
+const minObbDistance = (
+  a: { x: number; z: number; rotation: number; kind: LifeKind },
+  b: { x: number; z: number; rotation: number; kind: LifeKind },
+) => {
+  const da = LIFE_DIMENSIONS[a.kind];
+  const db = LIFE_DIMENSIONS[b.kind];
+  const polyA = cornersOf(a.x, a.z, a.rotation, da.halfLength, da.halfWidth);
+  const polyB = cornersOf(b.x, b.z, b.rotation, db.halfLength, db.halfWidth);
+  const insideConvex = (px: number, pz: number, poly: readonly (readonly [number, number])[]) => {
+    let pos = 0;
+    let neg = 0;
+    for (let i = 0; i < 4; i++) {
+      const p1 = poly[i]!;
+      const p2 = poly[(i + 1) % 4]!;
+      const cross = (p2[0] - p1[0]) * (pz - p1[1]) - (p2[1] - p1[1]) * (px - p1[0]);
+      if (cross > 1e-9) pos++;
+      if (cross < -1e-9) neg++;
+    }
+    return pos === 0 || neg === 0;
+  };
+  for (const [px, pz] of polyA) if (insideConvex(px, pz, polyB)) return 0;
+  for (const [px, pz] of polyB) if (insideConvex(px, pz, polyA)) return 0;
+  for (let i = 0; i < 4; i++) {
+    const a1 = polyA[i]!;
+    const a2 = polyA[(i + 1) % 4]!;
+    for (let j = 0; j < 4; j++) {
+      const b1 = polyB[j]!;
+      const b2 = polyB[(j + 1) % 4]!;
+      if (segmentsIntersect(a1[0], a1[1], a2[0], a2[1], b1[0], b1[1], b2[0], b2[1])) return 0;
+    }
+  }
+  let best = Infinity;
+  for (const [px, pz] of polyA) {
+    for (let i = 0; i < 4; i++) {
+      const e1 = polyB[i]!;
+      const e2 = polyB[(i + 1) % 4]!;
+      best = Math.min(best, pointToSegDist(px, pz, e1[0], e1[1], e2[0], e2[1]));
+    }
+  }
+  for (const [px, pz] of polyB) {
+    for (let i = 0; i < 4; i++) {
+      const e1 = polyA[i]!;
+      const e2 = polyA[(i + 1) % 4]!;
+      best = Math.min(best, pointToSegDist(px, pz, e1[0], e1[1], e2[0], e2[1]));
+    }
+  }
+  return best;
+};
 
 describe("P9 life long-run invariants", () => {
   it("runs 600 seconds over a synthetic crossing with separation on every sampled step", () => {
@@ -38,13 +130,8 @@ describe("P9 life long-run invariants", () => {
         );
         for (let i = 0; i < activeVehicles.length; i++)
           for (let j = i + 1; j < activeVehicles.length; j++)
-            expect(
-              Math.hypot(
-                activeVehicles[i]!.x - activeVehicles[j]!.x,
-                activeVehicles[i]!.z - activeVehicles[j]!.z,
-              ),
-            ).toBeGreaterThanOrEqual(
-              lifeRadius(activeVehicles[i]!.kind) + lifeRadius(activeVehicles[j]!.kind) + 0.1,
+            expect(minObbDistance(activeVehicles[i]!, activeVehicles[j]!)).toBeGreaterThanOrEqual(
+              0.1,
             );
       }
       if (sim.agents.some((agent, index) => `${agent.x}:${agent.z}` !== before[index])) {
@@ -223,4 +310,48 @@ it("keeps exact tier caps, disables low-tier animals and degrades on observed FP
   sim.update(0, { tier: "ultra", fps: 15, speed: 0 });
   expect(sim.diagnostics.tier).toBe("low");
   expect(sim.agents.length).toBeLessThanOrEqual(60);
+});
+
+it("keeps opposing 2.16 m buses separated cleanly along a 7 m two-way road", () => {
+  const corridor = world([
+    road(
+      "bus-corridor",
+      [
+        [-800, 0],
+        [800, 0],
+      ],
+      7,
+    ),
+  ]);
+  const sim = createLifeSimulation(corridor, 23, { motorbikeToCarRatio: 1, pedestriansPer100m: 0 });
+  let minObservedGap = Infinity;
+  const pairSigns = new Map<string, number>();
+  const passedPairs = new Set<string>();
+  for (let step = 0; step < 3600; step++) {
+    sim.update(1 / 30, { speed: 1, tier: "mid", hour: 12 });
+    if (step % 5 !== 0) continue;
+    const buses = sim.agents.filter((a) => a.active && a.kind === "bus");
+    for (let i = 0; i < buses.length; i++) {
+      for (let j = i + 1; j < buses.length; j++) {
+        const a = buses[i]!;
+        const b = buses[j]!;
+        const gap = minObbDistance(a, b);
+        minObservedGap = Math.min(minObservedGap, gap);
+        expect(gap).toBeGreaterThanOrEqual(0.11);
+        if (a.direction !== b.direction) {
+          const [first, second] = a.id < b.id ? [a, b] : [b, a];
+          const dx = second.x - first.x;
+          if (Math.abs(dx) < 12 && Math.abs(dx) > 0.25) {
+            const key = `${first.id}:${second.id}`;
+            const sign = Math.sign(dx);
+            const prev = pairSigns.get(key);
+            if (prev !== undefined && prev !== sign) passedPairs.add(key);
+            pairSigns.set(key, sign);
+          }
+        }
+      }
+    }
+  }
+  expect(passedPairs.size).toBeGreaterThan(0);
+  expect(minObservedGap).toBeGreaterThanOrEqual(0.11);
 });
