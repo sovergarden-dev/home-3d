@@ -1,7 +1,12 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
+import { LIFE_DIMENSIONS, LIFE_KINDS, type LifeKind } from "@/engine/life/dimensions";
 import { createLifeRenderer } from "@/engine/life/rendering";
-import { createLifeSimulation } from "@/engine/life/simulation";
+import {
+  createLifeSimulation,
+  type LifeAgent,
+  type LifeSimulation,
+} from "@/engine/life/simulation";
 import type { WorldData } from "@/world/schema";
 
 const world = {
@@ -63,19 +68,31 @@ describe("P9 presentation resource ownership", () => {
     scene.add(rendering.group);
     const meshes = rendering.group.children.slice() as THREE.InstancedMesh[];
     const disposed: string[] = [];
-    for (const mesh of meshes) mesh.addEventListener("dispose", () => disposed.push(mesh.name));
-    expect(meshes).toHaveLength(11);
+    let disposedGeometries = 0;
+    let disposedMaterials = 0;
+    for (const mesh of meshes) {
+      mesh.addEventListener("dispose", () => disposed.push(mesh.name));
+      mesh.geometry.addEventListener("dispose", () => {
+        disposedGeometries++;
+      });
+      (mesh.material as THREE.Material).addEventListener("dispose", () => {
+        disposedMaterials++;
+      });
+    }
+    expect(meshes).toHaveLength(21);
     expect(meshes.some((mesh) => mesh.name === "life-headlamps")).toBe(true);
     rendering.dispose();
     rendering.dispose();
     expect(disposed.sort()).toEqual(meshes.map((mesh) => mesh.name).sort());
+    expect(disposedGeometries).toBe(21);
+    expect(disposedMaterials).toBe(21);
     expect(scene.children).toHaveLength(0);
     expect(rendering.group.children).toHaveLength(0);
     simulation.dispose();
   });
 });
 
-it("enlarges only Diorama presentation while preserving actor positions and resource counts", () => {
+it("keeps true 1:1 presentation invariant under setDiorama while preserving actor positions and resource counts", () => {
   const simulation = createLifeSimulation(world, 42),
     rendering = createLifeRenderer(simulation);
   rendering.update(1, { speed: 1, visible: true, hour: 12 });
@@ -92,9 +109,9 @@ it("enlarges only Diorama presentation while preserving actor positions and reso
   expect(enlarged.elements[12]).toBe(before.elements[12]);
   expect(enlarged.elements[14]).toBe(before.elements[14]);
   const scale = (matrix: THREE.Matrix4) => new THREE.Vector3().setFromMatrixScale(matrix).x;
-  expect(scale(enlarged) / scale(before)).toBeCloseTo(mesh.name === "life-pedestrian" ? 2 : 1.6, 4);
+  expect(scale(enlarged) / scale(before)).toBeCloseTo(1, 4);
   expect(JSON.stringify(simulation.agents)).toBe(actors);
-  expect(meshes).toHaveLength(11);
+  expect(meshes).toHaveLength(21);
   rendering.setDiorama(false);
   rendering.update(0, { speed: 0, visible: true, hour: 12 });
   const restored = new THREE.Matrix4();
@@ -102,4 +119,201 @@ it("enlarges only Diorama presentation while preserving actor positions and reso
   expect(restored.elements).toEqual(before.elements);
   rendering.dispose();
   simulation.dispose();
+});
+
+const stubSimulation = (agents: LifeAgent[], tier: "low" | "mid"): LifeSimulation => ({
+  graph: {
+    enabled: true,
+    disabledReason: "",
+    edges: [],
+    nodes: [],
+    bounds: [-10, -10, 10, 10],
+  },
+  agents,
+  clock: 0,
+  diagnostics: {
+    agentCount: agents.length,
+    simulatedSeconds: 0,
+    droppedCatchup: 0,
+    graphEnabled: true,
+    tier,
+    fps: 60,
+  },
+  update() {},
+  dispose() {},
+});
+
+const makeAgent = (id: number, kind: LifeKind, rotation = 0): LifeAgent => ({
+  id,
+  kind,
+  x: 0,
+  y: 0,
+  z: 0,
+  rotation,
+  speed: 0,
+  targetSpeed: 0,
+  edge: 0,
+  distance: 0,
+  fade: 1,
+  active: true,
+  seed: id,
+  direction: 1,
+  ending: false,
+  transitions: 0,
+  junction: -1,
+});
+
+describe("P9 true 1:1 scale, fixed non-tinted materials, heading and lamps", () => {
+  it.each(["low", "mid"] as const)(
+    "grounds all 10 life kinds at Y=0 with exact metric bounds and non-tinted fixed meshes at %s tier",
+    (tier) => {
+      const agents = LIFE_KINDS.map((kind, i) => makeAgent(i + 1, kind, 0));
+      const sim = stubSimulation(agents, tier);
+      const rendering = createLifeRenderer(sim);
+      rendering.update(0, { visible: true, hour: 12 });
+
+      const children = rendering.group.children as THREE.InstancedMesh[];
+      expect(children).toHaveLength(21);
+      const byName = new Map(children.map((m) => [m.name, m]));
+
+      const size = new THREE.Vector3();
+      const unionBox = new THREE.Box3();
+      const variantMat = new THREE.Matrix4();
+      const fixedMat = new THREE.Matrix4();
+      for (const kind of LIFE_KINDS) {
+        const variantMesh = byName.get(`life-${kind}`)!;
+        const fixedMesh = byName.get(`life-${kind}-fixed`)!;
+        expect(variantMesh).toBeDefined();
+        expect(fixedMesh).toBeDefined();
+        expect(variantMesh.count).toBe(1);
+        expect(fixedMesh.count).toBe(1);
+        expect(variantMesh.instanceColor).not.toBeNull();
+        expect(fixedMesh.instanceColor).toBeNull();
+        variantMesh.getMatrixAt(0, variantMat);
+        fixedMesh.getMatrixAt(0, fixedMat);
+        expect(Array.from(fixedMat.elements)).toEqual(Array.from(variantMat.elements));
+
+        variantMesh.geometry.computeBoundingBox();
+        fixedMesh.geometry.computeBoundingBox();
+        unionBox.copy(variantMesh.geometry.boundingBox!).union(fixedMesh.geometry.boundingBox!);
+        expect(unionBox.min.y).toBeGreaterThanOrEqual(-0.002);
+        expect(unionBox.min.y).toBeLessThanOrEqual(0.002);
+
+        unionBox.getSize(size);
+        const dims = LIFE_DIMENSIONS[kind];
+        expect(Math.abs(size.y - dims.height)).toBeLessThanOrEqual(0.025);
+        expect(size.x).toBeLessThanOrEqual(dims.width + 0.02);
+        expect(size.z).toBeLessThanOrEqual(dims.length + 0.02);
+      }
+
+      rendering.update(0, { visible: false, hour: 12 });
+      expect(rendering.group.visible).toBe(false);
+      rendering.update(0, { visible: true, hour: 12 });
+      expect(rendering.group.visible).toBe(true);
+
+      const pedVariant = byName.get("life-pedestrian")!;
+      const pedFixed = byName.get("life-pedestrian-fixed")!;
+      pedVariant.geometry.computeBoundingBox();
+      pedFixed.geometry.computeBoundingBox();
+      const pedBox = pedVariant.geometry.boundingBox!.clone().union(pedFixed.geometry.boundingBox!);
+      expect(pedBox.max.y).toBeGreaterThanOrEqual(1.62);
+      expect(pedBox.max.y).toBeLessThanOrEqual(1.72);
+
+      const busVariant = byName.get("life-bus")!;
+      const busFixed = byName.get("life-bus-fixed")!;
+      busVariant.geometry.computeBoundingBox();
+      busFixed.geometry.computeBoundingBox();
+      const busBox = busVariant.geometry.boundingBox!.clone().union(busFixed.geometry.boundingBox!);
+      busBox.getSize(size);
+      expect(size.z).toBeGreaterThanOrEqual(6.65);
+      expect(size.z).toBeLessThanOrEqual(6.9);
+
+      rendering.dispose();
+    },
+  );
+
+  it.each([0, Math.PI / 2, -Math.PI * 0.75])(
+    "aligns local +Z forward and front/rear lamp axes along travel heading r=%f",
+    (rotation) => {
+      const agents = [
+        makeAgent(1, "bus", rotation),
+        makeAgent(2, "car", rotation),
+        makeAgent(3, "motorbike", rotation),
+      ];
+      const sim = stubSimulation(agents, "mid");
+      const rendering = createLifeRenderer(sim);
+      rendering.update(0, { visible: true, hour: 12 });
+
+      const children = rendering.group.children as THREE.InstancedMesh[];
+      const carMesh = children.find((m) => m.name === "life-car")!;
+      const lampsMesh = children.find((m) => m.name === "life-headlamps")!;
+
+      const mat = new THREE.Matrix4();
+      carMesh.getMatrixAt(0, mat);
+      const localPlusZ = new THREE.Vector3(0, 0, 1).applyMatrix4(mat).normalize();
+      expect(localPlusZ.x).toBeCloseTo(Math.cos(rotation), 4);
+      expect(localPlusZ.z).toBeCloseTo(Math.sin(rotation), 4);
+
+      expect(lampsMesh.count).toBe(10);
+      const dayHeadLum: number[] = [];
+      const checkLamps = (expectedCount: number) => {
+        expect(lampsMesh.count).toBe(expectedCount);
+        const pos = new THREE.Vector3();
+        const quat = new THREE.Quaternion();
+        const scl = new THREE.Vector3();
+        const lampFwd = new THREE.Vector3();
+        const col = new THREE.Color();
+        const fwdX = Math.cos(rotation);
+        const fwdZ = Math.sin(rotation);
+        const rightX = -Math.sin(rotation);
+        const rightZ = Math.cos(rotation);
+        let fronts = 0;
+        let rears = 0;
+        let busLamps = 0;
+        let carLamps = 0;
+        let motoLamps = 0;
+        for (let i = 0; i < lampsMesh.count; i++) {
+          lampsMesh.getMatrixAt(i, mat);
+          mat.decompose(pos, quat, scl);
+          lampsMesh.getColorAt(i, col);
+          expect(pos.y).toBeGreaterThan(0.5);
+          expect(pos.y).toBeLessThan(1.0);
+          lampFwd.set(0, 0, 1).applyQuaternion(quat).normalize();
+          expect(lampFwd.x).toBeCloseTo(fwdX, 4);
+          expect(lampFwd.z).toBeCloseTo(fwdZ, 4);
+
+          const proj = pos.x * fwdX + pos.z * fwdZ;
+          const absProj = Math.abs(proj);
+          const side = Math.abs(pos.x * rightX + pos.z * rightZ);
+          expect(side).toBeLessThanOrEqual(0.95);
+          if (absProj > 3.37 && absProj < 3.41) busLamps++;
+          else if (absProj > 2.13 && absProj < 2.16) carLamps++;
+          else if (absProj > 0.665 && absProj < 0.74) motoLamps++;
+
+          if (proj > 0) {
+            fronts++;
+            expect(col.b).toBeGreaterThan(0.5);
+            dayHeadLum.push(col.r + col.g + col.b);
+          } else {
+            rears++;
+            expect(col.r).toBeGreaterThan(col.b * 2);
+          }
+        }
+        expect(fronts).toBe(5);
+        expect(rears).toBe(5);
+        expect(busLamps).toBe(4);
+        expect(carLamps).toBe(4);
+        expect(motoLamps).toBe(2);
+      };
+
+      checkLamps(10);
+      const daySample = dayHeadLum[0]!;
+      dayHeadLum.length = 0;
+      rendering.update(0, { visible: true, hour: 22 });
+      checkLamps(10);
+      expect(dayHeadLum[0]!).toBeGreaterThan(daySample);
+
+      rendering.dispose();
+    },
+  );
 });

@@ -3,6 +3,7 @@ import type { Position2 } from "@/world/schema";
 import * as THREE from "three";
 import type { WorldData } from "@/world/schema";
 import { buildLifeGraph, type LifeEdge } from "./graph";
+import { POV_EYE_HEIGHT } from "./dimensions";
 import {
   buildCollisionBvh,
   resolveMovement,
@@ -234,7 +235,8 @@ export function buildPovRoute(world: WorldData): RouteSegment[] {
 
 export function createPovController(options: PovControllerOptions): PovController {
   const { camera, canvas, world } = options;
-  const eye = options.eyeHeight ?? 1.6;
+  const eyeHeightFor = (targetMode: PovMode | null) =>
+    options.eyeHeight ?? (targetMode === "ride" ? POV_EYE_HEIGHT.ride : POV_EYE_HEIGHT.walk);
   const radius = 0.35;
   const reduced = options.reducedMotion ?? false;
   let bvh: CollisionBvh = buildCollisionBvh(world, options.obstacles ?? []);
@@ -280,7 +282,7 @@ export function createPovController(options: PovControllerOptions): PovControlle
   };
   const poseEuler = new THREE.Euler(0, 0, 0, "YXZ");
   const applyPose = () => {
-    camera.position.y = eye;
+    camera.position.y = eyeHeightFor(mode);
     poseEuler.set(pitch, yaw, 0, "YXZ");
     camera.quaternion.setFromEuler(poseEuler);
   };
@@ -337,7 +339,7 @@ export function createPovController(options: PovControllerOptions): PovControlle
     }
     mode = next;
     paused = false;
-    camera.position.y = eye;
+    camera.position.y = eyeHeightFor(next);
     if (next === "walk" && route[0]) {
       camera.position.x = route[0].ax;
       camera.position.z = route[0].az;
@@ -468,7 +470,7 @@ export function createPovController(options: PovControllerOptions): PovControlle
         yaw = Math.atan2(-(segment.bx - segment.ax), -(segment.bz - segment.az)) + rideLookYaw;
         pitch = clamp(rideLookPitch, -1.35, 1.35);
       }
-      camera.position.y = eye;
+      camera.position.y = eyeHeightFor(mode);
       applyPose();
       return;
     }
@@ -611,7 +613,7 @@ export function createPovController(options: PovControllerOptions): PovControlle
   const snapshot: PovDiagnostics = {
     mode: null,
     paused: false,
-    position: { x: 0, y: eye, z: 0 },
+    position: { x: 0, y: eyeHeightFor(null), z: 0 },
     velocity: { x: 0, z: 0 },
     collisions: 0,
     orientation: orient.supported ? "supported" : "unsupported",

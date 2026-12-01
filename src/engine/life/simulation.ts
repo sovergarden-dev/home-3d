@@ -1,18 +1,15 @@
 import type { SurfaceGeometry, WorldData } from "@/world/schema";
 import { surfaceBounds } from "@/world/geometry";
 import { buildLifeGraph, type LifeEdge, type LifeGraph } from "./graph";
+import {
+  LIFE_DIMENSIONS,
+  orientedBoxBounds,
+  orientedBoxOverlapsPolygon,
+  orientedBoxesSeparated,
+  type LifeKind,
+} from "./dimensions";
+export type { LifeKind } from "./dimensions";
 export type LifeTier = "low" | "mid" | "high" | "ultra";
-export type LifeKind =
-  | "motorbike"
-  | "car"
-  | "bus"
-  | "tricycle"
-  | "bicycle"
-  | "pedestrian"
-  | "vendor"
-  | "dog"
-  | "cat"
-  | "chicken";
 export interface LifeAgent {
   id: number;
   kind: LifeKind;
@@ -99,17 +96,7 @@ const isWalker = (kind: LifeKind) =>
   kind === "cat" ||
   kind === "chicken";
 const isAnimal = (kind: LifeKind) => kind === "dog" || kind === "cat" || kind === "chicken";
-/** Conservative enclosing circles match the actual procedural render sizes, not road metadata. */
-export const lifeRadius = (kind: LifeKind) =>
-  kind === "bus"
-    ? 1.6
-    : kind === "car" || kind === "tricycle"
-      ? 1.05
-      : kind === "motorbike" || kind === "bicycle"
-        ? 0.64
-        : kind === "vendor"
-          ? 0.75
-          : 0.34;
+export const lifeRadius = (kind: LifeKind) => LIFE_DIMENSIONS[kind].collisionRadius;
 const defaultKinds: LifeKind[] = [
   "motorbike",
   "motorbike",
@@ -182,35 +169,6 @@ function buildLifeRoster(profile?: LifeGenerationProfile | undefined): {
     pedestriansPer100m: pedsPer100m,
   };
 }
-function inRing(x: number, z: number, ring: readonly (readonly number[])[]) {
-  let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const a = ring[i]!,
-      b = ring[j]!;
-    if (a[1]! > z !== b[1]! > z && x < ((b[0]! - a[0]!) * (z - a[1]!)) / (b[1]! - a[1]!) + a[0]!)
-      inside = !inside;
-  }
-  return inside;
-}
-function inGeometry(x: number, z: number, geometry: SurfaceGeometry) {
-  if (geometry.type === "Polygon") {
-    if (!geometry.coordinates[0] || !inRing(x, z, geometry.coordinates[0])) return false;
-    for (let i = 1; i < geometry.coordinates.length; i++)
-      if (inRing(x, z, geometry.coordinates[i]!)) return false;
-    return true;
-  }
-  for (const polygon of geometry.coordinates) {
-    if (!polygon[0] || !inRing(x, z, polygon[0])) continue;
-    let hole = false;
-    for (let i = 1; i < polygon.length; i++)
-      if (inRing(x, z, polygon[i]!)) {
-        hole = true;
-        break;
-      }
-    if (!hole) return true;
-  }
-  return false;
-}
 const pointOnEdge = (
   edge: LifeEdge,
   distance: number,
@@ -252,11 +210,13 @@ const pointOnEdge = (
           ? ((seed % 2) * 2 - 1) * Math.min(0.65, edge.width * 0.08)
           : 0;
     const candidate = offset + laneJitter;
-    const maxOffset = Math.max(0, edge.width * 0.48 - lifeRadius(kind));
+    const dims = LIFE_DIMENSIONS[kind];
+    const maxOffset = Math.max(0, edge.width * 0.48 - dims.halfWidth);
+    const laneClear = dims.halfWidth + 0.08;
     const minOffset =
-      edge.direction === "both" && direction > 0 ? lifeRadius(kind) + 0.1 : -maxOffset;
+      edge.direction === "both" && direction > 0 ? Math.min(laneClear, maxOffset) : -maxOffset;
     const maxTwoWay =
-      edge.direction === "both" && direction < 0 ? -(lifeRadius(kind) + 0.1) : maxOffset;
+      edge.direction === "both" && direction < 0 ? -Math.min(laneClear, maxOffset) : maxOffset;
     offset = clamp(candidate, minOffset, maxTwoWay);
   }
   out.x = ax + (bx - ax) * t - Math.sin(angle) * offset;
@@ -267,13 +227,14 @@ export function isBoxDisjoint(
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number } | null,
   x: number,
   z: number,
-  radius: number,
+  radiusX: number,
+  radiusZ = radiusX,
 ): boolean {
   if (!bounds) return false;
-  if (x + radius < bounds.minX) return true;
-  if (x - radius > bounds.maxX) return true;
-  if (z + radius < bounds.minZ) return true;
-  if (z - radius > bounds.maxZ) return true;
+  if (x + radiusX < bounds.minX) return true;
+  if (x - radiusX > bounds.maxX) return true;
+  if (z + radiusZ < bounds.minZ) return true;
+  if (z - radiusZ > bounds.maxZ) return true;
   return false;
 }
 
@@ -322,46 +283,72 @@ export function createLifeSimulation(
     }
   }
   const point = { x: 0, z: 0, angle: 0 };
-  const hitSolid = (entry: (typeof solidBounds)[number], x: number, z: number, radius: number) => {
-    if (isBoxDisjoint(entry.bounds, x, z, radius)) return false;
-    return (
-      inGeometry(x, z, entry.geometry) ||
-      inGeometry(x + radius, z, entry.geometry) ||
-      inGeometry(x - radius, z, entry.geometry) ||
-      inGeometry(x, z + radius, entry.geometry) ||
-      inGeometry(x, z - radius, entry.geometry)
-    );
-  };
-  const safeAt = (x: number, z: number, radius: number) => {
-    for (const entry of unboundedSolids) {
-      if (hitSolid(entry, x, z, radius)) return false;
+  const hitSolid = (
+    entry: (typeof solidBounds)[number],
+    x: number,
+    z: number,
+    rotation: number,
+    halfLength: number,
+    halfWidth: number,
+    agentBounds: { minX: number; minZ: number; maxX: number; maxZ: number },
+  ) => {
+    if (isBoxDisjoint(entry.bounds, x, z, agentBounds.maxX - x, agentBounds.maxZ - z)) {
+      return false;
     }
-    const minGx = Math.floor((x - radius) / gridCell);
-    const maxGx = Math.floor((x + radius) / gridCell);
-    const minGz = Math.floor((z - radius) / gridCell);
-    const maxGz = Math.floor((z + radius) / gridCell);
+    if (entry.geometry.type === "Polygon") {
+      return orientedBoxOverlapsPolygon(
+        x,
+        z,
+        rotation,
+        halfLength,
+        halfWidth,
+        entry.geometry.coordinates,
+      );
+    }
+    for (const poly of entry.geometry.coordinates) {
+      if (orientedBoxOverlapsPolygon(x, z, rotation, halfLength, halfWidth, poly)) return true;
+    }
+    return false;
+  };
+  const safeAt = (x: number, z: number, rotation: number, kind: LifeKind) => {
+    const dims = LIFE_DIMENSIONS[kind];
+    const bounds = orientedBoxBounds(x, z, rotation, dims.halfLength, dims.halfWidth);
+    for (const entry of unboundedSolids) {
+      if (hitSolid(entry, x, z, rotation, dims.halfLength, dims.halfWidth, bounds)) return false;
+    }
+    const minGx = Math.floor(bounds.minX / gridCell);
+    const maxGx = Math.floor(bounds.maxX / gridCell);
+    const minGz = Math.floor(bounds.minZ / gridCell);
+    const maxGz = Math.floor(bounds.maxZ / gridCell);
     for (let gx = minGx; gx <= maxGx; gx++) {
       for (let gz = minGz; gz <= maxGz; gz++) {
         const bucket = solidGrid.get(`${gx}:${gz}`);
         if (!bucket) continue;
         for (const entry of bucket) {
-          if (hitSolid(entry, x, z, radius)) return false;
+          if (hitSolid(entry, x, z, rotation, dims.halfLength, dims.halfWidth, bounds)) {
+            return false;
+          }
         }
       }
     }
     return true;
   };
-  // Footprint checks and topology are prepared once, not reconstructed each frame.
   const clearances = new Map<string, boolean>();
   const suitable = (edgeIndex: number, kind: LifeKind, direction: number) => {
     const edge = graph.edges[edgeIndex]!;
-    if (
-      !edge ||
-      edge.length < lifeRadius(kind) * 2 + 0.5 ||
-      (kind === "bus" &&
-        (edge.width < 7 || edge.roadClass === "alley" || edge.roadClass === "service"))
-    )
-      return false;
+    const dims = LIFE_DIMENSIONS[kind];
+    if (!edge || edge.length < dims.length + 0.5) return false;
+    if (!isWalker(kind)) {
+      const twoWayTooNarrow = edge.direction === "both" && edge.width * 0.48 < dims.width + 0.12;
+      const oneWayTooNarrow = edge.direction !== "both" && edge.width * 0.96 < dims.width + 0.16;
+      if (twoWayTooNarrow || oneWayTooNarrow) return false;
+      if (
+        kind === "bus" &&
+        (edge.width < 7 || edge.roadClass === "alley" || edge.roadClass === "service")
+      ) {
+        return false;
+      }
+    }
     if (
       (direction > 0 && edge.direction === "reverse") ||
       (direction < 0 && edge.direction === "forward")
@@ -371,12 +358,14 @@ export function createLifeSimulation(
     const known = clearances.get(key);
     if (known !== undefined) return known;
     let safe = true;
-    for (let d = 0; d <= edge.length; d += Math.min(1, edge.length)) {
-      pointOnEdge(edge, d, point, direction, kind);
-      if (!safeAt(point.x, point.z, lifeRadius(kind))) {
+    for (let d = 0; ; d += Math.min(1, edge.length)) {
+      const probeD = Math.min(d, edge.length);
+      pointOnEdge(edge, probeD, point, direction, kind);
+      if (!safeAt(point.x, point.z, point.angle, kind)) {
         safe = false;
         break;
       }
+      if (probeD >= edge.length) break;
     }
     clearances.set(key, safe);
     return safe;
@@ -464,14 +453,38 @@ export function createLifeSimulation(
     edgeTransitions: 0,
   };
   if (graph.disabledReason) diagnostics.disabledReason = graph.disabledReason;
-  const roomAt = (agent: LifeAgent | null, kind: LifeKind, x: number, z: number) => {
-    const radius = lifeRadius(kind);
+  const roomAt = (
+    agent: LifeAgent | null,
+    kind: LifeKind,
+    x: number,
+    z: number,
+    rotation: number,
+  ) => {
+    const dims = LIFE_DIMENSIONS[kind];
     for (const other of agents) {
       if (other === agent || !other.active) continue;
-      const gap = radius + lifeRadius(other.kind) + 0.12;
-      const dx = other.x - x,
-        dz = other.z - z;
-      if (dx * dx + dz * dz < gap * gap) return false;
+      const otherDims = LIFE_DIMENSIONS[other.kind];
+      const reach = lifeRadius(kind) + lifeRadius(other.kind) + 0.12;
+      const dx = other.x - x;
+      const dz = other.z - z;
+      if (dx * dx + dz * dz >= reach * reach) continue;
+      if (
+        !orientedBoxesSeparated(
+          x,
+          z,
+          rotation,
+          dims.halfLength,
+          dims.halfWidth,
+          other.x,
+          other.z,
+          other.rotation,
+          otherDims.halfLength,
+          otherDims.halfWidth,
+          0.12,
+        )
+      ) {
+        return false;
+      }
     }
     return true;
   };
@@ -502,11 +515,11 @@ export function createLifeSimulation(
       )
         continue;
       pointOnEdge(edge, distance, point, direction, agent.kind, agent.seed);
-      if (!safeAt(point.x, point.z, lifeRadius(agent.kind))) {
+      if (!safeAt(point.x, point.z, point.angle, agent.kind)) {
         pointOnEdge(edge, distance, point, direction, agent.kind, 0);
-        if (!safeAt(point.x, point.z, lifeRadius(agent.kind))) continue;
+        if (!safeAt(point.x, point.z, point.angle, agent.kind)) continue;
       }
-      if (!roomAt(agent, agent.kind, point.x, point.z)) continue;
+      if (!roomAt(agent, agent.kind, point.x, point.z, point.angle)) continue;
       agent.edge = index;
       agent.direction = direction;
       agent.distance = distance;
@@ -550,7 +563,7 @@ export function createLifeSimulation(
         kind,
         x: 0,
         z: 0,
-        y: 0.05,
+        y: 0.036,
         rotation: 0,
         speed: 0,
         targetSpeed: 0,
@@ -620,7 +633,8 @@ export function createLifeSimulation(
         continue;
       }
       // A dormant scheduled agent may only become visible when its reserved position is clear.
-      if (agent.fade < 0.01 && !roomAt(agent, agent.kind, agent.x, agent.z)) continue;
+      if (agent.fade < 0.01 && !roomAt(agent, agent.kind, agent.x, agent.z, agent.rotation))
+        continue;
       agent.fade = Math.min(1, agent.fade + dt * 3);
       const edge = graph.edges[agent.edge]!;
       const base =
@@ -735,12 +749,12 @@ export function createLifeSimulation(
       }
       const edgeObj = graph.edges[nextEdge]!;
       pointOnEdge(edgeObj, distance, point, nextDirection, agent.kind, agent.seed);
-      if (!safeAt(point.x, point.z, lifeRadius(agent.kind))) {
+      if (!safeAt(point.x, point.z, point.angle, agent.kind)) {
         pointOnEdge(edgeObj, distance, point, nextDirection, agent.kind, 0);
       }
       if (
-        !safeAt(point.x, point.z, lifeRadius(agent.kind)) ||
-        !roomAt(agent, agent.kind, point.x, point.z)
+        !safeAt(point.x, point.z, point.angle, agent.kind) ||
+        !roomAt(agent, agent.kind, point.x, point.z, point.angle)
       ) {
         agent.speed = Math.max(0, agent.speed - 9 * dt);
         if (!waitingAtRed && agent.kind !== "vendor" && !waitAtCrossing) {

@@ -7,6 +7,7 @@ import {
   type LifeSettings,
   type LifeTier,
 } from "./simulation";
+import { LIFE_DIMENSIONS } from "./dimensions";
 import { createLifeRenderer } from "./rendering";
 import { createPovController } from "./pov";
 import type { CollisionBox } from "./collision";
@@ -127,8 +128,9 @@ export function createLifeRuntime(options: {
               agent.kind !== "bicycle")
           )
             continue;
-          const halfLength = agent.kind === "bus" ? 2.3 : agent.kind === "car" ? 1.4 : 0.9;
-          const halfWidth = agent.kind === "bus" ? 0.65 : agent.kind === "car" ? 0.5 : 0.3;
+          const dims = LIFE_DIMENSIONS[agent.kind];
+          const halfLength = dims.povBoxHalfLength;
+          const halfWidth = dims.povBoxHalfWidth;
           const c = Math.abs(Math.cos(agent.rotation)),
             t = Math.abs(Math.sin(agent.rotation));
           const x = halfLength * c + halfWidth * t,
