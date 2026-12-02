@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
+import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import { LIFE_DIMENSIONS } from "@/engine/life/dimensions";
-import { createLifeSimulation, type LifeKind } from "@/engine/life/simulation";
-import type { Lot, Position2, RoadSegment, WorldData } from "@/world/schema";
+import {
+  createLifeSimulation,
+  resolveTrafficSignalPhase,
+  type LifeAgent,
+  type LifeKind,
+  type LifeSettings,
+} from "@/engine/life/simulation";
+import type { Lot, RoadSegment, WorldData } from "@/world/schema";
 
 import { provenance, road, world } from "./fixtures/p9-longrun-world";
 
@@ -360,4 +367,381 @@ it("keeps opposing 2.16 m buses separated cleanly along a 7 m two-way road", () 
   }
   expect(passedPairs.size).toBeGreaterThan(0);
   expect(minObservedGap).toBeGreaterThanOrEqual(0.11);
+}, 20_000);
+
+interface TrafficProbeMetrics {
+  midCoreSpawns: number;
+  edgeSpawns: number;
+  midCoreDespawns: number;
+  edgeDespawns: number;
+  maxStepDist: number;
+  maxHeadingDeltaDeg: number;
+  visualOverlaps: number;
+  stalled30s: number;
+}
+
+const probeTrafficRun = (
+  sim: ReturnType<typeof createLifeSimulation>,
+  frames: number,
+  settings: LifeSettings,
+  coreRadiusThreshold: number,
+  onStep?: (
+    frame: number,
+    prev: Map<
+      number,
+      {
+        active: boolean;
+        ending: boolean;
+        x: number;
+        z: number;
+        rot: number;
+        junction: number;
+        edge: number;
+      }
+    >,
+  ) => void,
+): TrafficProbeMetrics => {
+  const prev = new Map<
+    number,
+    {
+      active: boolean;
+      ending: boolean;
+      x: number;
+      z: number;
+      rot: number;
+      junction: number;
+      edge: number;
+    }
+  >();
+  for (const a of sim.agents) {
+    prev.set(a.id, {
+      active: a.active,
+      ending: a.ending,
+      x: a.x,
+      z: a.z,
+      rot: a.rotation,
+      junction: a.junction,
+      edge: a.edge,
+    });
+  }
+  const posWindowStart = new Map<number, [number, number]>();
+  const windowStartFrame = Math.max(0, frames - 900);
+  let midCoreSpawns = 0;
+  let edgeSpawns = 0;
+  let midCoreDespawns = 0;
+  let edgeDespawns = 0;
+  let maxStepDist = 0;
+  let maxHeadingDeltaDeg = 0;
+  let visualOverlaps = 0;
+  let stalled30s = 0;
+
+  for (let frame = 0; frame < frames; frame++) {
+    sim.update(1 / 30, settings);
+    onStep?.(frame, prev);
+    for (const a of sim.agents) {
+      const p = prev.get(a.id)!;
+      const r = Math.hypot(a.x, a.z);
+      if (!p.active && a.active) {
+        if (r < coreRadiusThreshold) midCoreSpawns++;
+        else edgeSpawns++;
+      }
+      if (!p.ending && a.ending) {
+        if (r < coreRadiusThreshold) midCoreDespawns++;
+        else edgeDespawns++;
+      }
+      if (p.active && a.active && !p.ending && !a.ending) {
+        const stepDist = Math.hypot(a.x - p.x, a.z - p.z);
+        if (stepDist > maxStepDist) maxStepDist = stepDist;
+        let dAng = Math.abs(a.rotation - p.rot) % (Math.PI * 2);
+        if (dAng > Math.PI) dAng = Math.PI * 2 - dAng;
+        const deg = (dAng * 180) / Math.PI;
+        if (deg > maxHeadingDeltaDeg) maxHeadingDeltaDeg = deg;
+      }
+      prev.set(a.id, {
+        active: a.active,
+        ending: a.ending,
+        x: a.x,
+        z: a.z,
+        rot: a.rotation,
+        junction: a.junction,
+        edge: a.edge,
+      });
+    }
+    if (frame === windowStartFrame) {
+      for (const a of sim.agents) posWindowStart.set(a.id, [a.x, a.z]);
+    }
+    if (frame === frames - 1) {
+      for (const a of sim.agents) {
+        if (!a.active || a.kind === "vendor") continue;
+        const p0 = posWindowStart.get(a.id);
+        if (p0 && Math.hypot(a.x - p0[0], a.z - p0[1]) < 0.1) stalled30s++;
+      }
+    }
+    if (frame % 15 === 0) {
+      const active = sim.agents.filter((a: LifeAgent) => a.active && a.fade > 0.05);
+      for (let i = 0; i < active.length; i++) {
+        for (let j = i + 1; j < active.length; j++) {
+          if (minObbDistance(active[i]!, active[j]!) === 0) visualOverlaps++;
+        }
+      }
+    }
+  }
+  return {
+    midCoreSpawns,
+    edgeSpawns,
+    midCoreDespawns,
+    edgeDespawns,
+    maxStepDist,
+    maxHeadingDeltaDeg,
+    visualOverlaps,
+    stalled30s,
+  };
+};
+
+it("keeps home-neighborhood spawning/despawning strictly at perimeter portals with C1 smoothness and zero stalls", () => {
+  const sim = createLifeSimulation(HOME_NEIGHBORHOOD, 90421, {
+    motorbikeToCarRatio: 6,
+    pedestriansPer100m: 3.5,
+    coreFocusRadius: 200,
+    signalIntersection: { centerX: -17, centerZ: 19, innerRadius: 14 },
+  });
+  const metrics = probeTrafficRun(
+    sim,
+    1800,
+    { tier: "mid", density: 1, hour: 15.5, weather: "sunny", speed: 1 },
+    180,
+  );
+  expect(metrics.midCoreSpawns).toBe(0);
+  expect(metrics.midCoreDespawns).toBe(0);
+  expect(metrics.edgeSpawns).toBeGreaterThan(0);
+  expect(metrics.edgeDespawns).toBeGreaterThan(0);
+  expect(metrics.maxStepDist).toBeLessThanOrEqual(0.35);
+  expect(metrics.maxHeadingDeltaDeg).toBeLessThanOrEqual(9);
+  expect(metrics.visualOverlaps).toBe(0);
+  expect(metrics.stalled30s).toBe(0);
+  const pedNearIntersection = sim.agents.filter(
+    (a) => a.active && a.kind === "pedestrian" && Math.hypot(a.x + 17, a.z - 19) <= 60,
+  ).length;
+  expect(pedNearIntersection).toBeGreaterThan(0);
+  sim.dispose();
+}, 20_000);
+
+it("keeps vehicles out of interior cul-de-sac spurs while walkers round turnaround cleanly without interior despawns", () => {
+  const culDeSac = world([
+    road(
+      "main-west",
+      [
+        [-150, 0],
+        [0, 0],
+      ],
+      8,
+    ),
+    road(
+      "main-east",
+      [
+        [0, 0],
+        [150, 0],
+      ],
+      8,
+    ),
+    road(
+      "spur",
+      [
+        [0, 0],
+        [0, 35],
+      ],
+      8,
+    ),
+  ]);
+  const sim = createLifeSimulation(culDeSac, 31, {
+    motorbikeToCarRatio: 2,
+    pedestriansPer100m: 12,
+  });
+  const spurEdgeId = sim.graph.edges.find((e) => e.roadId === "spur")!.id;
+  let vehicleOnSpur = 0;
+  let spurWalkerVisits = 0;
+  let spurReturnCount = 0;
+  const visitedSpurWalker = new Set<number>();
+
+  const metrics = probeTrafficRun(
+    sim,
+    2700,
+    { tier: "mid", density: 1, hour: 12, speed: 1 },
+    100,
+    (_frame, prev) => {
+      for (const a of sim.agents) {
+        if (!a.active) continue;
+        if (a.edge === spurEdgeId) {
+          if (vehicles.has(a.kind)) vehicleOnSpur++;
+          else if (!visitedSpurWalker.has(a.id)) {
+            visitedSpurWalker.add(a.id);
+            spurWalkerVisits++;
+          }
+        } else {
+          const p = prev.get(a.id);
+          if (p && p.edge === spurEdgeId && !vehicles.has(a.kind)) spurReturnCount++;
+        }
+      }
+    },
+  );
+
+  expect(vehicleOnSpur).toBe(0);
+  expect(spurWalkerVisits).toBeGreaterThan(0);
+  expect(spurReturnCount).toBeGreaterThan(0);
+  expect(metrics.midCoreDespawns).toBe(0);
+  expect(metrics.visualOverlaps).toBe(0);
+  expect(metrics.stalled30s).toBe(0);
+  sim.dispose();
+}, 20_000);
+
+it("enforces signal stop-line waiting on red while allowing opposing green traffic to cross concurrently", () => {
+  const signalCross = world([
+    road(
+      "west",
+      [
+        [-90, 0],
+        [0, 0],
+      ],
+      9,
+    ),
+    road(
+      "east",
+      [
+        [0, 0],
+        [90, 0],
+      ],
+      9,
+    ),
+    road(
+      "north",
+      [
+        [0, -90],
+        [0, 0],
+      ],
+      9,
+    ),
+    road(
+      "south",
+      [
+        [0, 0],
+        [0, 90],
+      ],
+      9,
+    ),
+  ]);
+  const sim = createLifeSimulation(signalCross, 53, {
+    motorbikeToCarRatio: 3,
+    pedestriansPer100m: 6,
+    signalIntersection: { centerX: 0, centerZ: 0, innerRadius: 14 },
+  });
+  const centerNode = sim.graph.nodes.find((n) => Math.hypot(n.x, n.z) < 1)!.id;
+  const nsEdges = new Set(
+    sim.graph.edges.filter((e) => e.roadId === "north" || e.roadId === "south").map((e) => e.id),
+  );
+  let redEntries = 0;
+  let redStops = 0;
+  let concurrentOpposing = 0;
+  const posAt30s = new Map<number, [number, number]>();
+  const maxDispOverTwoCycles = new Map<number, number>();
+  const respawnedDuringSpan = new Set<number>();
+
+  const metrics = probeTrafficRun(
+    sim,
+    2340,
+    { tier: "mid", density: 1, hour: 12, speed: 1 },
+    60,
+    (frame, prev) => {
+      const phase = resolveTrafficSignalPhase(sim.clock);
+      const steadyWindow = sim.clock % 12 >= 1.5 && sim.clock % 12 <= 11.5;
+      const activeInCenter: LifeAgent[] = [];
+      for (const a of sim.agents) {
+        if (frame > 900) {
+          const p = prev.get(a.id);
+          if (p && !p.active && a.active) respawnedDuringSpan.add(a.id);
+        }
+        if (!a.active) continue;
+        if (frame > 900 && !respawnedDuringSpan.has(a.id)) {
+          const p0 = posAt30s.get(a.id);
+          if (p0) {
+            const disp = Math.hypot(a.x - p0[0], a.z - p0[1]);
+            if (disp > (maxDispOverTwoCycles.get(a.id) ?? 0)) maxDispOverTwoCycles.set(a.id, disp);
+          }
+        }
+        if (a.junction === centerNode && vehicles.has(a.kind)) activeInCenter.push(a);
+        const isNs = nsEdges.has(a.edge);
+        const aspect = isNs ? phase.ns : phase.ew;
+        if (steadyWindow && aspect === "red" && vehicles.has(a.kind)) {
+          const p = prev.get(a.id);
+          if (p && p.junction === -1 && a.junction === centerNode) redEntries++;
+          const distCenter = Math.hypot(a.x, a.z);
+          if (a.junction === -1 && a.speed < 0.05 && distCenter >= 3 && distCenter <= 30)
+            redStops++;
+        }
+      }
+      if (frame === 900) {
+        for (const a of sim.agents) {
+          if (a.active && a.kind !== "vendor") {
+            posAt30s.set(a.id, [a.x, a.z]);
+            maxDispOverTwoCycles.set(a.id, 0);
+          }
+        }
+      }
+      for (let i = 0; i < activeInCenter.length; i++) {
+        for (let j = i + 1; j < activeInCenter.length; j++) {
+          const a = activeInCenter[i]!;
+          const b = activeInCenter[j]!;
+          const dot =
+            Math.cos(a.rotation) * Math.cos(b.rotation) +
+            Math.sin(a.rotation) * Math.sin(b.rotation);
+          if (dot < -0.9) concurrentOpposing++;
+        }
+      }
+    },
+  );
+
+  const deadlockedOverTwoCycles = sim.agents.filter(
+    (a) =>
+      a.active &&
+      a.kind !== "vendor" &&
+      !respawnedDuringSpan.has(a.id) &&
+      posAt30s.has(a.id) &&
+      (maxDispOverTwoCycles.get(a.id) ?? 0) < 0.5,
+  );
+  expect(redEntries).toBe(0);
+  expect(redStops).toBeGreaterThan(0);
+  expect(concurrentOpposing).toBeGreaterThan(0);
+  expect(metrics.visualOverlaps).toBe(0);
+  expect(deadlockedOverTwoCycles).toHaveLength(0);
+  sim.dispose();
+}, 20_000);
+
+it("smoothly bridges a 0.75 m lateral lane-offset jump without step or heading snaps", () => {
+  const widthJump = world([
+    road(
+      "narrow",
+      [
+        [-100, 0],
+        [0, 0],
+      ],
+      6,
+    ),
+    road(
+      "wide",
+      [
+        [0, 0],
+        [100, 0],
+      ],
+      9,
+    ),
+  ]);
+  const sim = createLifeSimulation(widthJump, 79, {
+    motorbikeToCarRatio: 3,
+    pedestriansPer100m: 6,
+  });
+  const metrics = probeTrafficRun(sim, 1350, { tier: "mid", density: 1, hour: 12, speed: 1 }, 60);
+  expect(sim.diagnostics.edgeTransitions).toBeGreaterThan(0);
+  expect(metrics.maxStepDist).toBeLessThanOrEqual(0.35);
+  expect(metrics.maxHeadingDeltaDeg).toBeLessThanOrEqual(9);
+  expect(metrics.visualOverlaps).toBe(0);
+  sim.dispose();
 }, 20_000);
