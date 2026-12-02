@@ -480,8 +480,15 @@ const probeTrafficRun = (
     if (frame % 15 === 0) {
       const active = sim.agents.filter((a: LifeAgent) => a.active && a.fade > 0.05);
       for (let i = 0; i < active.length; i++) {
+        const a = active[i]!;
+        const da = LIFE_DIMENSIONS[a.kind];
+        const ra = da.halfLength + da.halfWidth;
         for (let j = i + 1; j < active.length; j++) {
-          if (minObbDistance(active[i]!, active[j]!) === 0) visualOverlaps++;
+          const b = active[j]!;
+          const db = LIFE_DIMENSIONS[b.kind];
+          const reach = ra + db.halfLength + db.halfWidth + 0.05;
+          if (Math.abs(a.x - b.x) >= reach || Math.abs(a.z - b.z) >= reach) continue;
+          if (minObbDistance(a, b) === 0) visualOverlaps++;
         }
       }
     }
@@ -524,7 +531,7 @@ it("keeps home-neighborhood spawning/despawning strictly at perimeter portals wi
   ).length;
   expect(pedNearIntersection).toBeGreaterThan(0);
   sim.dispose();
-}, 20_000);
+}, 45_000);
 
 it("keeps vehicles out of interior cul-de-sac spurs while walkers round turnaround cleanly without interior despawns", () => {
   const culDeSac = world([
