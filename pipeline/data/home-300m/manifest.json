@@ -1,0 +1,121 @@
+{
+  "datasetRevision": "h6-osm-overture-focal-300m-2026-12-02",
+  "packageSha256": "778326b86efb27bca93b269a2809b80325b02fcdac12de794f27cdb2ff4c975a",
+  "home58Sha256": "29ff79f01050d310f13d61aebe0bfd3b7b4c8cca9b3706da37cccaaffd2af4ac",
+  "roads": 138,
+  "lots": 0,
+  "buildings": {
+    "total": 742,
+    "bySource": {
+      "survey": 15,
+      "osm": 307,
+      "overture": 6,
+      "open_buildings": 414
+    },
+    "ringCounts": {
+      "0_180": 267,
+      "180_280": 338,
+      "280_300": 102,
+      "crossing_gt300_centroid": 35
+    },
+    "ringAreasM2": {
+      "0_180": 30966.27,
+      "180_280": 43632.44,
+      "280_300": 12065.83,
+      "crossing_gt300_centroid": 9475.97
+    },
+    "quadrantsCore180": {
+      "NE": 98,
+      "NW": 53,
+      "SE": 58,
+      "SW": 58
+    },
+    "quadrantsAll": {
+      "NE": 253,
+      "NW": 132,
+      "SE": 182,
+      "SW": 175
+    }
+  },
+  "filters": {
+    "osm": {
+      "features": {
+        "input": 529,
+        "belowMinConfidence": 0,
+        "normalizedInput": 529
+      },
+      "input": 529,
+      "kept": 307,
+      "dropped": {
+        "outside300m": 142,
+        "invalidGeometry": 0,
+        "roadIntrusion": 69,
+        "focalOverlap": 11,
+        "homeExclusion": 0
+      }
+    },
+    "overtureMs": {
+      "features": {
+        "input": 15,
+        "belowMinConfidence": 0,
+        "normalizedInput": 15
+      },
+      "input": 15,
+      "kept": 7,
+      "dropped": {
+        "outside300m": 8,
+        "invalidGeometry": 0,
+        "roadIntrusion": 0,
+        "focalOverlap": 0,
+        "homeExclusion": 0
+      }
+    },
+    "openBuildings": {
+      "features": {
+        "input": 967,
+        "belowMinConfidence": 0,
+        "normalizedInput": 967
+      },
+      "input": 967,
+      "kept": 542,
+      "dropped": {
+        "outside300m": 342,
+        "invalidGeometry": 0,
+        "roadIntrusion": 69,
+        "focalOverlap": 14,
+        "homeExclusion": 0
+      }
+    }
+  },
+  "conflation": {
+    "resolvedCount": 180,
+    "unresolvedCount": 0
+  },
+  "inputs": {
+    "focalAndRoadsSha256": "796d5f9825938539547200d63145bab98968b6a5bcadbf01fa88bfe75bd0e8f1",
+    "osmBuildingsSha256": "e0e7ee36c56877f58a9d9c91d0b9c37372d602b97119690a7c1d7725ee755f9e",
+    "overtureMsSha256": "10d777604568bb44adfef59c1790ba5f32af084244021e166f5dcc7bbc8c5185",
+    "openBuildingsSha256": "650ff6ec2e9f929afb9b8cf6879fb7c2a3fa0d566ede7336fe950b2407e0582e",
+    "conflationRulesSha256": "5bf95e620f007316e6d960c4c2828d23ca9fa82576b4b9e91c844379818c9df4",
+    "enrichmentMassingInputsSha256": "990b713e2c89b407e5034bd9f6f70f615d4ce6567b4654bdcfe049d7a61439fd"
+  },
+  "inputReleases": {
+    "focalExtractedFromRevision": "h6-osm-overture-focal-180m-2026-11-28",
+    "osmFetchedAt": "2026-12-02T02:38:01Z",
+    "overtureMsRelease": "2026-11-18.0",
+    "openBuildingsRelease": "2026-11-18.0"
+  },
+  "extractionPolicy": {
+    "queryHalfSizeMetres": 350,
+    "retainDiskRadiusMetres": 300,
+    "openBuildingsMinConfidence": 0.7,
+    "roadQuarantineRule": "centroidInsideRoad || unionRoadOverlapFraction >= 0.35 || bridgeSidewalkOverlapAreaM2 > 1e-4 || nonAlleyOrServiceVehicleLaneOrConnectorHit || (anyVehicleLaneOrConnectorHit && unionRoadOverlapAreaM2 >= 1.0)",
+    "homeExclusionRadiusMetres": 12,
+    "precedence": [
+      "survey",
+      "osm",
+      "overture",
+      "open_buildings"
+    ]
+  }
+}
