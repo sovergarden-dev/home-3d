@@ -1,4 +1,5 @@
 import { createIllustrativeDetails } from "./illustration/details";
+import { HOME_SIGNAL_INTERSECTION } from "./life/routing";
 import { createLifeRuntime } from "./life/runtime";
 import { bindLifeCommands, resetLifeSession, updateLifeStatus } from "./life/session";
 import { resolveTrafficSignalPhase } from "./life/simulation";
@@ -13,11 +14,13 @@ import { createAtmosphereLayer } from "./atmosphere";
 import { getAstronomy, phaseMoon } from "@/atmosphere/astronomy";
 import { getEffectiveSeason } from "@/atmosphere/calendar";
 import { buildWorldMeshes, type WorldMeshBundle } from "./world/buildWorldMeshes";
+import { WORLD_GROUND_SURFACE_Y } from "./world/streetStyling";
 import { createSurroundingsMeshes, type SurroundingsMeshes } from "./world/surroundingsMeshes";
 import { createSurroundingsNightLights } from "./world/nightIllumination";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing, type MassingPlan } from "@/world/enrichment/planMassing";
 import { planMassingFacades, type MassingFacadePlan } from "@/world/enrichment/planMassingFacades";
+import { planUrbanInfill, type UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
 import {
   createPlacementContext,
   planSurroundings,
@@ -25,7 +28,11 @@ import {
   type SurroundingsPlan,
 } from "@/world/enrichment/planSurroundings";
 import type { DetailTier } from "@/world/enrichment/schema";
-import type { FeatureSelection } from "@/world/featureSelection";
+import {
+  isConfidenceVisible,
+  subscribeConfidenceVisibility,
+  type FeatureSelection,
+} from "@/world/featureSelection";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import { assessWallHeight } from "@/world/wallHeight";
 import { createFrameMetrics } from "./quality/frameMetrics";
@@ -59,6 +66,7 @@ const STARTUP_PROGRAM_POLL_MS = 10;
 const STARTUP_PROGRAM_TIMEOUT_MS = 10_000;
 let cachedHomeMassingPlan: MassingPlan | null = null;
 let cachedHomeFacadePlan: MassingFacadePlan | null = null;
+let cachedHomeUrbanInfillPlan: UrbanInfillPlan | null = null;
 let cachedHomeSurroundingsContext: PlacementContext | null = null;
 const cachedHomeSurroundingsPlans: Partial<Record<DetailTier, SurroundingsPlan>> = {};
 
@@ -72,6 +80,12 @@ function getHomeFacadePlan(massingPlan: MassingPlan | null): MassingFacadePlan |
   if (!HOME_ENRICHMENT || !massingPlan) return null;
   cachedHomeFacadePlan ??= planMassingFacades(HOME_NEIGHBORHOOD, HOME_ENRICHMENT, massingPlan);
   return cachedHomeFacadePlan;
+}
+
+function getHomeUrbanInfillPlan(): UrbanInfillPlan | null {
+  if (!HOME_ENRICHMENT) return null;
+  cachedHomeUrbanInfillPlan ??= planUrbanInfill(HOME_NEIGHBORHOOD, HOME_ENRICHMENT);
+  return cachedHomeUrbanInfillPlan;
 }
 
 function getHomeSurroundingsPlan(tier: DetailTier): SurroundingsPlan | null {
@@ -296,6 +310,35 @@ export function deriveShadowCameraBounds(
   };
 }
 
+export function shouldInvalidateShadowMap(params: {
+  casterVisibilityChanged: boolean;
+  sunShadowChanged: boolean;
+  atmosphereTransitionActive: boolean;
+}): boolean {
+  return (
+    params.casterVisibilityChanged ||
+    (!params.atmosphereTransitionActive && params.sunShadowChanged)
+  );
+}
+
+export function resolveShadowMapNeedsUpdate(params: {
+  shadowCastingActive: boolean;
+  currentNeedsUpdate: boolean;
+  casterVisibilityChanged: boolean;
+  sunShadowChanged: boolean;
+  atmosphereTransitionActive: boolean;
+}): boolean {
+  if (!params.shadowCastingActive) return false;
+  return (
+    params.currentNeedsUpdate ||
+    shouldInvalidateShadowMap({
+      casterVisibilityChanged: params.casterVisibilityChanged,
+      sunShadowChanged: params.sunShadowChanged,
+      atmosphereTransitionActive: params.atmosphereTransitionActive,
+    })
+  );
+}
+
 const SOFTWARE_WEBGL_PATTERN = /swiftshader|llvmpipe|softpipe|software|basic render driver/i;
 
 export function isSoftwareWebGLContext(
@@ -312,6 +355,23 @@ export function isSoftwareWebGLContext(
   } catch {
     return false;
   }
+}
+
+export function isQaTelemetryHistoryEnabled(
+  win:
+    | {
+        location?: { search?: string };
+        __HOME3D_QA_TELEMETRY__?: boolean;
+      }
+    | undefined = typeof window !== "undefined"
+    ? (window as Window & { __HOME3D_QA_TELEMETRY__?: boolean })
+    : undefined,
+): boolean {
+  if (!win) return false;
+  if (win.__HOME3D_QA_TELEMETRY__ === true) return true;
+  const search = win.location?.search;
+  if (!search) return false;
+  return new URLSearchParams(search).get("qa-telemetry") === "1";
 }
 
 export function createDemoScene(
@@ -331,7 +391,8 @@ export function createDemoScene(
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = softwareRenderer ? THREE.BasicShadowMap : THREE.PCFShadowMap;
   renderer.shadowMap.autoUpdate = false;
-  renderer.shadowMap.needsUpdate = true;
+  renderer.shadowMap.needsUpdate = false;
+  renderer.info.autoReset = false;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.08;
   // Keep offscreen postcard pixels on the same display-referred path as the canvas.
@@ -398,10 +459,10 @@ export function createDemoScene(
       initialPerspectiveFrame?.groundSize ?? 800,
       initialPerspectiveFrame?.groundSize ?? 800,
     ),
-    new THREE.MeshStandardMaterial({ color: "#cfc5ad", roughness: 0.95 }),
+    new THREE.MeshStandardMaterial({ color: "#a8aaa7", roughness: 0.95 }),
   );
   ground.rotation.x = -Math.PI / 2;
-  ground.position.y = -0.02;
+  ground.position.y = WORLD_GROUND_SURFACE_Y;
   ground.receiveShadow = true;
   scene.add(ground);
 
@@ -409,8 +470,45 @@ export function createDemoScene(
   const markerPosition = new THREE.Vector3();
   const lastShadowSunPos = new THREE.Vector3(NaN, NaN, NaN);
   const lastShadowTargetPos = new THREE.Vector3(NaN, NaN, NaN);
+  const FRAME_LOG_LIMIT = 256;
+  const SHADOW_FRAME_LOG_LIMIT = 64;
+  interface TelemetryFrameLogEntry {
+    seq: number;
+    drawCalls: number;
+    triangles: number;
+    cameraSettled: boolean;
+    atmosphereSettled: boolean;
+    target: string;
+    distance: string;
+    yaw: string;
+    pitch: string;
+    detailTier: DetailTier;
+    lifeTier: string;
+    lifeAgents: number;
+    lifeRenderedAgents: number;
+  }
+  const formatTelemetryFrameLogEntry = (entry: TelemetryFrameLogEntry): string =>
+    `${entry.seq}|${entry.drawCalls}|${entry.triangles}|${entry.cameraSettled ? 1 : 0}|${entry.atmosphereSettled ? 1 : 0}|${entry.target}|${entry.distance}|${entry.yaw}|${entry.pitch}|${entry.detailTier}|${entry.lifeTier}|${entry.lifeAgents}|${entry.lifeRenderedAgents}`;
+  const recordTelemetryHistory = isQaTelemetryHistoryEnabled();
   let lastShadowWorld: WorldMeshBundle | null = null;
+  let lastShadowDetailTier: DetailTier | null = null;
+  let lastShadowConfidenceVisible: boolean | null = null;
   let lastShadowFrustum = NaN;
+  let lastShadowFrameDrawCalls = 0;
+  let lastShadowFrameTriangles = 0;
+  let peakShadowFrameDrawCalls = 0;
+  let peakShadowFrameTriangles = 0;
+  let renderFrameSeq = 0;
+  let shadowUpdateEpoch = 0;
+  const frameLog: string[] = [];
+  const shadowFrameLog: string[] = [];
+  if (recordTelemetryHistory) {
+    host.dataset["frameLog"] = "";
+    host.dataset["shadowFrameLog"] = "";
+  } else {
+    delete host.dataset["frameLog"];
+    delete host.dataset["shadowFrameLog"];
+  }
   const materialFactory = (color: string, roughness = 0.82, metalness = 0) => {
     const key = `${color}:${roughness}:${metalness}`;
     let material = materials.get(key);
@@ -599,26 +697,35 @@ export function createDemoScene(
     const meshBuildStartedAt = performance.now();
     const massingPlan = snapshot.world === HOME_NEIGHBORHOOD ? getHomeMassingPlan() : null;
     const facadePlan = snapshot.world === HOME_NEIGHBORHOOD ? getHomeFacadePlan(massingPlan) : null;
+    const infillPlan = snapshot.world === HOME_NEIGHBORHOOD ? getHomeUrbanInfillPlan() : null;
     worldBundle = buildWorldMeshes(
       snapshot.world,
       materialFactory,
       useAppStore.getState().language,
       massingPlan,
       facadePlan,
+      infillPlan,
     );
     host.dataset["massingCount"] = String(massingPlan?.items.length ?? 0);
     host.dataset["massingOrigin"] = massingPlan ? "estimated_procedural" : "none";
     host.dataset["massingBalconies"] = String(facadePlan?.balconyBuildingCount ?? 0);
     host.dataset["massingShops"] = String(facadePlan?.shopBuildingCount ?? 0);
     const streetStylingMeta = worldBundle.layers.roads.userData["streetStyling"] as
-      { styleClasses: string[]; trimMeshCount: number } | undefined;
+      | {
+          styleClasses: string[];
+          trimMeshCount: number;
+          raisedSidewalkMeshCount?: number;
+        }
+      | undefined;
     host.dataset["streetStyleClasses"] = String(streetStylingMeta?.styleClasses.length ?? 0);
     host.dataset["streetTrimMeshes"] = String(streetStylingMeta?.trimMeshCount ?? 0);
+    host.dataset["raisedSidewalkMeshes"] = String(streetStylingMeta?.raisedSidewalkMeshCount ?? 0);
     mountSurroundings(snapshot.world, worldBundle, appliedDetailTier);
     applyShadowBounds(snapshot.world, massingPlan);
     atmosphere.invalidateWorld();
     host.dataset["meshBuildLatencyMs"] = String(performance.now() - meshBuildStartedAt);
     scene.add(worldBundle.group);
+    syncInfillTelemetry();
     const frame = perspectiveFrame(snapshot.world);
     centre = frame.centre;
     homeCentre = worldHomeCentre(snapshot.world);
@@ -636,7 +743,7 @@ export function createDemoScene(
             motorbikeToCarRatio: 6,
             pedestriansPer100m: HOME_ENRICHMENT?.generator?.life?.pedestriansPer100m ?? 3.5,
             coreFocusRadius: 200,
-            signalIntersection: { centerX: -17, centerZ: 19, innerRadius: 14 },
+            signalIntersection: HOME_SIGNAL_INTERSECTION,
           }
         : undefined;
     life = createLifeRuntime({
@@ -651,9 +758,14 @@ export function createDemoScene(
         useAppStore.getState().sceneStatus !== "ready",
       tier: appliedDetailTier,
       profile: lifeProfile,
+      massingPlan,
       invalidate: scheduleFrame,
     });
     scene.add(life.group);
+    const confidenceVisible = isConfidenceVisible();
+    worldBundle.setConfidenceVisible(confidenceVisible);
+    life.configure();
+    life.update(0);
     worldBundle?.setTrafficSignal(resolveTrafficSignalPhase(life.simulation.clock));
     planPanRevision = 0;
     // Effects anchor to the mounted world frame instead of a fixed origin.
@@ -864,6 +976,7 @@ export function createDemoScene(
       render();
       return;
     }
+    host.dataset["cameraSettled"] = "false";
     flyAnim = {
       from: captureCurrentPose(),
       to: dest,
@@ -951,6 +1064,44 @@ export function createDemoScene(
     host.dataset["simulationLabel"] = "simulation";
   }
 
+  function syncInfillTelemetry() {
+    if (
+      !worldBundle ||
+      worldBundle.group.parent !== scene ||
+      !worldBundle.group.visible ||
+      !worldBundle.layers.buildings.visible
+    ) {
+      host.dataset["infillMeshes"] = "0";
+      host.dataset["infillCount"] = "0";
+      host.dataset["infillOrigin"] = "none";
+      return;
+    }
+    const infillGroup = worldBundle.layers.buildings.getObjectByName("estimated-urban-infill");
+    if (!infillGroup || !infillGroup.visible) {
+      host.dataset["infillMeshes"] = "0";
+      host.dataset["infillCount"] = "0";
+      host.dataset["infillOrigin"] = "none";
+      return;
+    }
+    let visibleBatches = 0;
+    let visibleShellCount = 0;
+    for (const child of infillGroup.children) {
+      if (!(child instanceof THREE.InstancedMesh) || !child.visible || child.count <= 0) continue;
+      visibleBatches += 1;
+      if (child.name === "infill-shells:instanced") {
+        visibleShellCount = child.count;
+      }
+    }
+    host.dataset["infillMeshes"] = String(visibleBatches);
+    host.dataset["infillCount"] = String(visibleShellCount);
+    host.dataset["infillOrigin"] =
+      visibleBatches > 0 &&
+      visibleShellCount > 0 &&
+      typeof infillGroup.userData["origin"] === "string"
+        ? (infillGroup.userData["origin"] as string)
+        : "none";
+  }
+
   function updateLayerVisibility() {
     const showDetails =
       useAppStore.getState().illustrativeDetails && useAppStore.getState().viewMode === "diorama";
@@ -989,28 +1140,86 @@ export function createDemoScene(
     if (currentWorld.mode === "private-error" || !worldBundle) {
       marker.style.visibility = "hidden";
       useAppStore.getState().setPlanMeasurement(null);
+      lastShadowWorld = null;
+      lastShadowDetailTier = null;
+      lastShadowConfidenceVisible = null;
+      lastShadowFrameDrawCalls = 0;
+      lastShadowFrameTriangles = 0;
+      peakShadowFrameDrawCalls = 0;
+      peakShadowFrameTriangles = 0;
+      if (recordTelemetryHistory) {
+        shadowFrameLog.length = 0;
+        frameLog.length = 0;
+      }
+      renderer.shadowMap.needsUpdate = false;
       renderer.clear();
+      renderer.info.reset();
       renderer.render(scene, activeCamera);
+      host.dataset["drawCalls"] = String(renderer.info.render.calls);
+      host.dataset["triangles"] = String(renderer.info.render.triangles);
+      host.dataset["renderFrameSeq"] = String(renderFrameSeq);
+      host.dataset["shadowFrameDrawCalls"] = "0";
+      host.dataset["shadowFrameTriangles"] = "0";
+      host.dataset["shadowFramePeakDrawCalls"] = "0";
+      host.dataset["shadowFramePeakTriangles"] = "0";
+      host.dataset["shadowUpdateEpoch"] = String(shadowUpdateEpoch);
+      if (recordTelemetryHistory) {
+        host.dataset["frameLog"] = "";
+        host.dataset["shadowFrameLog"] = "";
+      }
       host.dataset["activeWorlds"] = "0";
       host.dataset["worldMode"] = currentWorld.mode;
+      syncInfillTelemetry();
       return;
     }
-    if (
-      activeCamera !== planCamera &&
-      sun.intensity > 0.01 &&
-      !atmosphere.transitionActive &&
-      (lastShadowWorld !== worldBundle ||
+    if (lastShadowWorld !== worldBundle || lastShadowDetailTier !== appliedDetailTier) {
+      lastShadowFrameDrawCalls = 0;
+      lastShadowFrameTriangles = 0;
+      peakShadowFrameDrawCalls = 0;
+      peakShadowFrameTriangles = 0;
+    }
+    const confidenceVisible = isConfidenceVisible();
+    const shadowCastingActive =
+      activeCamera !== planCamera && renderer.shadowMap.enabled && sun.intensity > 0.01;
+    if (!shadowCastingActive) {
+      renderer.shadowMap.needsUpdate = false;
+      lastShadowFrameDrawCalls = 0;
+      lastShadowFrameTriangles = 0;
+      lastShadowSunPos.set(NaN, NaN, NaN);
+    } else {
+      const casterVisibilityChanged =
+        lastShadowWorld !== worldBundle ||
+        lastShadowDetailTier !== appliedDetailTier ||
+        lastShadowConfidenceVisible !== confidenceVisible;
+      const sunShadowChanged =
         lastShadowFrustum !== sun.shadow.camera.right ||
         !lastShadowSunPos.equals(sun.position) ||
-        !lastShadowTargetPos.equals(sun.target.position))
-    ) {
-      renderer.shadowMap.needsUpdate = true;
-      lastShadowWorld = worldBundle;
-      lastShadowFrustum = sun.shadow.camera.right;
-      lastShadowSunPos.copy(sun.position);
-      lastShadowTargetPos.copy(sun.target.position);
+        !lastShadowTargetPos.equals(sun.target.position);
+      if (
+        resolveShadowMapNeedsUpdate({
+          shadowCastingActive,
+          currentNeedsUpdate: renderer.shadowMap.needsUpdate,
+          casterVisibilityChanged,
+          sunShadowChanged,
+          atmosphereTransitionActive: atmosphere.transitionActive,
+        })
+      ) {
+        renderer.shadowMap.needsUpdate = true;
+        lastShadowWorld = worldBundle;
+        lastShadowDetailTier = appliedDetailTier;
+        lastShadowConfidenceVisible = confidenceVisible;
+        lastShadowFrustum = sun.shadow.camera.right;
+        lastShadowSunPos.copy(sun.position);
+        lastShadowTargetPos.copy(sun.target.position);
+      }
     }
+    const shadowPassPending =
+      renderer.shadowMap.enabled &&
+      (renderer.shadowMap.autoUpdate || renderer.shadowMap.needsUpdate);
+    renderer.info.reset();
     renderer.render(scene, activeCamera);
+    const shadowPassRan =
+      shadowPassPending && (renderer.shadowMap.autoUpdate || !renderer.shadowMap.needsUpdate);
     host.dataset["memoryTextures"] = String(renderer.info.memory.textures);
     host.dataset["memoryGeometries"] = String(renderer.info.memory.geometries);
     const renderedAt = performance.now();
@@ -1028,8 +1237,72 @@ export function createDemoScene(
     const projected = projectMarkerAndCull(activeCamera, markerPosition, -0.06);
     marker.style.transform = `translate(-50%, -100%) translate(${projected.x * host.clientWidth}px, ${projected.y * host.clientHeight - 10}px)`;
     marker.style.visibility = projected.visible ? "visible" : "hidden";
-    host.dataset["drawCalls"] = String(renderer.info.render.calls);
-    host.dataset["triangles"] = String(renderer.info.render.triangles);
+    const livePose = captureCurrentPose();
+    const cameraSettled = flyAnim === null;
+    const atmosphereSettled = !atmosphere.transitionActive;
+    const targetText = `${livePose.target[0].toFixed(1)},${livePose.target[1].toFixed(1)},${livePose.target[2].toFixed(1)}`;
+    const distanceText = livePose.distance.toFixed(1);
+    const yawText = livePose.yaw.toFixed(2);
+    const pitchText = livePose.pitch.toFixed(2);
+    const lifeMetrics = life ? life.metrics() : null;
+    const drawCalls = renderer.info.render.calls;
+    const triangles = renderer.info.render.triangles;
+    const lifeAgentsCount = lifeMetrics ? lifeMetrics.agentCount : 0;
+    const lifeRenderedAgentsCount = lifeMetrics ? lifeMetrics.renderedAgentCount : 0;
+    const lifeTierValue = lifeMetrics ? lifeMetrics.tier : "none";
+    renderFrameSeq += 1;
+    if (shadowPassRan) {
+      shadowUpdateEpoch += 1;
+      lastShadowFrameDrawCalls = drawCalls;
+      lastShadowFrameTriangles = triangles;
+      if (lastShadowFrameDrawCalls > peakShadowFrameDrawCalls) {
+        peakShadowFrameDrawCalls = lastShadowFrameDrawCalls;
+      }
+      if (lastShadowFrameTriangles > peakShadowFrameTriangles) {
+        peakShadowFrameTriangles = lastShadowFrameTriangles;
+      }
+    }
+    host.dataset["drawCalls"] = String(drawCalls);
+    host.dataset["triangles"] = String(triangles);
+    host.dataset["renderFrameSeq"] = String(renderFrameSeq);
+    host.dataset["shadowFrameDrawCalls"] = String(lastShadowFrameDrawCalls);
+    host.dataset["shadowFrameTriangles"] = String(lastShadowFrameTriangles);
+    host.dataset["shadowFramePeakDrawCalls"] = String(peakShadowFrameDrawCalls);
+    host.dataset["shadowFramePeakTriangles"] = String(peakShadowFrameTriangles);
+    host.dataset["shadowUpdateEpoch"] = String(shadowUpdateEpoch);
+    if (recordTelemetryHistory) {
+      const telemetryEntry: TelemetryFrameLogEntry = {
+        seq: renderFrameSeq,
+        drawCalls,
+        triangles,
+        cameraSettled,
+        atmosphereSettled,
+        target: targetText,
+        distance: distanceText,
+        yaw: yawText,
+        pitch: pitchText,
+        detailTier: appliedDetailTier,
+        lifeTier: lifeTierValue,
+        lifeAgents: lifeAgentsCount,
+        lifeRenderedAgents: lifeRenderedAgentsCount,
+      };
+      frameLog.push(formatTelemetryFrameLogEntry(telemetryEntry));
+      if (frameLog.length > FRAME_LOG_LIMIT) frameLog.shift();
+      host.dataset["frameLog"] = frameLog.join(";");
+      if (shadowPassRan) {
+        shadowFrameLog.push(
+          formatTelemetryFrameLogEntry({
+            ...telemetryEntry,
+            seq: shadowUpdateEpoch,
+            drawCalls: lastShadowFrameDrawCalls,
+            triangles: lastShadowFrameTriangles,
+          }),
+        );
+        if (shadowFrameLog.length > SHADOW_FRAME_LOG_LIMIT) shadowFrameLog.shift();
+        host.dataset["shadowFrameLog"] = shadowFrameLog.join(";");
+      }
+    }
+    syncInfillTelemetry();
     host.dataset["renderedFrames"] = String(frameSnapshot.renderedFrames);
     host.dataset["frameP50Ms"] = String(frameSnapshot.p50Ms ?? "");
     host.dataset["frameP95Ms"] = String(frameSnapshot.p95Ms ?? "");
@@ -1045,13 +1318,20 @@ export function createDemoScene(
       (currentWorld.world.manifest.isSynthetic ? "synthetic" : "REAL_WORLD_NOT_VERIFIED");
     host.dataset["activeWorlds"] = worldBundle ? "1" : "0";
     host.dataset["cameraType"] = activeCamera.type;
+    host.dataset["cameraSettled"] = String(cameraSettled);
+    host.dataset["cameraTarget"] = targetText;
+    host.dataset["cameraDistance"] = distanceText;
+    host.dataset["cameraYaw"] = yawText;
+    host.dataset["cameraPitch"] = pitchText;
+    host.dataset["atmosphereSettled"] = String(atmosphereSettled);
     host.dataset["reducedMotion"] = String(isReducedMotion());
-    if (life) {
-      const m = life.metrics();
+    if (life && lifeMetrics) {
+      const m = lifeMetrics;
       host.dataset["lifeAgents"] = String(m.agentCount);
+      host.dataset["lifeRenderedAgents"] = String(m.renderedAgentCount);
       host.dataset["lifeTier"] = m.tier;
+      host.dataset["lifeClock"] = String(m.simulatedSeconds);
       if (lastLifeMetricsAt === 0 || renderedAt - lastLifeMetricsAt >= 250) {
-        host.dataset["lifeClock"] = String(m.simulatedSeconds);
         host.dataset["lifeVisible"] = String(life.group.visible);
         host.dataset["lifeCpuP50Ms"] = String(m.cpuP50Ms);
         host.dataset["lifeCpuP95Ms"] = String(m.cpuP95Ms);
@@ -1154,8 +1434,9 @@ export function createDemoScene(
       const eased = 1 - Math.pow(1 - progress, 3);
       applyPoseImmediate(interpolateCameraPose(flyAnim.from, flyAnim.to, eased));
       flyStepped = true;
-      if (progress >= 1) flyAnim = null;
-      else flyActive = true;
+      if (progress >= 1) {
+        flyAnim = null;
+      } else flyActive = true;
     }
 
     const controlsChanged = controls.enabled ? updateControls() : false;
@@ -1628,6 +1909,14 @@ export function createDemoScene(
     if (atmosphere.rainVisible || atmosphere.transitionActive || lifeActive()) scheduleFrame();
   });
 
+  const unsubscribeConfidence = subscribeConfidenceVisibility(() => {
+    if (disposed) return;
+    worldBundle?.setConfidenceVisible(isConfidenceVisible());
+    life?.configure();
+    life?.update(0);
+    render();
+  });
+
   bindLifeCommands((command) => {
     if (!life || disposed) return;
     if (command.kind === "soundGesture") audio.gesture();
@@ -1732,6 +2021,7 @@ export function createDemoScene(
         perspectiveCamera.aspect = targetWidth / targetHeight;
         perspectiveCamera.updateProjectionMatrix();
       }
+      renderer.info.reset();
       renderer.render(scene, activeCamera);
       return await new Promise<Blob>((resolve, reject) => {
         canvas.toBlob(
@@ -1769,6 +2059,7 @@ export function createDemoScene(
       cancelScheduledFrame();
       unsubscribeStore();
       unsubscribeWorld();
+      unsubscribeConfidence();
       resizeObserver.disconnect();
       controls.removeEventListener("start", onControlStart);
       controls.removeEventListener("end", onControlEnd);

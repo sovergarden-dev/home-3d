@@ -15,7 +15,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
-    "check:pipeline": "cd pipeline && bun install --frozen-lockfile && bun x tsc --noEmit --project tsconfig.json && bun test src",
+    "check:pipeline": "cd pipeline && bun install --frozen-lockfile && bun x tsc --noEmit --project tsconfig.json && bun x tsc --noEmit --project tsconfig.test.json && bun test src",
     "check": "bun run typecheck && bun run lint && bun run test:coverage && bun run check:pipeline && bun run build && bun run check:bundle",
     "test:e2e": "playwright test",
     "check:secrets": "node scripts/check-secrets.mjs",
