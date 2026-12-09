@@ -11,9 +11,9 @@ export const vi = {
   unmeasuredBoundary: "Ranh chưa đo",
   homePinSubtitle: "Châu Văn Liêm · Quận 5",
   temporaryLotIllustration: "Lô trống · minh họa tạm · ranh chưa đo",
-  sceneSummary: "Đường OSM · nhà quanh khu (Overture/Open Buildings) & cụm tâm",
+  sceneSummary: "Đường OSM · nhà quanh khu (OSM/Overture/Open Buildings) & cụm tâm",
   sceneControls:
-    "Sa bàn khu phố lõi 180 m quanh ngã tư Châu Văn Liêm × Trần Hưng Đạo dùng đường OpenStreetMap, khối nhà Overture / Open Buildings (CC BY 4.0) và 15 công trình cụm tâm; cao độ và ranh lô mang tính minh họa. Kéo để xoay, chụm hoặc cuộn để thu phóng, R về tâm nhà.",
+    "Sa bàn khu phố 300 m lấy tâm tại ngôi nhà gần ngã tư Châu Văn Liêm × Trần Hưng Đạo, dùng đường OpenStreetMap, khối nhà OSM / Overture (ODbL 1.0) / Google Open Buildings (CC BY 4.0), 15 công trình cụm tâm và khối lấp nền ước lượng (estimated_infill, chỉ minh họa nền, không phải dữ liệu thửa đất/cửa hàng); cao độ và ranh lô mang tính minh họa. Kéo để xoay, chụm hoặc cuộn để thu phóng, R về tâm nhà.",
   sceneHint: "Kéo để xoay · Chụm / cuộn để zoom",
   fallbackTitle: "Thiết bị chưa mở được 3D",
   fallbackBody:
@@ -175,6 +175,7 @@ export const vi = {
     heightUnknownNote:
       "Nguồn chưa có chiều cao hoặc số tầng; giữ footprint và không dựng khối cao.",
     heightEstimatedProcedural: "Khối ước lượng (estimated_procedural · không phải số đo)",
+    estimatedInfill: "Khối lấp nền ước lượng (estimated_infill)",
     collapse: "Thu gọn bảng riêng",
     expand: "Mở bảng riêng",
     partsParentNote:
@@ -336,8 +337,8 @@ export const vi = {
   sheetHandle: "Kéo để mở rộng bảng điều khiển",
   aboutTitle: "Về Phố Nhà Mình",
   aboutBody: [
-    "Sa bàn 3D khu phố bán kính 180 m quanh ngã tư Châu Văn Liêm × Trần Hưng Đạo — chạm nhà hoặc mặt đường để xem thông tin, dạo góc nhìn Đi bộ hoặc Ngồi sau xe ôm, bật Tiếng phố, ngắm Hoàng hôn 17:45, trang trí Tết · Trung Thu, đồng bộ Giờ Sài Gòn (UTC+7) và lưu bưu thiếp 2K.",
-    "Mặt đường dùng dữ liệu OpenStreetMap, khối nhà quanh khu kết hợp Overture Maps / Google Open Buildings (CC BY 4.0) cùng 15 công trình cụm tâm; tính năng Phố thật chỉ mở Google Street View / Vệ tinh ở tab ngoài sau khi bạn xác nhận.",
+    "Sa bàn 3D khu phố bán kính 300 m lấy tâm tại ngôi nhà gần ngã tư Châu Văn Liêm × Trần Hưng Đạo. Chạm công trình đã lập bản đồ hoặc mặt đường để xem thông tin, dạo góc nhìn Đi bộ hoặc Ngồi sau xe ôm, bật Tiếng phố, ngắm Hoàng hôn 17:45, trang trí Tết · Trung Thu, đồng bộ Giờ Sài Gòn (UTC+7) và lưu bưu thiếp 2K.",
+    "Mặt đường dùng dữ liệu OpenStreetMap, khối nhà quanh khu kết hợp OpenStreetMap, Overture Maps (ODbL 1.0) và Google Open Buildings (CC BY 4.0) cùng 15 công trình cụm tâm; các khối lấp nền ước lượng (estimated_infill) chỉ là cảnh quan minh họa nền (không chọn được), không phải dữ liệu thửa đất hay cửa hàng thật. Tính năng Phố thật chỉ mở Google Street View / Vệ tinh ở tab ngoài sau khi bạn xác nhận.",
   ],
   aboutShortcutsTitle: "Phím tắt nhanh",
   aboutShortcuts: [
