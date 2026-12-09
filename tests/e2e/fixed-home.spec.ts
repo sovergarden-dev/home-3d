@@ -289,8 +289,12 @@ test("owner-provided OSM neighborhood renders and survives a route remount", asy
   const scene = page.getByTestId("demo-scene");
   await expect(page.locator("#scene-root canvas")).toHaveCount(1);
   await expect(scene).toHaveAttribute("data-world-mode", "home");
-  await expect(scene).toHaveAttribute("data-world-buildings", "339");
+  await expect(scene).toHaveAttribute("data-world-buildings", "742");
   await expect(scene).toHaveAttribute("data-world-roads", "138");
+  await expect(scene).toHaveAttribute("data-infill-meshes", "2");
+  await expect(scene).toHaveAttribute("data-infill-count", "148");
+  await expect(scene).toHaveAttribute("data-infill-origin", "estimated_infill");
+  await expect(scene).toHaveAttribute("data-raised-sidewalk-meshes", "1");
   await expect(scene).toHaveAttribute("data-verification-status", "REAL_WORLD_NOT_VERIFIED");
   await expect(scene).toHaveAttribute("data-active-worlds", "1");
   await expect(scene).toHaveAttribute("data-illustrative-details", "true");
@@ -306,6 +310,8 @@ test("owner-provided OSM neighborhood renders and survives a route remount", asy
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
   await expect(page.locator("main")).not.toContainText(/tiếng rao/i);
   await expect(page.locator("main")).toContainText(/Tết|Trung Thu/i);
+  await expect(page.locator("main")).toContainText(/300 m/);
+  await expect(page.locator("main")).toContainText(/estimated_infill/);
   await page.getByRole("link", { name: "Về phố", exact: true }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.locator("#scene-root")).toHaveAttribute("data-scene-state", "ready");
