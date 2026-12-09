@@ -1,6 +1,16 @@
 import type { SurfaceGeometry, WorldData } from "@/world/schema";
-import { surfaceBounds } from "@/world/geometry";
-import { buildLifeGraph, type LifeGraph } from "./graph";
+import type { MassingPlan, PlannedMassingItem } from "@/world/enrichment/planMassing";
+import {
+  createPitchedRoofPrism,
+  pitchedRoofSliceAt,
+  renderedBuildingElementTopElevation,
+  renderedRoofAllowance,
+  surfaceBounds,
+  type PitchedRoofPrism,
+  type VerticalMassingElement,
+} from "@/world/geometry";
+import { assessWallHeight } from "@/world/wallHeight";
+import { buildLifeGraph, type LifeEdge, type LifeGraph } from "./graph";
 import {
   LIFE_DIMENSIONS,
   orientedBoxBounds,
@@ -10,12 +20,38 @@ import {
 } from "./dimensions";
 import {
   buildRoutingNetwork,
+  computeSignalApproachState,
+  createSignalConnectorEntrySResolver,
+  createSupportSeamTracker,
+  isNodeInSignalIntersection,
   isWalkerKind,
+  laneReverseYieldMinS,
+  resolveWalkerSurfaceElevation,
   samplePieceChain,
+  terminalApproachAxis,
+  type ConnectorFilterFn,
+  type CurvePiece,
   type LanePoseOut,
   type RoutingNetwork,
+  type SafePoseFn,
+  type SignalIntersectionConfig,
   type TransitionLink,
 } from "./routing";
+import {
+  getCachedRaisedSidewalkElevationIndex,
+  getCachedRoadSurfaceIndex,
+  isElevatedFootprintStepSupported,
+  isRaisedRoadDeck,
+  roadDisplayElevation,
+  roadSurfaceRenderElevation,
+  sampleRoadCarriagewayAxes,
+  sampleRoadCarriagewayAxesForBox,
+  sampleRoadSurfaceElevation,
+  SIDEWALK_PEDESTRIAN_HEADROOM_METRES,
+  SIDEWALK_RISE_METRES,
+  WORLD_GROUND_SURFACE_Y,
+  type RoadSignalAxisResolver,
+} from "@/engine/world/streetStyling";
 
 type RoutingConnector = RoutingNetwork["connectors"][number];
 
@@ -40,6 +76,12 @@ export interface LifeAgent {
   ending: boolean;
   transitions: number;
   junction: number;
+  committedJunction?: number;
+  committedConnectorLength?: number;
+  committedConnectorCrosswalk?: boolean;
+  plannedTargetEdge?: number;
+  waitTicks?: number;
+  blockedAltTargetEdge?: number;
 }
 
 export interface LifeSettings {
@@ -52,10 +94,12 @@ export interface LifeSettings {
   weather?: "sunny" | "cloudy" | "rain" | "storm";
   festival?: string;
   floodLevel?: number;
+  hideEstimatedSidewalks?: boolean;
 }
 
 export interface LifeDiagnostics {
   agentCount: number;
+  activeAgentCount?: number;
   simulatedSeconds: number;
   droppedCatchup: number;
   graphEnabled: boolean;
@@ -63,17 +107,16 @@ export interface LifeDiagnostics {
   tier: LifeTier;
   fps: number;
   edgeTransitions?: number;
+  altLinkSignalBlocks?: number;
+  altLinkSwitches?: number;
 }
 
 export interface LifeGenerationProfile {
   motorbikeToCarRatio: number;
   pedestriansPer100m: number;
   coreFocusRadius?: number;
-  signalIntersection?: {
-    centerX: number;
-    centerZ: number;
-    innerRadius: number;
-  };
+  signalIntersection?: SignalIntersectionConfig;
+  massingPlan?: MassingPlan | null | undefined;
 }
 
 export type SignalLightState = "green" | "yellow" | "red";
@@ -107,7 +150,14 @@ export interface LifeSimulation {
 }
 
 const caps: Record<LifeTier, number> = { low: 60, mid: 200, high: 800, ultra: 2000 };
-const fixed = 1 / 30;
+const SIM_FIXED_DT = 1 / 30;
+const fixed = SIM_FIXED_DT;
+const LANE_STEP_CAP_METRES = 0.233;
+const EXIT_FADE_STEP_CAP_METRES = 0.23;
+const EXIT_FADE_DECAY_RATE = 5;
+export const PERIMETER_EXIT_FADE_TRAVEL_METRES =
+  Math.ceil(1 / (EXIT_FADE_DECAY_RATE * SIM_FIXED_DT)) * EXIT_FADE_STEP_CAP_METRES +
+  LANE_STEP_CAP_METRES;
 const BASE_NON_PEDESTRIAN_PER_100M = 5.5;
 const MAX_HEADING_DELTA_RAD = ((120 * Math.PI) / 180) * fixed;
 const FOLLOW_MIN_GAP = 0.45;
@@ -205,10 +255,22 @@ const connectorsConflict = (
   kindA: LifeKind,
   cB: RoutingConnector,
   kindB: LifeKind,
-  startJ = 0,
+  startPos = 0,
+  maxSegA = 4,
 ): boolean => {
+  const startJ = Math.min(4, Math.max(0, Math.floor(startPos)));
+  if (startJ >= 4) return false;
+  const firstT = Math.max(0, startPos - startJ);
   const dimsA = LIFE_DIMENSIONS[kindA];
   const dimsB = LIFE_DIMENSIONS[kindB];
+  const extraA = isWalkerKind(kindA) ? SIDEWALK_RISE_METRES : 0;
+  const extraB = isWalkerKind(kindB) ? SIDEWALK_RISE_METRES : 0;
+  if (
+    cA.maxY + extraA + dimsA.height <= cB.minY + 0.05 ||
+    cB.maxY + extraB + dimsB.height <= cA.minY + 0.05
+  ) {
+    return false;
+  }
   const pad = dimsA.collisionRadius + dimsB.collisionRadius + 0.2;
   if (
     cA.maxX + pad < cB.minX ||
@@ -220,7 +282,13 @@ const connectorsConflict = (
   }
   const latThreshSq = (dimsA.halfWidth + dimsB.halfWidth + 0.25) ** 2;
   const crossThreshSq = pad * pad;
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < maxSegA; i++) {
+    const t0 = i / 4;
+    const t1 = (i + 1) / 4;
+    const ay0 = cA.y0 + (cA.y1 - cA.y0) * t0;
+    const ay1 = cA.y0 + (cA.y1 - cA.y0) * t1;
+    const aSegMinY = Math.min(ay0, ay1);
+    const aSegMaxY = Math.max(ay0, ay1) + extraA + dimsA.height;
     const ax0 = cA.pts[i * 2]!;
     const az0 = cA.pts[i * 2 + 1]!;
     const ax1 = cA.pts[(i + 1) * 2]!;
@@ -228,16 +296,22 @@ const connectorsConflict = (
     const atx = cA.tans[i * 2]!;
     const atz = cA.tans[i * 2 + 1]!;
     for (let j = startJ; j < 4; j++) {
-      const dSq = segSegDistSq(
-        ax0,
-        az0,
-        ax1,
-        az1,
-        cB.pts[j * 2]!,
-        cB.pts[j * 2 + 1]!,
-        cB.pts[(j + 1) * 2]!,
-        cB.pts[(j + 1) * 2 + 1]!,
-      );
+      const u0 = (j + (j === startJ ? firstT : 0)) / 4;
+      const u1 = (j + 1) / 4;
+      const by0 = cB.y0 + (cB.y1 - cB.y0) * u0;
+      const by1 = cB.y0 + (cB.y1 - cB.y0) * u1;
+      const bSegMinY = Math.min(by0, by1);
+      const bSegMaxY = Math.max(by0, by1) + extraB + dimsB.height;
+      if (aSegMaxY <= bSegMinY + 0.05 || bSegMaxY <= aSegMinY + 0.05) continue;
+      let bx0 = cB.pts[j * 2]!;
+      let bz0 = cB.pts[j * 2 + 1]!;
+      const bx1 = cB.pts[(j + 1) * 2]!;
+      const bz1 = cB.pts[(j + 1) * 2 + 1]!;
+      if (j === startJ && firstT > 0) {
+        bx0 += (bx1 - bx0) * firstT;
+        bz0 += (bz1 - bz0) * firstT;
+      }
+      const dSq = segSegDistSq(ax0, az0, ax1, az1, bx0, bz0, bx1, bz1);
       if (dSq >= crossThreshSq) continue;
       const dot = Math.abs(atx * cB.tans[j * 2]! + atz * cB.tans[j * 2 + 1]!);
       if (dot > 0.92) {
@@ -341,33 +415,117 @@ export function isBoxDisjoint(
   return false;
 }
 
-export function createLifeSimulation(
-  world: WorldData,
-  seed = 1,
-  profile?: LifeGenerationProfile | undefined,
-): LifeSimulation {
-  const { roster, hasPedestrians, pedestriansPer100m } = buildLifeRoster(profile);
-  const graph = buildLifeGraph(world);
-  const agents: LifeAgent[] = [];
-  const solids: SurfaceGeometry[] = [];
-  for (const building of world.buildings) {
-    if (!building.hidden) {
-      solids.push(building.geometry);
-      for (const part of building.parts ?? []) solids.push(part.geometry);
-    }
-  }
-  for (const lot of world.lots) solids.push(lot.geometry);
+interface SafePoseSolid {
+  geometry: SurfaceGeometry;
+  bounds: ReturnType<typeof surfaceBounds> | null;
+  minY: number;
+  maxY: number;
+  roofPrism?: PitchedRoofPrism;
+}
 
-  const solidBounds = solids.map((geometry) => {
+export function createWorldSafePose(
+  world: WorldData,
+  massingPlan?: MassingPlan | null,
+): SafePoseFn {
+  const solidBounds: SafePoseSolid[] = [];
+  const pushSolid = (
+    geometry: SurfaceGeometry,
+    minY: number,
+    maxY: number,
+    roofPrism?: PitchedRoofPrism,
+  ) => {
     const rings = geometry.type === "Polygon" ? geometry.coordinates : geometry.coordinates.flat();
-    return {
+    solidBounds.push({
       geometry,
       bounds: rings.some((ring) => ring.length > 0) ? surfaceBounds(geometry) : null,
-    };
-  });
+      minY,
+      maxY,
+      ...(roofPrism ? { roofPrism } : {}),
+    });
+  };
+  const pushSolidWithRoof = (
+    geometry: SurfaceGeometry,
+    baseY: number,
+    topY: number,
+    eaveY: number,
+    roofPrism?: PitchedRoofPrism,
+  ) => {
+    if (roofPrism) {
+      if (eaveY > baseY + 1e-4) {
+        pushSolid(geometry, baseY, eaveY);
+      }
+      pushSolid(geometry, eaveY, topY, roofPrism);
+    } else {
+      pushSolid(geometry, baseY, topY);
+    }
+  };
+  let massingBySource: Map<string, PlannedMassingItem[]> | null = null;
+  if (massingPlan?.items.length) {
+    massingBySource = new Map();
+    for (const item of massingPlan.items) {
+      const bucket = massingBySource.get(item.sourceBuildingId);
+      if (bucket) bucket.push(item);
+      else massingBySource.set(item.sourceBuildingId, [item]);
+    }
+  }
+  const syntheticWorld = Boolean(world.manifest.isSynthetic);
+  for (const building of world.buildings) {
+    if (building.hidden) continue;
+    const fallbackBaseY = building.baseElevation ?? 0;
+    const hasUnknownParentHeight = assessWallHeight(building, syntheticWorld).status === "unknown";
+    const massingItems = hasUnknownParentHeight
+      ? massingBySource?.get(building.localId)
+      : undefined;
+    const elements: readonly VerticalMassingElement[] = building.parts?.length
+      ? building.parts
+      : [building];
+    if (massingItems && massingItems.length > 0) {
+      for (const item of massingItems) {
+        const baseY = fallbackBaseY;
+        const eaveY = baseY + item.wallHeight;
+        const roofAllowance = renderedRoofAllowance(item.footprint, item.roofType, undefined, true);
+        const topY = eaveY + roofAllowance;
+        const roofPrism = createPitchedRoofPrism(item.footprint, eaveY, item.roofType, undefined);
+        pushSolidWithRoof(item.footprint, baseY, topY, eaveY, roofPrism);
+      }
+      continue;
+    }
+    for (const el of elements) {
+      const { baseY, topY, heightKnown } = renderedBuildingElementTopElevation(
+        el,
+        fallbackBaseY,
+        Infinity,
+        building.roofColor,
+        syntheticWorld,
+      );
+      const roofAllowance = heightKnown
+        ? renderedRoofAllowance(
+            el.geometry,
+            el.roofType,
+            el.roofHeight,
+            false,
+            Boolean(el.roofColor ?? building.roofColor),
+          )
+        : 0;
+      const eaveY = heightKnown ? topY - roofAllowance : Infinity;
+      const roofPrism = heightKnown
+        ? createPitchedRoofPrism(el.geometry, eaveY, el.roofType, el.roofHeight)
+        : undefined;
+      pushSolidWithRoof(el.geometry, baseY, topY, eaveY, roofPrism);
+    }
+  }
+  const lotMaxY =
+    WORLD_GROUND_SURFACE_Y +
+    Math.max(
+      SIDEWALK_RISE_METRES + SIDEWALK_PEDESTRIAN_HEADROOM_METRES,
+      LIFE_DIMENSIONS.bus.height,
+    );
+  for (const lot of world.lots) {
+    pushSolid(lot.geometry, WORLD_GROUND_SURFACE_Y - 0.5, lotMaxY);
+  }
   const gridCell = 24;
-  const solidGrid = new Map<string, typeof solidBounds>();
-  const unboundedSolids: typeof solidBounds = [];
+  const solidGrid = new Map<string, SafePoseSolid[]>();
+  const unboundedSolids: SafePoseSolid[] = [];
   for (const entry of solidBounds) {
     if (!entry.bounds) {
       unboundedSolids.push(entry);
@@ -388,16 +546,34 @@ export function createLifeSimulation(
   }
 
   const hitSolid = (
-    entry: (typeof solidBounds)[number],
+    entry: SafePoseSolid,
     x: number,
     z: number,
     rotation: number,
     halfLength: number,
     halfWidth: number,
     agentBounds: { minX: number; minZ: number; maxX: number; maxZ: number },
+    agentMinY: number | undefined,
+    agentMaxY: number | undefined,
   ) => {
+    if (
+      agentMinY !== undefined &&
+      agentMaxY !== undefined &&
+      (entry.maxY <= agentMinY - 0.01 || entry.minY >= agentMaxY + 0.01)
+    ) {
+      return false;
+    }
     if (isBoxDisjoint(entry.bounds, x, z, agentBounds.maxX - x, agentBounds.maxZ - z)) {
       return false;
+    }
+    if (entry.roofPrism) {
+      const sliceY =
+        agentMinY !== undefined
+          ? Math.max(entry.roofPrism.eaveY, agentMinY - 0.01)
+          : entry.roofPrism.eaveY;
+      const slice = pitchedRoofSliceAt(entry.roofPrism, sliceY);
+      if (!slice) return false;
+      return orientedBoxOverlapsPolygon(x, z, rotation, halfLength, halfWidth, slice.coordinates);
     }
     if (entry.geometry.type === "Polygon") {
       return orientedBoxOverlapsPolygon(
@@ -415,11 +591,40 @@ export function createLifeSimulation(
     return false;
   };
 
-  const safeAt = (x: number, z: number, rotation: number, kind: LifeKind) => {
+  return (
+    x: number,
+    z: number,
+    rotation: number,
+    kind: LifeKind,
+    deckY?: number,
+    footY?: number,
+  ) => {
     const dims = LIFE_DIMENSIONS[kind];
+    const hasFootY = footY !== undefined && Number.isFinite(footY);
+    const hasDeckY = deckY !== undefined && Number.isFinite(deckY);
+    const agentMinY = hasFootY ? footY : hasDeckY ? deckY : undefined;
+    const agentMaxY = hasFootY
+      ? footY + dims.height
+      : hasDeckY
+        ? deckY + (isWalkerKind(kind) ? SIDEWALK_RISE_METRES : 0) + dims.height
+        : undefined;
     const bounds = orientedBoxBounds(x, z, rotation, dims.halfLength, dims.halfWidth);
     for (const entry of unboundedSolids) {
-      if (hitSolid(entry, x, z, rotation, dims.halfLength, dims.halfWidth, bounds)) return false;
+      if (
+        hitSolid(
+          entry,
+          x,
+          z,
+          rotation,
+          dims.halfLength,
+          dims.halfWidth,
+          bounds,
+          agentMinY,
+          agentMaxY,
+        )
+      ) {
+        return false;
+      }
     }
     const minGx = Math.floor(bounds.minX / gridCell);
     const maxGx = Math.floor(bounds.maxX / gridCell);
@@ -430,7 +635,19 @@ export function createLifeSimulation(
         const bucket = solidGrid.get(`${gx}:${gz}`);
         if (!bucket) continue;
         for (const entry of bucket) {
-          if (hitSolid(entry, x, z, rotation, dims.halfLength, dims.halfWidth, bounds)) {
+          if (
+            hitSolid(
+              entry,
+              x,
+              z,
+              rotation,
+              dims.halfLength,
+              dims.halfWidth,
+              bounds,
+              agentMinY,
+              agentMaxY,
+            )
+          ) {
             return false;
           }
         }
@@ -438,6 +655,72 @@ export function createLifeSimulation(
     }
     return true;
   };
+}
+
+export function createLifeSimulation(
+  world: WorldData,
+  seed = 1,
+  profile?: LifeGenerationProfile | undefined,
+  massingPlan?: MassingPlan | null | undefined,
+): LifeSimulation {
+  const { roster, hasPedestrians, pedestriansPer100m } = buildLifeRoster(profile);
+  const graph = buildLifeGraph(world);
+  const roadById = new Map(world.roads.map((road) => [road.localId, road]));
+  const roadRenderYByEdge = Float64Array.from(graph.edges, (edge) => {
+    const road = roadById.get(edge.roadId);
+    return road ? roadSurfaceRenderElevation(road) : 0.02;
+  });
+  const roadDisplayYByEdge = Float64Array.from(graph.edges, (edge) => {
+    const road = roadById.get(edge.roadId);
+    return road ? roadDisplayElevation(road) : 0.02;
+  });
+  const roadLayerByEdge = Int32Array.from(graph.edges, (edge) => {
+    return roadById.get(edge.roadId)?.elevationLayer ?? 0;
+  });
+  const resolveConnectorExpectedDeck = (
+    fromEdgeIdx: number,
+    toEdgeIdx: number,
+    frac: number,
+  ): { expectedRoadY: number; expectedLayer: number; unequalConn: boolean } => {
+    const y0 =
+      fromEdgeIdx >= 0 && fromEdgeIdx < roadRenderYByEdge.length
+        ? roadRenderYByEdge[fromEdgeIdx]!
+        : 0.02;
+    const physY0 =
+      fromEdgeIdx >= 0 && fromEdgeIdx < roadDisplayYByEdge.length
+        ? roadDisplayYByEdge[fromEdgeIdx]!
+        : y0;
+    const fromLayer =
+      fromEdgeIdx >= 0 && fromEdgeIdx < roadLayerByEdge.length ? roadLayerByEdge[fromEdgeIdx]! : 0;
+    if (toEdgeIdx < 0 || toEdgeIdx === fromEdgeIdx) {
+      return { expectedRoadY: y0, expectedLayer: fromLayer, unequalConn: false };
+    }
+    const y1 =
+      toEdgeIdx >= 0 && toEdgeIdx < roadRenderYByEdge.length ? roadRenderYByEdge[toEdgeIdx]! : y0;
+    const physY1 =
+      toEdgeIdx >= 0 && toEdgeIdx < roadDisplayYByEdge.length
+        ? roadDisplayYByEdge[toEdgeIdx]!
+        : physY0;
+    const toLayer =
+      toEdgeIdx >= 0 && toEdgeIdx < roadLayerByEdge.length
+        ? roadLayerByEdge[toEdgeIdx]!
+        : fromLayer;
+    const unequalConn = Math.abs(physY1 - physY0) > 1e-6 || toLayer !== fromLayer;
+    if (!unequalConn) {
+      return { expectedRoadY: y0, expectedLayer: fromLayer, unequalConn: false };
+    }
+    const clampedFrac = Math.max(0, Math.min(1, frac));
+    return {
+      expectedRoadY: y0 + (y1 - y0) * clampedFrac,
+      expectedLayer: fromLayer === toLayer ? fromLayer : clampedFrac < 0.5 ? fromLayer : toLayer,
+      unequalConn: true,
+    };
+  };
+  const sidewalkIndex = graph.enabled ? getCachedRaisedSidewalkElevationIndex(world) : null;
+  let includeEstimatedSidewalks = true;
+  const roadSurfaceIndex = graph.enabled ? getCachedRoadSurfaceIndex(world) : null;
+  const agents: LifeAgent[] = [];
+  const effectiveMassingPlan = massingPlan ?? profile?.massingPlan;
 
   const coreRadius =
     profile?.coreFocusRadius &&
@@ -446,32 +729,413 @@ export function createLifeSimulation(
       ? profile.coreFocusRadius
       : null;
 
-  const routing = buildRoutingNetwork(graph, safeAt, coreRadius);
+  const signalIntersection = profile?.signalIntersection;
+  const { graphPhysicalDeg, signalNode, signalAxis } = computeSignalApproachState(
+    graph,
+    signalIntersection,
+  );
+  const isSignalNodeWithDeg = (nodeId: number, deg: number): boolean => {
+    if (!signalIntersection || deg < 3) return false;
+    const node = graph.nodes[nodeId];
+    if (!node) return false;
+    return isNodeInSignalIntersection(node, signalIntersection);
+  };
+  interface SignalEdgeAxisEntry {
+    readonly edge: LifeEdge;
+    readonly axis: 1 | 2;
+  }
+  const signalEdgesByNodeAndRoad = new Map<number, Map<string, SignalEdgeAxisEntry[]>>();
+  const signalEdgesByRoad = new Map<string, SignalEdgeAxisEntry[]>();
+  const recordSignalEdgeAxis = (nodeId: number, edge: LifeEdge, axis: 1 | 2) => {
+    let byRoad = signalEdgesByNodeAndRoad.get(nodeId);
+    if (!byRoad) {
+      byRoad = new Map<string, SignalEdgeAxisEntry[]>();
+      signalEdgesByNodeAndRoad.set(nodeId, byRoad);
+    }
+    const entry: SignalEdgeAxisEntry = { edge, axis };
+    const nodeBucket = byRoad.get(edge.roadId);
+    if (nodeBucket) nodeBucket.push(entry);
+    else byRoad.set(edge.roadId, [entry]);
+    const roadBucket = signalEdgesByRoad.get(edge.roadId);
+    if (roadBucket) roadBucket.push(entry);
+    else signalEdgesByRoad.set(edge.roadId, [entry]);
+  };
+  if (signalIntersection) {
+    for (const edge of graph.edges) {
+      if (signalNode[edge.to]) {
+        recordSignalEdgeAxis(edge.to, edge, terminalApproachAxis(graph, edge, 1));
+      }
+      if (signalNode[edge.from]) {
+        recordSignalEdgeAxis(edge.from, edge, terminalApproachAxis(graph, edge, -1));
+      }
+    }
+  }
+  const matchSignalEntriesForSegment = (
+    entries: readonly SignalEdgeAxisEntry[] | undefined,
+    ax?: number,
+    az?: number,
+    bx?: number,
+    bz?: number,
+    qx?: number,
+    qz?: number,
+    excludeEdgeId = -1,
+  ): 1 | 2 | 3 | null => {
+    if (!entries || entries.length === 0) return null;
+    if (ax === undefined || az === undefined || bx === undefined || bz === undefined) {
+      let mask = 0;
+      for (const entry of entries) {
+        if (excludeEdgeId >= 0 && entry.edge.id === excludeEdgeId) continue;
+        mask |= entry.axis;
+      }
+      return mask === 0 ? null : (mask as 1 | 2 | 3);
+    }
+    const sdx = bx - ax;
+    const sdz = bz - az;
+    const sLen = Math.hypot(sdx, sdz);
+    if (sLen <= 1e-6) return null;
+    const ux = sdx / sLen;
+    const uz = sdz / sLen;
+    const nx = -uz;
+    const nz = ux;
+    const qT = qx !== undefined && qz !== undefined ? (qx - ax) * ux + (qz - az) * uz : sLen * 0.5;
+    let bestDist = Infinity;
+    let bestMask = 0;
+    for (const entry of entries) {
+      if (excludeEdgeId >= 0 && entry.edge.id === excludeEdgeId) continue;
+      const pts = entry.edge.points;
+      const nPts = pts.length / 2;
+      let edgeMinDist = Infinity;
+      for (let i = 0; i < nPts - 1; i++) {
+        const px = pts[i * 2]!;
+        const pz = pts[i * 2 + 1]!;
+        const ex = pts[(i + 1) * 2]!;
+        const ez = pts[(i + 1) * 2 + 1]!;
+        const latP = Math.abs((px - ax) * nx + (pz - az) * nz);
+        const latE = Math.abs((ex - ax) * nx + (ez - az) * nz);
+        if (latP > 0.05 || latE > 0.05) continue;
+        const tP = (px - ax) * ux + (pz - az) * uz;
+        const tE = (ex - ax) * ux + (ez - az) * uz;
+        const ovStart = Math.max(0, Math.min(tP, tE));
+        const ovEnd = Math.min(sLen, Math.max(tP, tE));
+        if (ovEnd - ovStart <= 1e-3) continue;
+        const distAlong = qT < ovStart ? ovStart - qT : qT > ovEnd ? qT - ovEnd : 0;
+        if (distAlong < edgeMinDist) edgeMinDist = distAlong;
+      }
+      if (!Number.isFinite(edgeMinDist)) continue;
+      if (edgeMinDist < bestDist - 1e-4) {
+        bestDist = edgeMinDist;
+        bestMask = entry.axis;
+      } else if (Math.abs(edgeMinDist - bestDist) <= 1e-4) {
+        bestMask |= entry.axis;
+      }
+    }
+    return bestMask === 0 ? null : (bestMask as 1 | 2 | 3);
+  };
+  const resolveSignalRoadAxis =
+    (toNode: number): RoadSignalAxisResolver =>
+    (roadId, ax, az, bx, bz, qx, qz) =>
+      matchSignalEntriesForSegment(
+        signalEdgesByNodeAndRoad.get(toNode)?.get(roadId),
+        ax,
+        az,
+        bx,
+        bz,
+        qx,
+        qz,
+      ) ?? matchSignalEntriesForSegment(signalEdgesByRoad.get(roadId), ax, az, bx, bz, qx, qz);
+  const resolveOwnNodeSignalRoadAxis =
+    (node: number, excludeEdgeId = -1): RoadSignalAxisResolver =>
+    (roadId, ax, az, bx, bz, qx, qz) =>
+      matchSignalEntriesForSegment(
+        signalEdgesByNodeAndRoad.get(node)?.get(roadId),
+        ax,
+        az,
+        bx,
+        bz,
+        qx,
+        qz,
+        excludeEdgeId,
+      ) ?? 0;
+
+  const crossPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+  const sampleConnectorCrosswalkProfile = (
+    kind: LifeKind,
+    pieces: readonly CurvePiece[],
+    length: number,
+    fromEdgeIdx: number,
+    toEdgeIdx: number,
+    toNode: number,
+  ): { mask: number; clearDistance: number; lastBoxHitS: number } => {
+    if (!roadSurfaceIndex || length <= 0.05) {
+      return { mask: 0, clearDistance: 0, lastBoxHitS: 0 };
+    }
+    const dims = LIFE_DIMENSIONS[kind];
+    const resolveAxis =
+      signalIntersection && toNode >= 0 ? resolveSignalRoadAxis(toNode) : undefined;
+    const steps = Math.max(4, Math.ceil(length / 0.25));
+    const stepLen = length / steps;
+    const sampleHalfLength = stepLen * 0.5 + dims.halfLength;
+    const sampleHalfWidth = dims.halfWidth;
+    let mask = 0;
+    let lastHitS = 0;
+    let lastBoxHitS = 0;
+    let endMask = 0;
+    for (let i = 0; i <= steps; i++) {
+      if (i < steps) {
+        const sMid = (i + 0.5) * stepLen;
+        samplePieceChain(pieces, sMid, crossPose);
+        const stepDeck = resolveConnectorExpectedDeck(fromEdgeIdx, toEdgeIdx, sMid / length);
+        const sampleMask = sampleRoadCarriagewayAxesForBox(
+          roadSurfaceIndex,
+          crossPose.x,
+          crossPose.z,
+          crossPose.angle,
+          sampleHalfLength,
+          sampleHalfWidth,
+          stepDeck.expectedRoadY,
+          stepDeck.expectedLayer,
+          resolveAxis,
+        );
+        if (sampleMask !== 0) {
+          mask |= sampleMask;
+          lastHitS = (i + 1) * stepLen;
+        }
+      }
+      const sExact = i === steps ? length : i * stepLen;
+      samplePieceChain(pieces, sExact, crossPose);
+      const exactDeck = resolveConnectorExpectedDeck(fromEdgeIdx, toEdgeIdx, sExact / length);
+      const exactMask = sampleRoadCarriagewayAxesForBox(
+        roadSurfaceIndex,
+        crossPose.x,
+        crossPose.z,
+        crossPose.angle,
+        dims.halfLength,
+        dims.halfWidth,
+        exactDeck.expectedRoadY,
+        exactDeck.expectedLayer,
+        resolveAxis,
+      );
+      if (exactMask !== 0) {
+        mask |= exactMask;
+        lastBoxHitS = sExact;
+        if (i === steps) {
+          endMask = exactMask;
+          lastHitS = length;
+        }
+      }
+    }
+    const clearDistance =
+      mask !== 0
+        ? endMask !== 0
+          ? length + dims.halfLength
+          : Math.min(length, lastHitS + dims.halfLength)
+        : 0;
+    return { mask, clearDistance, lastBoxHitS };
+  };
+  const isUnprotectableTwoPhaseCrosswalk = (mask: number): boolean =>
+    (mask & 3) === 3 || (mask & 4) !== 0;
+  const MIN_VIABLE_CROSSWALK_WINDOW_S = 1.25;
+  const computeBriskCrossSpeed = (
+    minVCap: number,
+    walkerLaneCruise: number,
+    wet: boolean,
+    floodScale: number,
+  ): number => {
+    const crossCruise = Math.max(walkerLaneCruise, 1.75 * (wet ? 0.85 : 1) * floodScale);
+    const effVCap = Math.max(minVCap, Math.min(crossCruise, minVCap * 1.55));
+    return Math.min(crossCruise, effVCap);
+  };
+  const computeCrosswalkCutoffForSpeeds = (
+    clearDistance: number,
+    laneGap: number,
+    speed: number,
+    approachSpeed: number,
+    crossSpeed: number,
+  ): number => {
+    const effApproach = Math.max(0.2, approachSpeed);
+    const effCross = Math.max(0.2, crossSpeed);
+    const approachTime = laneGap / effApproach;
+    const dv = Math.max(0, effCross - speed);
+    const accelLoss = (0.5 * dv * dv) / (ACCEL_RATE * effCross);
+    const clearTime = approachTime + clearDistance / effCross + accelLoss + 0.5;
+    return Math.min(8.0, 12.0 - clearTime);
+  };
+  const computeCrosswalkAdmissionCutoff = (
+    clearDistance: number,
+    minVCap: number,
+    laneGap: number,
+    speed: number,
+    walkerLaneCruise: number,
+    wet: boolean,
+    floodScale: number,
+  ): number =>
+    computeCrosswalkCutoffForSpeeds(
+      clearDistance,
+      laneGap,
+      speed,
+      walkerLaneCruise,
+      computeBriskCrossSpeed(minVCap, walkerLaneCruise, wet, floodScale),
+    );
+  const evaluateWalkerConnectorLandingSignal = (
+    kind: LifeKind,
+    toNode: number,
+    pieces: readonly CurvePiece[],
+    length: number,
+    toEdgeId: number,
+    toLaneFromNode: number,
+    toLaneToNode: number,
+    toLanePieces: readonly CurvePiece[],
+    entryS: number,
+  ): { toNodeLandingMask: number; unprotectableEndpoint: boolean } => {
+    if (!roadSurfaceIndex || !signalIntersection || toLanePieces.length === 0) {
+      return { toNodeLandingMask: 0, unprotectableEndpoint: false };
+    }
+    const dims = LIFE_DIMENSIONS[kind];
+    const connEndPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+    samplePieceChain(pieces, length, connEndPose);
+    const landPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+    samplePieceChain(toLanePieces, entryS, landPose);
+    const landDeck = resolveConnectorExpectedDeck(toEdgeId, -1, 0);
+    const stepAngle = stepHeading(connEndPose.angle, landPose.angle, true);
+    let toNodeLandingMask = 0;
+    if (toNode >= 0 && signalNode[toNode]) {
+      const resolveToNode = resolveSignalRoadAxis(toNode);
+      for (const ang of [landPose.angle, stepAngle]) {
+        toNodeLandingMask |= sampleRoadCarriagewayAxesForBox(
+          roadSurfaceIndex,
+          landPose.x,
+          landPose.z,
+          ang,
+          dims.halfLength,
+          dims.halfWidth,
+          landDeck.expectedRoadY,
+          landDeck.expectedLayer,
+          resolveToNode,
+        );
+      }
+    }
+    let unprotectableEndpoint = false;
+    for (const epNode of [toLaneFromNode, toLaneToNode]) {
+      if (epNode < 0 || epNode === toNode || !signalNode[epNode]) continue;
+      const epMask = sampleRoadCarriagewayAxesForBox(
+        roadSurfaceIndex,
+        landPose.x,
+        landPose.z,
+        landPose.angle,
+        dims.halfLength,
+        dims.halfWidth,
+        landDeck.expectedRoadY,
+        landDeck.expectedLayer,
+        resolveOwnNodeSignalRoadAxis(epNode),
+      );
+      if (isUnprotectableTwoPhaseCrosswalk(epMask)) {
+        unprotectableEndpoint = true;
+        break;
+      }
+    }
+    return { toNodeLandingMask, unprotectableEndpoint };
+  };
+  const allowConnector: ConnectorFilterFn | undefined = signalIntersection
+    ? ({
+        kind,
+        fromEdgeId,
+        toEdgeId,
+        toNode,
+        toNodeDeg,
+        pieces,
+        length,
+        minVCap,
+        toLaneFromNode,
+        toLaneToNode,
+        toLanePieces,
+        entryS,
+      }) => {
+        if (!isWalkerKind(kind)) return true;
+        const landingSignal = evaluateWalkerConnectorLandingSignal(
+          kind,
+          toNode,
+          pieces,
+          length,
+          toEdgeId,
+          toLaneFromNode,
+          toLaneToNode,
+          toLanePieces,
+          entryS,
+        );
+        if (landingSignal.unprotectableEndpoint) return false;
+        if (!isSignalNodeWithDeg(toNode, toNodeDeg)) return true;
+        const cw = sampleConnectorCrosswalkProfile(
+          kind,
+          pieces,
+          length,
+          fromEdgeId,
+          toEdgeId,
+          toNode,
+        );
+        const combinedMask = cw.mask | landingSignal.toNodeLandingMask;
+        if (combinedMask === 0) return true;
+        if (isUnprotectableTwoPhaseCrosswalk(combinedMask)) return false;
+        const stopLaneGap = LIFE_DIMENSIONS[kind].halfLength + 0.25;
+        const effectiveClear =
+          landingSignal.toNodeLandingMask !== 0
+            ? length + LIFE_DIMENSIONS[kind].halfLength
+            : cw.clearDistance;
+        return (
+          computeCrosswalkAdmissionCutoff(effectiveClear, minVCap, stopLaneGap, 0, 1.15, false, 1) >
+          MIN_VIABLE_CROSSWALK_WINDOW_S
+        );
+      }
+    : undefined;
+
+  const resolveConnectorEntryS = createSignalConnectorEntrySResolver(graph, signalIntersection, {
+    signalNode,
+    signalAxis,
+  });
+
   const precomputedKinds = new Set<LifeKind>([
     ...roster,
     hasPedestrians ? "pedestrian" : "bicycle",
   ]);
-  for (const kind of precomputedKinds) routing.forKind(kind);
-
-  const dCount = routing.dCount;
-  const signalAxis = new Uint8Array(dCount); // 0 = none, 1 = ns, 2 = ew
-  if (profile?.signalIntersection) {
-    const { centerX, centerZ, innerRadius } = profile.signalIntersection;
-    for (const edge of graph.edges) {
-      if (edge.length < 14) continue;
-      const fromNode = graph.nodes[edge.from]!;
-      const toNode = graph.nodes[edge.to]!;
-      const dFrom = Math.hypot(fromNode.x - centerX, fromNode.z - centerZ);
-      const dTo = Math.hypot(toNode.x - centerX, toNode.z - centerZ);
-      const axCode = Math.abs(toNode.z - fromNode.z) >= Math.abs(toNode.x - fromNode.x) ? 1 : 2;
-      if (edge.direction !== "reverse" && dFrom > innerRadius && dTo <= innerRadius) {
-        signalAxis[edge.id * 2] = axCode;
-      }
-      if (edge.direction !== "forward" && dTo > innerRadius && dFrom <= innerRadius) {
-        signalAxis[edge.id * 2 + 1] = axCode;
+  const buildRoutingBundle = (safePose: SafePoseFn, useEstimatedSidewalks = true) => {
+    const builtRouting = buildRoutingNetwork(
+      graph,
+      safePose,
+      coreRadius,
+      world,
+      allowConnector,
+      resolveConnectorEntryS,
+      useEstimatedSidewalks,
+    );
+    for (const kind of precomputedKinds) builtRouting.forKind(kind);
+    const builtCoreDirectedIds = new Map<LifeKind, number[]>();
+    if (coreRadius !== null) {
+      for (const kind of precomputedKinds) {
+        const kr = builtRouting.forKind(kind);
+        const list: number[] = [];
+        for (const dId of kr.spawnableDIds) {
+          const edge = graph.edges[kr.lanes[dId]!.edgeId]!;
+          const fn = graph.nodes[edge.from]!;
+          const tn = graph.nodes[edge.to]!;
+          if (Math.hypot((fn.x + tn.x) * 0.5, (fn.z + tn.z) * 0.5) <= coreRadius) {
+            list.push(dId);
+          }
+        }
+        builtCoreDirectedIds.set(kind, list);
       }
     }
-  }
+    return {
+      safeAt: safePose,
+      routing: builtRouting,
+      coreDirectedIds: builtCoreDirectedIds,
+    };
+  };
+
+  const normalBundle = buildRoutingBundle(createWorldSafePose(world, effectiveMassingPlan), true);
+  let confidenceBundle: ReturnType<typeof buildRoutingBundle> | null = null;
+  let safeAt = normalBundle.safeAt;
+  let routing = normalBundle.routing;
+  let coreDirectedIds = normalBundle.coreDirectedIds;
+  const dCount = routing.dCount;
 
   const slotMode = new Uint8Array(caps.ultra).fill(MODE_DORMANT);
   const slotDId = new Int32Array(caps.ultra);
@@ -485,6 +1149,14 @@ export function createLifeSimulation(
   const slotRetire = new Uint8Array(caps.ultra);
   const slotDormantTick = new Int32Array(caps.ultra).fill(-1);
   const slotConnNode = new Int32Array(caps.ultra).fill(-1);
+  const slotPostCrossNode = new Int32Array(caps.ultra).fill(-1);
+  const extraPostCrossNodes = new Map<number, number[]>();
+  const slotApproachSpeed = new Float32Array(caps.ultra);
+  const slotCrossSpeed = new Float32Array(caps.ultra);
+  const slotConnTouchedRoad = new Uint8Array(caps.ultra);
+  const slotConnOnRoad = new Uint8Array(caps.ultra);
+  const slotConnHeld = new Uint8Array(caps.ultra);
+  const slotConnHeldMask = new Uint8Array(caps.ultra);
 
   const laneHead = new Int32Array(Math.max(1, dCount)).fill(-1);
   const laneNext = new Int32Array(caps.ultra).fill(-1);
@@ -492,11 +1164,17 @@ export function createLifeSimulation(
   const gridNext = new Int32Array(caps.ultra).fill(-1);
   const connNodeHead = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
   const connNodeNext = new Int32Array(caps.ultra).fill(-1);
+  const activeCrosswalkAxisMask = new Uint8Array(Math.max(1, graph.nodes.length));
   const snapDId = new Int32Array(caps.ultra).fill(-1);
   const snapS = new Float32Array(caps.ultra);
   const snapSpeed = new Float32Array(caps.ultra);
   const nodeBestWaiter = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
   const nodeBestWaitTicks = new Uint16Array(Math.max(1, graph.nodes.length));
+  const nodeBestWaiterConn = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
+  const readyWalkHead = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
+  const readyWalkNext = new Int32Array(caps.ultra).fill(-1);
+  const readyWalkConn = new Int32Array(caps.ultra).fill(-1);
+  const readyWalkNarrow = new Uint8Array(caps.ultra);
   const isControlledNode = (node: number) =>
     routing.physicalDeg[node]! > 2 || routing.physicalDeg[node]! === 1;
   const insertAgentGrid = (id: number, x: number, z: number) => {
@@ -504,23 +1182,6 @@ export function createLifeSimulation(
     gridNext[id] = gridHead[b]!;
     gridHead[b] = id;
   };
-
-  const coreDirectedIds = new Map<LifeKind, number[]>();
-  if (coreRadius !== null) {
-    for (const kind of precomputedKinds) {
-      const kr = routing.forKind(kind);
-      const list: number[] = [];
-      for (const dId of kr.spawnableDIds) {
-        const edge = graph.edges[kr.lanes[dId]!.edgeId]!;
-        const fn = graph.nodes[edge.from]!;
-        const tn = graph.nodes[edge.to]!;
-        if (Math.hypot((fn.x + tn.x) * 0.5, (fn.z + tn.z) * 0.5) <= coreRadius) {
-          list.push(dId);
-        }
-      }
-      coreDirectedIds.set(kind, list);
-    }
-  }
 
   let state = seed >>> 0;
   const random = () => {
@@ -539,16 +1200,120 @@ export function createLifeSimulation(
 
   const diagnostics: LifeDiagnostics = {
     agentCount: 0,
+    activeAgentCount: 0,
     simulatedSeconds: 0,
     droppedCatchup: 0,
     graphEnabled: graph.enabled,
     tier: "mid",
     fps: 60,
     edgeTransitions: 0,
+    altLinkSignalBlocks: 0,
+    altLinkSwitches: 0,
   };
   if (graph.disabledReason) diagnostics.disabledReason = graph.disabledReason;
 
   const pose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+  const connectorCrosswalkProfileCache = new Map<
+    string,
+    { mask: number; clearDistance: number; lastBoxHitS: number }
+  >();
+  const crosswalkProfile = (
+    kind: LifeKind,
+    connId: number,
+    toNode: number,
+  ): { mask: number; clearDistance: number; lastBoxHitS: number } => {
+    if (!roadSurfaceIndex || connId < 0) {
+      return { mask: 0, clearDistance: 0, lastBoxHitS: 0 };
+    }
+    const modeTag = routing === normalBundle.routing ? "n" : "c";
+    const cacheKey = `${modeTag}:${kind}:${connId}:${toNode}`;
+    const cached = connectorCrosswalkProfileCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const conn = routing.connectors[connId];
+    const profileEntry = conn
+      ? sampleConnectorCrosswalkProfile(
+          kind,
+          conn.pieces,
+          conn.length,
+          conn.fromEdgeId,
+          conn.toEdgeId,
+          toNode,
+        )
+      : { mask: 0, clearDistance: 0, lastBoxHitS: 0 };
+    connectorCrosswalkProfileCache.set(cacheKey, profileEntry);
+    return profileEntry;
+  };
+  const isCrosswalkConnector = (kind: LifeKind, connId: number, toNode: number): boolean =>
+    crosswalkProfile(kind, connId, toNode).mask !== 0;
+
+  const walkerPoseCarriagewayMask = (
+    kind: LifeKind,
+    x: number,
+    z: number,
+    rotation: number,
+    expectedRoadY: number,
+    expectedLayer: number,
+    node: number,
+    axisResolver?: RoadSignalAxisResolver,
+  ): number => {
+    if (!roadSurfaceIndex) return 0;
+    const dims = LIFE_DIMENSIONS[kind];
+    return sampleRoadCarriagewayAxesForBox(
+      roadSurfaceIndex,
+      x,
+      z,
+      rotation,
+      dims.halfLength,
+      dims.halfWidth,
+      expectedRoadY,
+      expectedLayer,
+      signalIntersection && node >= 0 ? (axisResolver ?? resolveSignalRoadAxis(node)) : undefined,
+    );
+  };
+
+  const walkerDeckForAgent = (agent: LifeAgent) => {
+    const connId = slotConnId[agent.id]!;
+    const conn =
+      slotMode[agent.id] === MODE_CONN && connId >= 0 ? routing.connectors[connId] : undefined;
+    return conn
+      ? resolveConnectorExpectedDeck(
+          conn.fromEdgeId,
+          conn.toEdgeId,
+          conn.length > 0 ? slotS[agent.id]! / conn.length : 0,
+        )
+      : resolveConnectorExpectedDeck(slotDId[agent.id]! >> 1, -1, 0);
+  };
+
+  const walkerOnCarriagewayMask = (agent: LifeAgent, node: number): number => {
+    const deck = walkerDeckForAgent(agent);
+    return walkerPoseCarriagewayMask(
+      agent.kind,
+      agent.x,
+      agent.z,
+      agent.rotation,
+      deck.expectedRoadY,
+      deck.expectedLayer,
+      node,
+    );
+  };
+
+  const walkerOnOwnNodeCarriagewayMask = (
+    agent: LifeAgent,
+    node: number,
+    excludeEdgeId = -1,
+  ): number => {
+    const deck = walkerDeckForAgent(agent);
+    return walkerPoseCarriagewayMask(
+      agent.kind,
+      agent.x,
+      agent.z,
+      agent.rotation,
+      deck.expectedRoadY,
+      deck.expectedLayer,
+      node,
+      resolveOwnNodeSignalRoadAxis(node, excludeEdgeId),
+    );
+  };
 
   const roomAt = (
     agent: LifeAgent | null,
@@ -558,6 +1323,7 @@ export function createLifeSimulation(
     rotation: number,
     minGap = 0.12,
     ignoreMoving = false,
+    candidateY?: number,
   ) => {
     const dims = LIFE_DIMENSIONS[kind];
     const radiusSelf = lifeRadius(kind);
@@ -574,6 +1340,13 @@ export function createLifeSimulation(
           if (other === agent || !other.active) continue;
           if (ignoreMoving && other.speed > 0.35) continue;
           const otherDims = LIFE_DIMENSIONS[other.kind];
+          if (
+            candidateY !== undefined &&
+            (candidateY + dims.height <= other.y + 0.05 ||
+              other.y + otherDims.height <= candidateY + 0.05)
+          ) {
+            continue;
+          }
           const reach = radiusSelf + lifeRadius(other.kind) + minGap;
           const dx = other.x - x;
           const dz = other.z - z;
@@ -616,6 +1389,31 @@ export function createLifeSimulation(
     const kr = routing.forKind(agent.kind);
     const list = kr.transitions[dId]!;
     if (list.length === 0) return -1;
+    if (!includeEstimatedSidewalks && isWalkerKind(agent.kind)) {
+      const supported: number[] = [];
+      for (let idx = 0; idx < list.length; idx++) {
+        if (isWalkerTransitionSupported(agent.kind, list[idx]!)) {
+          supported.push(idx);
+        }
+      }
+      if (supported.length === 0) return -1;
+      if (supported.length === 1) return supported[0]!;
+      if (
+        slotRetire[agent.id]! ||
+        (coreRadius !== null &&
+          Math.hypot(graph.nodes[kr.lanes[dId]!.toNode]!.x, graph.nodes[kr.lanes[dId]!.toNode]!.z) >
+            coreRadius - 10)
+      ) {
+        let best = supported[0]!;
+        for (let i = 1; i < supported.length; i++) {
+          const idx = supported[i]!;
+          if (list[idx]!.rankDelta < list[best]!.rankDelta) best = idx;
+        }
+        if (list[best]!.rankDelta < 0) return best;
+      }
+      const topBand = supported.length > 2 ? 2 : supported.length;
+      return supported[(agent.id + agent.transitions) % topBand]!;
+    }
     if (list.length === 1) return 0;
     if (
       slotRetire[agent.id]! ||
@@ -633,6 +1431,511 @@ export function createLifeSimulation(
     return (agent.id + agent.transitions) % topBand;
   };
 
+  const setPlannedLink = (agent: LifeAgent, dId: number, linkIdx: number) => {
+    slotPlannedLink[agent.id] = linkIdx;
+    if (dCount === 0 || linkIdx < 0) {
+      agent.plannedTargetEdge = -1;
+      return;
+    }
+    const kr = routing.forKind(agent.kind);
+    const link = kr.transitions[dId]?.[linkIdx];
+    const targetLane = link ? kr.lanes[link.toDId] : undefined;
+    agent.plannedTargetEdge = targetLane ? targetLane.edgeId : -1;
+  };
+
+  const setCommittedJunction = (agent: LifeAgent, nodeId: number, connId: number) => {
+    const id = agent.id;
+    if (slotConnNode[id] !== nodeId) {
+      slotConnNode[id] = nodeId;
+      connNodeNext[id] = connNodeHead[nodeId]!;
+      connNodeHead[nodeId] = id;
+    }
+    slotConnId[id] = connId;
+    slotConnTouchedRoad[id] = 0;
+    slotConnOnRoad[id] = 0;
+    slotConnHeld[id] = 0;
+    slotConnHeldMask[id] = 0;
+    agent.committedJunction = nodeId;
+    agent.committedConnectorLength = connId >= 0 ? (routing.connectors[connId]?.length ?? 0) : 0;
+    agent.committedConnectorCrosswalk =
+      connId >= 0 && isWalkerKind(agent.kind)
+        ? isCrosswalkConnector(agent.kind, connId, nodeId)
+        : false;
+  };
+
+  const clearCommittedJunction = (agent: LifeAgent) => {
+    slotConnNode[agent.id] = -1;
+    slotConnId[agent.id] = -1;
+    slotApproachSpeed[agent.id] = 0;
+    slotCrossSpeed[agent.id] = 0;
+    slotConnTouchedRoad[agent.id] = 0;
+    slotConnOnRoad[agent.id] = 0;
+    slotConnHeld[agent.id] = 0;
+    slotConnHeldMask[agent.id] = 0;
+    agent.committedJunction = -1;
+    agent.committedConnectorLength = 0;
+    agent.committedConnectorCrosswalk = false;
+  };
+
+  const resolveSurfaceAtDeck = (
+    kind: LifeKind,
+    fromEdgeIdx: number,
+    toEdgeIdx: number,
+    frac: number,
+    x: number,
+    z: number,
+  ): { deckY: number; agentY: number } => {
+    const { expectedRoadY, expectedLayer, unequalConn } = resolveConnectorExpectedDeck(
+      fromEdgeIdx,
+      toEdgeIdx,
+      frac,
+    );
+    if (isWalkerKind(kind)) {
+      return resolveWalkerSurfaceElevation(
+        x,
+        z,
+        expectedRoadY,
+        expectedLayer,
+        unequalConn,
+        sidewalkIndex,
+        roadSurfaceIndex,
+        WORLD_GROUND_SURFACE_Y,
+        includeEstimatedSidewalks,
+      );
+    }
+    const sampledRoadY = roadSurfaceIndex
+      ? sampleRoadSurfaceElevation(roadSurfaceIndex, x, z, expectedRoadY, expectedLayer, true)
+      : null;
+    const surfaceY = sampledRoadY ?? expectedRoadY;
+    return { deckY: surfaceY, agentY: surfaceY + 0.004 };
+  };
+
+  const isElevatedStepSupported = (
+    kind: LifeKind,
+    ax: number,
+    az: number,
+    aHeading: number,
+    bx: number,
+    bz: number,
+    bHeading: number,
+    expectedRoadY: number,
+    expectedLayer: number,
+    allowCarriagewayForWalker = false,
+  ): boolean => {
+    if (!isRaisedRoadDeck(expectedLayer, expectedRoadY)) return true;
+    const walker = isWalkerKind(kind);
+    if (!roadSurfaceIndex || (walker && !sidewalkIndex)) return true;
+    const dims = LIFE_DIMENSIONS[kind];
+    return isElevatedFootprintStepSupported(
+      walker ? sidewalkIndex : null,
+      roadSurfaceIndex,
+      ax,
+      az,
+      Math.cos(aHeading),
+      Math.sin(aHeading),
+      bx,
+      bz,
+      Math.cos(bHeading),
+      Math.sin(bHeading),
+      dims.halfLength,
+      dims.halfWidth,
+      expectedRoadY,
+      expectedLayer,
+      walker ? allowCarriagewayForWalker : "carriageway",
+      includeEstimatedSidewalks,
+    );
+  };
+
+  const confidenceLaneSupportCache = new Map<LifeKind, Uint8Array>();
+  const confidenceConnSupportCache = new Map<LifeKind, Uint8Array>();
+  const supportPoseA: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+  const supportPoseB: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+
+  const isWalkerLaneSupported = (kind: LifeKind, dId: number): boolean => {
+    if (includeEstimatedSidewalks || !isWalkerKind(kind)) return true;
+    if (dCount > 0 && routing.forKind(kind).suitableDir[dId] !== 1) return false;
+    const edgeIdx = dId >> 1;
+    const expectedRoadY = roadRenderYByEdge[edgeIdx] ?? 0.02;
+    const expectedLayer = roadLayerByEdge[edgeIdx] ?? 0;
+    if (!isRaisedRoadDeck(expectedLayer, expectedRoadY)) return true;
+    if (!roadSurfaceIndex || !sidewalkIndex) return true;
+    let cache = confidenceLaneSupportCache.get(kind);
+    if (!cache) {
+      cache = new Uint8Array(Math.max(1, dCount));
+      confidenceLaneSupportCache.set(kind, cache);
+    }
+    const cached = cache[dId]!;
+    if (cached !== 0) return cached === 1;
+    const lane = routing.forKind(kind).lanes[dId];
+    if (!lane) {
+      cache[dId] = 2;
+      return false;
+    }
+    const dims = LIFE_DIMENSIONS[kind];
+    const validatedStart = Math.max(
+      0,
+      Math.min(lane.trimStart, lane.isPerimeterEntry ? lane.portalEntryS : lane.trimStart),
+    );
+    const validatedEnd = Math.min(
+      lane.length,
+      Math.max(lane.stopLineS, lane.length - lane.trimEnd, lane.isPerimeterExit ? lane.exitS : 0),
+    );
+    let supported = validatedEnd >= validatedStart;
+    for (const piece of lane.pieces) {
+      if (!supported) break;
+      const pLo = Math.max(validatedStart, piece.sStart);
+      const pHi = Math.min(validatedEnd, piece.sEnd);
+      if (pHi < pLo - 1e-6) continue;
+      if (piece.kind === 0) {
+        samplePieceChain(lane.pieces, pLo, supportPoseA);
+        samplePieceChain(lane.pieces, pHi, supportPoseB);
+        supported = isElevatedFootprintStepSupported(
+          sidewalkIndex,
+          roadSurfaceIndex,
+          supportPoseA.x,
+          supportPoseA.z,
+          supportPoseA.tx,
+          supportPoseA.tz,
+          supportPoseB.x,
+          supportPoseB.z,
+          supportPoseB.tx,
+          supportPoseB.tz,
+          dims.halfLength,
+          dims.halfWidth,
+          expectedRoadY,
+          expectedLayer,
+          false,
+          false,
+        );
+      } else {
+        const subLen = Math.max(0, pHi - pLo);
+        const steps = Math.max(1, Math.ceil(subLen / 0.15));
+        samplePieceChain(lane.pieces, pLo, supportPoseA);
+        let prevX = supportPoseA.x;
+        let prevZ = supportPoseA.z;
+        let prevTx = supportPoseA.tx;
+        let prevTz = supportPoseA.tz;
+        for (let i = 1; i <= steps; i += 1) {
+          const s = pLo + (subLen * i) / steps;
+          samplePieceChain(lane.pieces, s, supportPoseB);
+          if (
+            !isElevatedFootprintStepSupported(
+              sidewalkIndex,
+              roadSurfaceIndex,
+              prevX,
+              prevZ,
+              prevTx,
+              prevTz,
+              supportPoseB.x,
+              supportPoseB.z,
+              supportPoseB.tx,
+              supportPoseB.tz,
+              dims.halfLength,
+              dims.halfWidth,
+              expectedRoadY,
+              expectedLayer,
+              false,
+              false,
+            )
+          ) {
+            supported = false;
+            break;
+          }
+          prevX = supportPoseB.x;
+          prevZ = supportPoseB.z;
+          prevTx = supportPoseB.tx;
+          prevTz = supportPoseB.tz;
+        }
+      }
+    }
+    cache[dId] = supported ? 1 : 2;
+    return supported;
+  };
+
+  const isWalkerConnSupported = (kind: LifeKind, connId: number): boolean => {
+    if (includeEstimatedSidewalks || !isWalkerKind(kind)) return true;
+    const conn = routing.connectors[connId];
+    if (!conn) return false;
+    const y0 = roadRenderYByEdge[conn.fromEdgeId] ?? 0.02;
+    const y1 = roadRenderYByEdge[conn.toEdgeId] ?? 0.02;
+    const l0 = roadLayerByEdge[conn.fromEdgeId] ?? 0;
+    const l1 = roadLayerByEdge[conn.toEdgeId] ?? 0;
+    if (!isRaisedRoadDeck(l0, y0) && !isRaisedRoadDeck(l1, y1)) return true;
+    if (!roadSurfaceIndex || !sidewalkIndex) return true;
+    let cache = confidenceConnSupportCache.get(kind);
+    if (!cache) {
+      cache = new Uint8Array(Math.max(1, routing.connectors.length));
+      confidenceConnSupportCache.set(kind, cache);
+    }
+    const cached = cache[connId]!;
+    if (cached !== 0) return cached === 1;
+    const dims = LIFE_DIMENSIONS[kind];
+    const totalLen = conn.length;
+    const elevSteps = totalLen > 1e-6 ? Math.ceil(Math.abs(y1 - y0) / 0.1) : 1;
+    const steps = Math.max(1, Math.ceil(totalLen / 0.15), elevSteps);
+    samplePieceChain(conn.pieces, 0, supportPoseA);
+    let prevS = 0;
+    let prevX = supportPoseA.x;
+    let prevZ = supportPoseA.z;
+    let prevTx = supportPoseA.tx;
+    let prevTz = supportPoseA.tz;
+    let supported = true;
+    const unequalConn = resolveConnectorExpectedDeck(conn.fromEdgeId, conn.toEdgeId, 0).unequalConn;
+    const seamTracker = unequalConn
+      ? createSupportSeamTracker(
+          (x, z, expectedRoadY, expectedLayer) =>
+            resolveWalkerSurfaceElevation(
+              x,
+              z,
+              expectedRoadY,
+              expectedLayer,
+              unequalConn,
+              sidewalkIndex,
+              roadSurfaceIndex,
+              WORLD_GROUND_SURFACE_Y,
+              false,
+            ).agentY,
+        )
+      : null;
+    for (let i = 1; i <= steps; i += 1) {
+      const s = (totalLen * i) / steps;
+      samplePieceChain(conn.pieces, s, supportPoseB);
+      const frac = totalLen > 0 ? ((prevS + s) * 0.5) / totalLen : 0;
+      const stepDeck = resolveConnectorExpectedDeck(conn.fromEdgeId, conn.toEdgeId, frac);
+      const raised = isRaisedRoadDeck(stepDeck.expectedLayer, stepDeck.expectedRoadY);
+      if (
+        seamTracker &&
+        !seamTracker(
+          prevX,
+          prevZ,
+          supportPoseB.x,
+          supportPoseB.z,
+          stepDeck.expectedRoadY,
+          stepDeck.expectedLayer,
+          raised,
+        )
+      ) {
+        supported = false;
+        break;
+      }
+      if (
+        raised &&
+        !isElevatedFootprintStepSupported(
+          sidewalkIndex,
+          roadSurfaceIndex,
+          prevX,
+          prevZ,
+          prevTx,
+          prevTz,
+          supportPoseB.x,
+          supportPoseB.z,
+          supportPoseB.tx,
+          supportPoseB.tz,
+          dims.halfLength,
+          dims.halfWidth,
+          stepDeck.expectedRoadY,
+          stepDeck.expectedLayer,
+          true,
+          false,
+        )
+      ) {
+        supported = false;
+        break;
+      }
+      prevS = s;
+      prevX = supportPoseB.x;
+      prevZ = supportPoseB.z;
+      prevTx = supportPoseB.tx;
+      prevTz = supportPoseB.tz;
+    }
+    cache[connId] = supported ? 1 : 2;
+    return supported;
+  };
+
+  const isWalkerTransitionSupported = (kind: LifeKind, link: TransitionLink): boolean =>
+    includeEstimatedSidewalks ||
+    !isWalkerKind(kind) ||
+    (isWalkerLaneSupported(kind, link.toDId) && isWalkerConnSupported(kind, link.connectorId));
+
+  const elevStepPoseA: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+  const elevStepPoseB: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+  const isElevatedLaneIntervalSupported = (
+    kind: LifeKind,
+    lane: ReturnType<RoutingNetwork["forKind"]>["lanes"][number],
+    fromS: number,
+    toS: number,
+    startHeading: number,
+    endHeading: number,
+    expectedRoadY: number,
+    expectedLayer: number,
+  ): boolean => {
+    if (!isRaisedRoadDeck(expectedLayer, expectedRoadY)) return true;
+    const walker = isWalkerKind(kind);
+    if (!roadSurfaceIndex || (walker && !sidewalkIndex)) return true;
+    const validatedStart = Math.max(
+      0,
+      Math.min(lane.trimStart, lane.isPerimeterEntry ? lane.portalEntryS : lane.trimStart),
+    );
+    const validatedEnd = Math.min(
+      lane.length,
+      Math.max(lane.stopLineS, lane.length - lane.trimEnd, lane.isPerimeterExit ? lane.exitS : 0),
+    );
+    const loS = Math.min(fromS, toS);
+    const hiS = Math.max(fromS, toS);
+    if (
+      (!walker || includeEstimatedSidewalks) &&
+      routing.forKind(kind).suitableDir[lane.dId] === 1 &&
+      loS >= validatedStart - 1e-6 &&
+      hiS <= validatedEnd + 1e-6
+    ) {
+      samplePieceChain(lane.pieces, fromS, elevStepPoseA);
+      samplePieceChain(lane.pieces, toS, elevStepPoseB);
+      const startLag = Math.abs(
+        Math.atan2(
+          Math.sin(startHeading - elevStepPoseA.angle),
+          Math.cos(startHeading - elevStepPoseA.angle),
+        ),
+      );
+      const endLag = Math.abs(
+        Math.atan2(
+          Math.sin(endHeading - elevStepPoseB.angle),
+          Math.cos(endHeading - elevStepPoseB.angle),
+        ),
+      );
+      if (startLag <= 1e-3 && endLag <= 1e-3) return true;
+    }
+    const span = Math.abs(toS - fromS);
+    if (span <= 0.15) {
+      samplePieceChain(lane.pieces, fromS, elevStepPoseA);
+      samplePieceChain(lane.pieces, toS, elevStepPoseB);
+      return isElevatedStepSupported(
+        kind,
+        elevStepPoseA.x,
+        elevStepPoseA.z,
+        startHeading,
+        elevStepPoseB.x,
+        elevStepPoseB.z,
+        endHeading,
+        expectedRoadY,
+        expectedLayer,
+      );
+    }
+    const steps = Math.max(1, Math.ceil(span / 0.15));
+    samplePieceChain(lane.pieces, fromS, elevStepPoseA);
+    let prevX = elevStepPoseA.x;
+    let prevZ = elevStepPoseA.z;
+    let prevHeading = startHeading;
+    for (let i = 1; i <= steps; i += 1) {
+      const s = fromS + ((toS - fromS) * i) / steps;
+      samplePieceChain(lane.pieces, s, elevStepPoseB);
+      const nextHeading =
+        i === steps
+          ? endHeading
+          : wrapAngle(startHeading + wrapAngle(endHeading - startHeading) * (i / steps));
+      if (
+        !isElevatedStepSupported(
+          kind,
+          prevX,
+          prevZ,
+          prevHeading,
+          elevStepPoseB.x,
+          elevStepPoseB.z,
+          nextHeading,
+          expectedRoadY,
+          expectedLayer,
+        )
+      ) {
+        return false;
+      }
+      prevX = elevStepPoseB.x;
+      prevZ = elevStepPoseB.z;
+      prevHeading = nextHeading;
+    }
+    return true;
+  };
+
+  const isElevatedConnectorIntervalSupported = (
+    kind: LifeKind,
+    conn: RoutingNetwork["connectors"][number],
+    fromS: number,
+    toS: number,
+    startHeading: number,
+    endHeading: number,
+  ): boolean => {
+    const y0 = roadRenderYByEdge[conn.fromEdgeId] ?? 0.02;
+    const y1 = roadRenderYByEdge[conn.toEdgeId] ?? 0.02;
+    const l0 = roadLayerByEdge[conn.fromEdgeId] ?? 0;
+    const l1 = roadLayerByEdge[conn.toEdgeId] ?? 0;
+    if (!isRaisedRoadDeck(l0, y0) && !isRaisedRoadDeck(l1, y1)) return true;
+    const walker = isWalkerKind(kind);
+    if (!roadSurfaceIndex || (walker && !sidewalkIndex)) return true;
+    if (!walker || includeEstimatedSidewalks) {
+      samplePieceChain(conn.pieces, fromS, elevStepPoseA);
+      samplePieceChain(conn.pieces, toS, elevStepPoseB);
+      const startLag = Math.abs(wrapAngle(startHeading - elevStepPoseA.angle));
+      const endLag = Math.abs(wrapAngle(endHeading - elevStepPoseB.angle));
+      if (startLag <= 1e-3 && endLag <= 1e-3) return true;
+    }
+    const totalLen = conn.length;
+    const span = Math.abs(toS - fromS);
+    const elevSteps =
+      totalLen > 1e-6 ? Math.ceil((Math.abs(y1 - y0) * (span / totalLen)) / 0.1) : 1;
+    const steps = Math.max(1, Math.ceil(span / 0.15), elevSteps);
+    samplePieceChain(conn.pieces, fromS, elevStepPoseA);
+    let prevS = fromS;
+    let prevX = elevStepPoseA.x;
+    let prevZ = elevStepPoseA.z;
+    let prevHeading = startHeading;
+    for (let i = 1; i <= steps; i += 1) {
+      const s = fromS + ((toS - fromS) * i) / steps;
+      samplePieceChain(conn.pieces, s, elevStepPoseB);
+      const nextHeading =
+        i === steps
+          ? endHeading
+          : wrapAngle(startHeading + wrapAngle(endHeading - startHeading) * (i / steps));
+      const frac = totalLen > 0 ? ((prevS + s) * 0.5) / totalLen : 0;
+      const stepDeck = resolveConnectorExpectedDeck(conn.fromEdgeId, conn.toEdgeId, frac);
+      if (
+        isRaisedRoadDeck(stepDeck.expectedLayer, stepDeck.expectedRoadY) &&
+        !isElevatedStepSupported(
+          kind,
+          prevX,
+          prevZ,
+          prevHeading,
+          elevStepPoseB.x,
+          elevStepPoseB.z,
+          nextHeading,
+          stepDeck.expectedRoadY,
+          stepDeck.expectedLayer,
+          true,
+        )
+      ) {
+        return false;
+      }
+      prevS = s;
+      prevX = elevStepPoseB.x;
+      prevZ = elevStepPoseB.z;
+      prevHeading = nextHeading;
+    }
+    return true;
+  };
+
+  const resolveAgentSurface = (
+    kind: LifeKind,
+    mode: number,
+    dId: number,
+    sMeters: number,
+    x: number,
+    z: number,
+    connId = -1,
+    targetDId = -1,
+  ): { deckY: number; agentY: number } => {
+    const conn = mode === MODE_CONN && connId >= 0 ? routing.connectors[connId] : undefined;
+    const frac = conn && conn.length > 0 ? sMeters / conn.length : 0;
+    const toEdgeIdx = mode === MODE_CONN && connId >= 0 && targetDId >= 0 ? targetDId >> 1 : -1;
+    return resolveSurfaceAtDeck(kind, dId >> 1, toEdgeIdx, frac, x, z);
+  };
+
   const commitAgentPose = (
     agent: LifeAgent,
     mode: number,
@@ -644,6 +1947,7 @@ export function createLifeSimulation(
     connId = -1,
     targetDId = -1,
     targetS = 0,
+    precomputedAgentY?: number,
   ) => {
     slotMode[agent.id] = mode;
     slotDId[agent.id] = dId;
@@ -656,6 +1960,9 @@ export function createLifeSimulation(
     agent.x = x;
     agent.z = z;
     agent.rotation = angle;
+    agent.y =
+      precomputedAgentY ??
+      resolveAgentSurface(agent.kind, mode, dId, sMeters, x, z, connId, targetDId).agentY;
     if (mode === MODE_CONN && connId >= 0) {
       const lane = routing.forKind(agent.kind).lanes[dId]!;
       agent.junction = lane.toNode;
@@ -663,6 +1970,372 @@ export function createLifeSimulation(
       agent.junction = -1;
       syncPublicEdgeDist(agent, dId, sMeters);
     }
+  };
+
+  const addPostCrosswalkNode = (id: number, node: number) => {
+    if (node < 0 || slotPostCrossNode[id] === node) return;
+    if (slotPostCrossNode[id]! < 0) {
+      slotPostCrossNode[id] = node;
+      return;
+    }
+    let extra = extraPostCrossNodes.get(id);
+    if (!extra) {
+      extra = [];
+      extraPostCrossNodes.set(id, extra);
+    }
+    if (!extra.includes(node)) extra.push(node);
+  };
+
+  const clearPostCrosswalkNodes = (id: number) => {
+    slotPostCrossNode[id] = -1;
+    extraPostCrossNodes.delete(id);
+  };
+
+  const deactivateAgent = (agent: LifeAgent) => {
+    const id = agent.id;
+    agent.active = false;
+    agent.fade = 0;
+    agent.ending = false;
+    agent.speed = 0;
+    agent.targetSpeed = 0;
+    agent.junction = -1;
+    clearPostCrosswalkNodes(id);
+    clearCommittedJunction(agent);
+    if (dCount > 0) setPlannedLink(agent, slotDId[id]!, -1);
+    else agent.plannedTargetEdge = -1;
+    slotMode[id] = MODE_DORMANT;
+    slotDormantTick[id] = tickCount;
+    slotWaitTicks[id] = 0;
+    slotYieldTicks[id] = 0;
+    agent.waitTicks = 0;
+    agent.blockedAltTargetEdge = -1;
+  };
+
+  const refreshPostCrosswalkOccupancy = (agent: LifeAgent) => {
+    const id = agent.id;
+    const postNode = slotPostCrossNode[id]!;
+    const extra = extraPostCrossNodes.size > 0 ? extraPostCrossNodes.get(id) : undefined;
+    if (postNode < 0 && !extra) return;
+    if (!agent.active || !isWalkerKind(agent.kind)) {
+      clearPostCrosswalkNodes(id);
+      return;
+    }
+    if (postNode >= 0) {
+      const livePostMask = walkerOnCarriagewayMask(agent, postNode);
+      if (livePostMask !== 0) {
+        activeCrosswalkAxisMask[postNode] = activeCrosswalkAxisMask[postNode]! | livePostMask;
+      } else {
+        slotPostCrossNode[id] = -1;
+      }
+    }
+    if (extra) {
+      let writeIdx = 0;
+      for (let i = 0; i < extra.length; i++) {
+        const node = extra[i]!;
+        const livePostMask = walkerOnCarriagewayMask(agent, node);
+        if (livePostMask !== 0) {
+          activeCrosswalkAxisMask[node] = activeCrosswalkAxisMask[node]! | livePostMask;
+          extra[writeIdx++] = node;
+        }
+      }
+      extra.length = writeIdx;
+      if (slotPostCrossNode[id]! < 0 && extra.length > 0) {
+        slotPostCrossNode[id] = extra.pop()!;
+      }
+      if (extra.length === 0) extraPostCrossNodes.delete(id);
+    }
+  };
+
+  interface ResolvedConnectorLanding {
+    clampedLandedS: number;
+    nextMode: number;
+    heading: number;
+    clampedAtSignalStop: boolean;
+    landRoadY: number;
+    landLayer: number;
+  }
+
+  const recordWalkerNodeSignalOccupancy = (
+    agent: LifeAgent,
+    node: number,
+    x = agent.x,
+    z = agent.z,
+    heading = agent.rotation,
+    roadY?: number,
+    layer?: number,
+    axisResolver?: RoadSignalAxisResolver,
+    trackPostNode = true,
+  ) => {
+    if (node < 0 || !signalNode[node]) return;
+    let resolvedRoadY = roadY;
+    let resolvedLayer = layer;
+    if (resolvedRoadY === undefined || resolvedLayer === undefined) {
+      const deck = walkerDeckForAgent(agent);
+      resolvedRoadY = deck.expectedRoadY;
+      resolvedLayer = deck.expectedLayer;
+    }
+    const postMask = walkerPoseCarriagewayMask(
+      agent.kind,
+      x,
+      z,
+      heading,
+      resolvedRoadY,
+      resolvedLayer,
+      node,
+      axisResolver,
+    );
+    if (postMask !== 0) {
+      if (trackPostNode) addPostCrosswalkNode(agent.id, node);
+      activeCrosswalkAxisMask[node] = activeCrosswalkAxisMask[node]! | postMask;
+    }
+  };
+
+  const resolveConnectorLandingPose = (
+    agent: LifeAgent,
+    nextLane: ReturnType<RoutingNetwork["forKind"]>["lanes"][number],
+    toDId: number,
+    minEntryS: number,
+    landedS: number,
+    initialHeading: number,
+    landPose: LanePoseOut,
+    signalPhase: ReturnType<typeof resolveTrafficSignalPhase> | null,
+    prevTravel = 0,
+    allowWalkerLandingPose?: (
+      x: number,
+      z: number,
+      heading: number,
+      roadY: number,
+      layer: number,
+    ) => boolean,
+  ): ResolvedConnectorLanding | null => {
+    const walker = isWalkerKind(agent.kind);
+    let nextMode =
+      nextLane.isPerimeterExit && landedS >= nextLane.exitS ? MODE_EXIT_FADE : MODE_LANE;
+    const landEdgeIdx = toDId >> 1;
+    const landRoadY = roadRenderYByEdge[landEdgeIdx] ?? 0.02;
+    const landLayer = roadLayerByEdge[landEdgeIdx] ?? 0;
+    let clampedLandedS =
+      nextMode === MODE_EXIT_FADE &&
+      isRaisedRoadDeck(landLayer, landRoadY) &&
+      landedS > Math.max(minEntryS, nextLane.exitS)
+        ? Math.max(minEntryS, nextLane.exitS)
+        : landedS;
+    let clampedAtSignalStop = false;
+    if (!walker && nextMode === MODE_LANE && !nextLane.isPerimeterExit) {
+      const kr = routing.forKind(agent.kind);
+      const nextFromS = kr.transitions[toDId]?.[0]?.fromS ?? nextLane.stopLineS;
+      const halfStopMargin = LIFE_DIMENSIONS[agent.kind].halfLength + 0.25;
+      const nextStopS = Math.max(0.1, Math.min(nextLane.stopLineS, nextFromS) - halfStopMargin);
+      const nextAx = signalAxis[toDId]!;
+      const heldByDownstreamSignal =
+        signalPhase !== null &&
+        nextAx !== 0 &&
+        ((signalNode[nextLane.toNode] === 1 &&
+          (activeCrosswalkAxisMask[nextLane.toNode]! & (nextAx | 4)) !== 0) ||
+          (nextAx === 1 ? signalPhase.ns : signalPhase.ew) !== "green");
+      if (minEntryS > nextStopS + 1e-4 && heldByDownstreamSignal) {
+        return null;
+      }
+      if (heldByDownstreamSignal && minEntryS <= nextStopS + 1e-4 && clampedLandedS > nextStopS) {
+        clampedLandedS = nextStopS;
+        clampedAtSignalStop = true;
+      } else if (isControlledNode(nextLane.toNode)) {
+        const nextCommitS = Math.max(0.1, nextFromS - halfStopMargin);
+        if (minEntryS <= nextCommitS + 1e-4 && clampedLandedS > nextCommitS) {
+          clampedLandedS = nextCommitS;
+        }
+      }
+    }
+    if (clampedLandedS !== landedS) samplePieceChain(nextLane.pieces, clampedLandedS, landPose);
+    let heading =
+      clampedLandedS !== landedS
+        ? stepHeading(agent.rotation, landPose.angle, walker)
+        : initialHeading;
+    if (
+      walker &&
+      allowWalkerLandingPose &&
+      clampedLandedS > minEntryS + 1e-4 &&
+      !allowWalkerLandingPose(landPose.x, landPose.z, heading, landRoadY, landLayer)
+    ) {
+      samplePieceChain(nextLane.pieces, minEntryS, elevStepPoseA);
+      const entryHeading = stepHeading(agent.rotation, elevStepPoseA.angle, walker);
+      if (
+        allowWalkerLandingPose(elevStepPoseA.x, elevStepPoseA.z, entryHeading, landRoadY, landLayer)
+      ) {
+        clampedLandedS = minEntryS;
+        nextMode =
+          nextLane.isPerimeterExit && clampedLandedS >= nextLane.exitS ? MODE_EXIT_FADE : MODE_LANE;
+        samplePieceChain(nextLane.pieces, clampedLandedS, landPose);
+        heading = entryHeading;
+        clampedAtSignalStop = true;
+      }
+    }
+    if (isRaisedRoadDeck(landLayer, landRoadY)) {
+      samplePieceChain(nextLane.pieces, minEntryS, elevStepPoseA);
+      const entryX = elevStepPoseA.x;
+      const entryZ = elevStepPoseA.z;
+      const entryHeading = stepHeading(agent.rotation, elevStepPoseA.angle, walker);
+      const landedSpan = Math.max(0, clampedLandedS - minEntryS);
+      const intervalStartHeading =
+        prevTravel + landedSpan > 1e-6
+          ? wrapAngle(
+              agent.rotation +
+                wrapAngle(heading - agent.rotation) * (prevTravel / (prevTravel + landedSpan)),
+            )
+          : entryHeading;
+      if (
+        !isElevatedLaneIntervalSupported(
+          agent.kind,
+          nextLane,
+          minEntryS,
+          clampedLandedS,
+          intervalStartHeading,
+          heading,
+          landRoadY,
+          landLayer,
+        )
+      ) {
+        if (
+          clampedLandedS > minEntryS + 1e-4 &&
+          isElevatedStepSupported(
+            agent.kind,
+            entryX,
+            entryZ,
+            entryHeading,
+            entryX,
+            entryZ,
+            entryHeading,
+            landRoadY,
+            landLayer,
+          )
+        ) {
+          clampedLandedS = minEntryS;
+          nextMode =
+            nextLane.isPerimeterExit && clampedLandedS >= nextLane.exitS
+              ? MODE_EXIT_FADE
+              : MODE_LANE;
+          samplePieceChain(nextLane.pieces, clampedLandedS, landPose);
+          heading = entryHeading;
+        } else {
+          return null;
+        }
+      }
+    }
+    return {
+      clampedLandedS,
+      nextMode,
+      heading,
+      clampedAtSignalStop,
+      landRoadY,
+      landLayer,
+    };
+  };
+
+  const tryLandFromConnector = (
+    agent: LifeAgent,
+    crossedNode: number,
+    nextLane: ReturnType<RoutingNetwork["forKind"]>["lanes"][number],
+    toDId: number,
+    landing: ResolvedConnectorLanding,
+    landPose: LanePoseOut,
+  ): boolean => {
+    const walker = isWalkerKind(agent.kind);
+    const { clampedLandedS, nextMode, heading, clampedAtSignalStop, landRoadY, landLayer } =
+      landing;
+    const surf = resolveAgentSurface(
+      agent.kind,
+      nextMode,
+      toDId,
+      clampedLandedS,
+      landPose.x,
+      landPose.z,
+    );
+    if (
+      !safeAt(
+        landPose.x,
+        landPose.z,
+        heading,
+        agent.kind,
+        surf.deckY,
+        walker ? surf.agentY : undefined,
+      ) ||
+      !roomAt(agent, agent.kind, landPose.x, landPose.z, heading, 0.12, false, surf.agentY)
+    ) {
+      return false;
+    }
+    const id = agent.id;
+    const prevEdge = slotDId[id]! >> 1;
+    const nextEdge = toDId >> 1;
+    if (nextEdge !== prevEdge) {
+      agent.transitions++;
+      diagnostics.edgeTransitions!++;
+    }
+    clearCommittedJunction(agent);
+    slotWaitTicks[id] = 0;
+    if (nextMode === MODE_EXIT_FADE) {
+      agent.ending = true;
+      setPlannedLink(agent, toDId, -1);
+    } else {
+      setPlannedLink(agent, toDId, nextLane.isPerimeterExit ? -1 : chooseLinkIndex(agent, toDId));
+    }
+    commitAgentPose(
+      agent,
+      nextMode,
+      toDId,
+      clampedLandedS,
+      landPose.x,
+      landPose.z,
+      heading,
+      -1,
+      -1,
+      0,
+      surf.agentY,
+    );
+    if (clampedAtSignalStop) {
+      agent.speed = 0;
+      agent.targetSpeed = 0;
+    }
+    if (walker) {
+      refreshPostCrosswalkOccupancy(agent);
+      recordWalkerNodeSignalOccupancy(
+        agent,
+        crossedNode,
+        landPose.x,
+        landPose.z,
+        heading,
+        landRoadY,
+        landLayer,
+      );
+      if (nextLane.fromNode !== crossedNode) {
+        recordWalkerNodeSignalOccupancy(
+          agent,
+          nextLane.fromNode,
+          landPose.x,
+          landPose.z,
+          heading,
+          landRoadY,
+          landLayer,
+          resolveOwnNodeSignalRoadAxis(nextLane.fromNode),
+          true,
+        );
+      }
+      if (nextLane.toNode !== crossedNode && nextLane.toNode !== nextLane.fromNode) {
+        recordWalkerNodeSignalOccupancy(
+          agent,
+          nextLane.toNode,
+          landPose.x,
+          landPose.z,
+          heading,
+          landRoadY,
+          landLayer,
+          resolveOwnNodeSignalRoadAxis(nextLane.toNode),
+          true,
+        );
+      }
+    } else {
+      clearPostCrosswalkNodes(id);
+    }
+    return true;
   };
 
   const spawnAtPortal = (agent: LifeAgent): boolean => {
@@ -673,11 +2346,44 @@ export function createLifeSimulation(
     const startIdx = Math.floor(random() * portals.length);
     for (let t = 0; t < portals.length; t++) {
       const dId = portals[(startIdx + t) % portals.length]!;
+      if (!isWalkerLaneSupported(agent.kind, dId)) continue;
       const lane = kr.lanes[dId]!;
       const entryS = lane.portalEntryS;
       samplePieceChain(lane.pieces, entryS, pose);
-      if (!safeAt(pose.x, pose.z, pose.angle, agent.kind)) continue;
-      if (!roomAt(agent, agent.kind, pose.x, pose.z, pose.angle, 0.35)) continue;
+      const surf = resolveAgentSurface(agent.kind, MODE_LANE, dId, entryS, pose.x, pose.z);
+      if (
+        !safeAt(
+          pose.x,
+          pose.z,
+          pose.angle,
+          agent.kind,
+          surf.deckY,
+          isWalkerKind(agent.kind) ? surf.agentY : undefined,
+        )
+      )
+        continue;
+      if (!roomAt(agent, agent.kind, pose.x, pose.z, pose.angle, 0.35, false, surf.agentY))
+        continue;
+      if (!includeEstimatedSidewalks && isWalkerKind(agent.kind)) {
+        const spawnEdgeIdx = dId >> 1;
+        const spawnRoadY = roadRenderYByEdge[spawnEdgeIdx] ?? 0.02;
+        const spawnLayer = roadLayerByEdge[spawnEdgeIdx] ?? 0;
+        if (
+          !isElevatedStepSupported(
+            agent.kind,
+            pose.x,
+            pose.z,
+            pose.angle,
+            pose.x,
+            pose.z,
+            pose.angle,
+            spawnRoadY,
+            spawnLayer,
+          )
+        ) {
+          continue;
+        }
+      }
 
       agent.active = true;
       agent.fade = 0.05;
@@ -687,9 +2393,24 @@ export function createLifeSimulation(
       slotRetire[agent.id] = 0;
       slotWaitTicks[agent.id] = 0;
       slotYieldTicks[agent.id] = 0;
-      slotConnNode[agent.id] = -1;
-      slotPlannedLink[agent.id] = lane.isPerimeterExit ? -1 : chooseLinkIndex(agent, dId);
-      commitAgentPose(agent, MODE_LANE, dId, entryS, pose.x, pose.z, pose.angle);
+      agent.waitTicks = 0;
+      agent.blockedAltTargetEdge = -1;
+      clearPostCrosswalkNodes(agent.id);
+      clearCommittedJunction(agent);
+      setPlannedLink(agent, dId, lane.isPerimeterExit ? -1 : chooseLinkIndex(agent, dId));
+      commitAgentPose(
+        agent,
+        MODE_LANE,
+        dId,
+        entryS,
+        pose.x,
+        pose.z,
+        pose.angle,
+        -1,
+        -1,
+        0,
+        surf.agentY,
+      );
       insertAgentGrid(agent.id, pose.x, pose.z);
       return true;
     }
@@ -709,6 +2430,7 @@ export function createLifeSimulation(
       const dId = useCore
         ? corePool[Math.floor(random() * corePool.length)]!
         : pool[Math.floor(random() * pool.length)]!;
+      if (!isWalkerLaneSupported(agent.kind, dId)) continue;
       const lane = kr.lanes[dId]!;
       const dims = LIFE_DIMENSIONS[agent.kind];
       if (agent.kind === "vendor") {
@@ -731,8 +2453,40 @@ export function createLifeSimulation(
       if (maxS <= minS) continue;
       const sMeters = minS + random() * (maxS - minS);
       samplePieceChain(lane.pieces, sMeters, pose);
-      if (!safeAt(pose.x, pose.z, pose.angle, agent.kind)) continue;
-      if (!roomAt(agent, agent.kind, pose.x, pose.z, pose.angle)) continue;
+      const surf = resolveAgentSurface(agent.kind, MODE_LANE, dId, sMeters, pose.x, pose.z);
+      if (
+        !safeAt(
+          pose.x,
+          pose.z,
+          pose.angle,
+          agent.kind,
+          surf.deckY,
+          isWalkerKind(agent.kind) ? surf.agentY : undefined,
+        )
+      )
+        continue;
+      if (!roomAt(agent, agent.kind, pose.x, pose.z, pose.angle, 0.12, false, surf.agentY))
+        continue;
+      if (!includeEstimatedSidewalks && isWalkerKind(agent.kind)) {
+        const spawnEdgeIdx = dId >> 1;
+        const spawnRoadY = roadRenderYByEdge[spawnEdgeIdx] ?? 0.02;
+        const spawnLayer = roadLayerByEdge[spawnEdgeIdx] ?? 0;
+        if (
+          !isElevatedStepSupported(
+            agent.kind,
+            pose.x,
+            pose.z,
+            pose.angle,
+            pose.x,
+            pose.z,
+            pose.angle,
+            spawnRoadY,
+            spawnLayer,
+          )
+        ) {
+          continue;
+        }
+      }
 
       agent.active = true;
       agent.fade = 1;
@@ -742,15 +2496,38 @@ export function createLifeSimulation(
       slotRetire[agent.id] = 0;
       slotWaitTicks[agent.id] = 0;
       slotYieldTicks[agent.id] = 0;
-      slotConnNode[agent.id] = -1;
-      slotPlannedLink[agent.id] =
-        agent.kind === "vendor" || lane.isPerimeterExit ? -1 : chooseLinkIndex(agent, dId);
-      commitAgentPose(agent, MODE_LANE, dId, sMeters, pose.x, pose.z, pose.angle);
+      agent.waitTicks = 0;
+      agent.blockedAltTargetEdge = -1;
+      clearPostCrosswalkNodes(agent.id);
+      clearCommittedJunction(agent);
+      setPlannedLink(
+        agent,
+        dId,
+        agent.kind === "vendor" || lane.isPerimeterExit ? -1 : chooseLinkIndex(agent, dId),
+      );
+      commitAgentPose(
+        agent,
+        MODE_LANE,
+        dId,
+        sMeters,
+        pose.x,
+        pose.z,
+        pose.angle,
+        -1,
+        -1,
+        0,
+        surf.agentY,
+      );
       insertAgentGrid(agent.id, pose.x, pose.z);
       return true;
     }
     slotMode[agent.id] = MODE_DORMANT;
     slotDormantTick[agent.id] = tickCount;
+    clearPostCrosswalkNodes(agent.id);
+    clearCommittedJunction(agent);
+    agent.plannedTargetEdge = -1;
+    agent.waitTicks = 0;
+    agent.blockedAltTargetEdge = -1;
     agent.active = false;
     agent.fade = 0;
     return false;
@@ -764,6 +2541,14 @@ export function createLifeSimulation(
     slotPlannedLink.fill(-1);
     slotConnId.fill(-1);
     slotConnNode.fill(-1);
+    slotPostCrossNode.fill(-1);
+    extraPostCrossNodes.clear();
+    slotApproachSpeed.fill(0);
+    slotCrossSpeed.fill(0);
+    slotConnTouchedRoad.fill(0);
+    slotConnOnRoad.fill(0);
+    slotConnHeld.fill(0);
+    slotConnHeldMask.fill(0);
     slotWaitTicks.fill(0);
     slotYieldTicks.fill(0);
     slotRetire.fill(0);
@@ -799,6 +2584,12 @@ export function createLifeSimulation(
         ending: false,
         transitions: 0,
         junction: -1,
+        committedJunction: -1,
+        committedConnectorLength: 0,
+        committedConnectorCrosswalk: false,
+        plannedTargetEdge: -1,
+        waitTicks: 0,
+        blockedAltTargetEdge: -1,
       };
       if (placeInitial(agent)) agents.push(agent);
     }
@@ -813,18 +2604,75 @@ export function createLifeSimulation(
         ? hour >= 5 && hour < 18
         : !isAnimal(agent.kind) || (hour >= 5 && hour < 21);
 
-  const isNextMedianClear = (kind: LifeKind, walker: boolean, link: TransitionLink): boolean => {
-    if (walker) return true;
-    const nextLane = routing.forKind(kind).lanes[link.toDId]!;
-    if (
-      nextLane.isPerimeterExit ||
-      !isControlledNode(nextLane.toNode) ||
-      nextLane.length >= Math.max(10.0, LIFE_DIMENSIONS[kind].length + 3.0)
-    ) {
+  const isDownstreamSignalEntryClear = (
+    kind: LifeKind,
+    fromDId: number,
+    link: TransitionLink,
+  ): boolean => {
+    const kr = routing.forKind(kind);
+    const fromLane = kr.lanes[fromDId]!;
+    const nextLane = kr.lanes[link.toDId]!;
+    if (nextLane.isPerimeterExit || signalNode[nextLane.toNode] !== 1) {
       return true;
     }
-    for (let o = connNodeHead[nextLane.toNode]!; o !== -1; o = connNodeNext[o]!) {
-      if (agents[o]!.active && !isWalkerKind(agents[o]!.kind)) return false;
+    const nextFromS = kr.transitions[link.toDId]?.[0]?.fromS ?? nextLane.stopLineS;
+    const nextStopS = Math.max(
+      0.1,
+      Math.min(nextLane.stopLineS, nextFromS) - LIFE_DIMENSIONS[kind].halfLength - 0.25,
+    );
+    if (link.entryS <= nextStopS + 1e-4) {
+      return true;
+    }
+    const fromAx = signalAxis[fromDId]!;
+    const nextAx = signalAxis[link.toDId]!;
+    const oppositeSignalAxes =
+      signalNode[fromLane.toNode] === 1 && fromAx !== 0 && nextAx !== 0 && fromAx !== nextAx;
+    if (oppositeSignalAxes) {
+      return false;
+    }
+    if (nextAx !== 0) {
+      if ((activeCrosswalkAxisMask[nextLane.toNode]! & (nextAx | 4)) !== 0) return false;
+      const nextPhase = resolveTrafficSignalPhase(clock);
+      const nextAspect = nextAx === 1 ? nextPhase.ns : nextPhase.ew;
+      const tInHalf = ((clock % 12) + 12) % 12;
+      if (nextAspect !== "green" || tInHalf >= 8.0) return false;
+    }
+    return true;
+  };
+
+  const isNextMedianClear = (
+    agentId: number,
+    kind: LifeKind,
+    walker: boolean,
+    fromDId: number,
+    link: TransitionLink,
+  ): boolean => {
+    if (walker) return true;
+    const kr = routing.forKind(kind);
+    const nextLane = kr.lanes[link.toDId]!;
+    if (nextLane.isPerimeterExit || !isControlledNode(nextLane.toNode)) {
+      return true;
+    }
+    if (!isDownstreamSignalEntryClear(kind, fromDId, link)) {
+      return false;
+    }
+    const usable = nextLane.length - nextLane.trimStart - nextLane.trimEnd;
+    if (usable < LIFE_DIMENSIONS[kind].length + 1.5) {
+      for (let o = laneHead[link.toDId]!; o !== -1; o = laneNext[o]!) {
+        if (o !== agentId && agents[o]!.active && !isWalkerKind(agents[o]!.kind)) return false;
+      }
+    }
+    if (nextLane.length < Math.max(10.0, LIFE_DIMENSIONS[kind].length + 3.0)) {
+      for (let o = connNodeHead[nextLane.toNode]!; o !== -1; o = connNodeNext[o]!) {
+        if (
+          o !== agentId &&
+          agents[o]!.active &&
+          slotConnHeld[o] === 0 &&
+          !isWalkerKind(agents[o]!.kind)
+        ) {
+          return false;
+        }
+      }
     }
     return true;
   };
@@ -833,7 +2681,74 @@ export function createLifeSimulation(
     if (slotMode[o] !== MODE_CONN || otherConn.length <= 1e-4) return 0;
     const rearS = slotS[o]! - LIFE_DIMENSIONS[otherKind].halfLength - 0.5;
     if (rearS <= 0) return 0;
-    return Math.min(3, Math.floor((4 * rearS) / otherConn.length));
+    const pos = (4 * rearS) / otherConn.length;
+    return isWalkerKind(otherKind) ? Math.min(4, pos) : Math.min(3, Math.floor(pos));
+  };
+
+  const connectorSweepsAgent = (
+    c: RoutingConnector,
+    kind: LifeKind,
+    target: LifeAgent,
+    minGap = 0.2,
+    minS = 0,
+  ): boolean => {
+    const dims = LIFE_DIMENSIONS[kind];
+    const targetDims = LIFE_DIMENSIONS[target.kind];
+    const extra = isWalkerKind(kind) ? SIDEWALK_RISE_METRES : 0.004;
+    const minCandY =
+      isWalkerKind(kind) && c.minY <= 0.5 ? Math.min(c.minY, WORLD_GROUND_SURFACE_Y) : c.minY;
+    if (
+      c.maxY + extra + dims.height <= target.y + 0.05 ||
+      target.y + targetDims.height <= minCandY + 0.05
+    ) {
+      return false;
+    }
+    const reach = lifeRadius(kind) + lifeRadius(target.kind) + minGap;
+    if (
+      target.x < c.minX - reach ||
+      target.x > c.maxX + reach ||
+      target.z < c.minZ - reach ||
+      target.z > c.maxZ + reach
+    ) {
+      return false;
+    }
+    const step = Math.min(0.25, Math.max(0.1, dims.halfLength * 0.5));
+    const startS = Math.max(0, minS);
+    if (startS > c.length) return false;
+    for (let s = startS; ; s += step) {
+      const ds = Math.min(s, c.length);
+      samplePieceChain(c.pieces, ds, crossPose);
+      const frac = c.length > 0 ? ds / c.length : 0;
+      const candY = resolveSurfaceAtDeck(
+        kind,
+        c.fromEdgeId,
+        c.toEdgeId,
+        frac,
+        crossPose.x,
+        crossPose.z,
+      ).agentY;
+      if (
+        candY + dims.height > target.y + 0.05 &&
+        target.y + targetDims.height > candY + 0.05 &&
+        !orientedBoxesSeparated(
+          crossPose.x,
+          crossPose.z,
+          crossPose.angle,
+          dims.halfLength,
+          dims.halfWidth,
+          target.x,
+          target.z,
+          target.rotation,
+          targetDims.halfLength,
+          targetDims.halfWidth,
+          minGap,
+        )
+      ) {
+        return true;
+      }
+      if (ds >= c.length) break;
+    }
+    return false;
   };
 
   const isCrossNodeClear = (agent: LifeAgent, node: number, link: TransitionLink): boolean => {
@@ -847,6 +2762,8 @@ export function createLifeSimulation(
     const selfDId = slotDId[agent.id]!;
     const selfLane = routing.forKind(agent.kind).lanes[selfDId]!;
     const nextLaneTo = routing.forKind(agent.kind).lanes[link.toDId]!.toNode;
+    const p0 = c.pieces[0];
+    const movesForward = !p0 || (c.endX - c.pts[0]!) * p0.t0x + (c.endZ - c.pts[1]!) * p0.t0z >= 0;
     for (let gx = gx0; gx <= gx1; gx++) {
       for (let gz = gz0; gz <= gz1; gz++) {
         for (let o = gridHead[agentGridBucket(gx, gz)]!; o !== -1; o = gridNext[o]!) {
@@ -856,9 +2773,14 @@ export function createLifeSimulation(
           if (slotConnNode[o] === node) continue;
           const otherConnId = slotConnId[o]!;
           if (slotConnNode[o]! < 0 || otherConnId < 0) continue;
+          if (slotConnHeld[o] === 1) {
+            if (connectorSweepsAgent(c, agent.kind, other, 0.2)) return false;
+            continue;
+          }
           if (
-            (slotMode[o] === MODE_CONN && slotTargetDId[o] === selfDId) ||
-            (slotConnNode[o] === selfLane.fromNode && nextLaneTo !== selfLane.fromNode)
+            movesForward &&
+            ((slotMode[o] === MODE_CONN && slotTargetDId[o] === selfDId) ||
+              (slotConnNode[o] === selfLane.fromNode && nextLaneTo !== selfLane.fromNode))
           ) {
             continue;
           }
@@ -880,10 +2802,83 @@ export function createLifeSimulation(
     return true;
   };
 
+  const yieldsToReadyCrosswalk = (
+    agent: LifeAgent,
+    node: number,
+    link: TransitionLink,
+  ): boolean => {
+    if (!signalNode[node] || isWalkerKind(agent.kind) || readyWalkHead[node]! === -1) {
+      return false;
+    }
+    const vehConn = routing.connectors[link.connectorId]!;
+    const vehWait = slotWaitTicks[agent.id]!;
+    for (let w = readyWalkHead[node]!; w !== -1; w = readyWalkNext[w]!) {
+      if (slotConnNode[w]! >= 0 && slotConnHeld[w] === 0) continue;
+      const wConnId = readyWalkConn[w]!;
+      if (wConnId < 0) continue;
+      if (vehWait >= 150 && slotWaitTicks[w]! < 75 && readyWalkNarrow[w] === 0) continue;
+      const wConn = routing.connectors[wConnId]!;
+      if (connectorsConflict(vehConn, agent.kind, wConn, agents[w]!.kind, 0)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const yieldsToNodeWaiter = (agent: LifeAgent, node: number, link: TransitionLink): boolean => {
+    const wId = nodeBestWaiter[node]!;
+    if (wId < 0 || wId === agent.id) return false;
+    const wConnId = nodeBestWaiterConn[node]!;
+    if (wConnId < 0) return true;
+    const waiter = agents[wId]!;
+    return connectorsConflict(
+      routing.connectors[link.connectorId]!,
+      agent.kind,
+      routing.connectors[wConnId]!,
+      waiter.kind,
+      0,
+    );
+  };
+
+  const isWalkerConnectorInteriorClear = (
+    agent: LifeAgent,
+    conn: RoutingConnector,
+    minS = 0,
+  ): boolean => {
+    if (conn.length <= 0.6) return true;
+    const steps = Math.max(2, Math.ceil(conn.length / 0.6));
+    for (let i = 1; i < steps; i++) {
+      const sSample = (conn.length * i) / steps;
+      if (minS > 0 && sSample <= minS + 0.2) continue;
+      samplePieceChain(conn.pieces, sSample, crossPose);
+      const frac = conn.length > 0 ? sSample / conn.length : 0;
+      const candY = resolveSurfaceAtDeck(
+        agent.kind,
+        conn.fromEdgeId,
+        conn.toEdgeId,
+        frac,
+        crossPose.x,
+        crossPose.z,
+      ).agentY;
+      if (
+        !roomAt(agent, agent.kind, crossPose.x, crossPose.z, crossPose.angle, 0.12, true, candY)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   const canEnterJunction = (agent: LifeAgent, node: number, link: TransitionLink): boolean => {
+    const walker = isWalkerKind(agent.kind);
+    if (walker && !includeEstimatedSidewalks && !isWalkerTransitionSupported(agent.kind, link)) {
+      return false;
+    }
+    if (!walker && !isDownstreamSignalEntryClear(agent.kind, slotDId[agent.id]!, link)) {
+      return false;
+    }
     if (!isControlledNode(node)) return true;
     const c = routing.connectors[link.connectorId]!;
-    const walker = isWalkerKind(agent.kind);
     const degNode = routing.physicalDeg[node]!;
     const dims = LIFE_DIMENSIONS[agent.kind];
     const targetLane = routing.forKind(agent.kind).lanes[link.toDId]!;
@@ -896,8 +2891,16 @@ export function createLifeSimulation(
       }
       const otherConnId = slotConnId[o]!;
       if (otherConnId < 0) continue;
+      if (slotConnHeld[o] === 1 && otherConnId !== link.connectorId) {
+        if (connectorSweepsAgent(c, agent.kind, agents[o]!, 0.2)) return false;
+        continue;
+      }
       if (degNode === 1) return false;
       const other = agents[o]!;
+      const walkerTargetFitsPlatoon =
+        targetLane.isPerimeterExit ||
+        !isControlledNode(targetLane.toNode) ||
+        targetLaneUsable >= dims.length + LIFE_DIMENSIONS[other.kind].length + 1.0;
       if (
         otherConnId === link.connectorId &&
         slotMode[o] === MODE_CONN &&
@@ -905,11 +2908,31 @@ export function createLifeSimulation(
         other.speed > 0.25 &&
         slotWaitTicks[o]! === 0 &&
         slotS[o]! >= dims.halfLength + LIFE_DIMENSIONS[other.kind].halfLength + 1.2 &&
-        (walker || targetLaneUsable >= dims.length + LIFE_DIMENSIONS[other.kind].length + 2.5)
+        (walker
+          ? walkerTargetFitsPlatoon
+          : targetLaneUsable >= dims.length + LIFE_DIMENSIONS[other.kind].length + 2.5)
       ) {
         continue;
       }
       const otherConn = routing.connectors[otherConnId]!;
+      let maxSegA = 4;
+      if (
+        walker &&
+        isWalkerKind(other.kind) &&
+        walkerTargetFitsPlatoon &&
+        c.length >= 6.0 &&
+        other.speed > 0.25 &&
+        slotWaitTicks[o]! === 0 &&
+        Math.hypot(c.endX - otherConn.endX, c.endZ - otherConn.endZ) < 0.75
+      ) {
+        const otherRem =
+          slotMode[o] === MODE_CONN
+            ? Math.max(0, otherConn.length - slotS[o]!)
+            : otherConn.length + 0.75;
+        if (otherRem / other.speed + 1.0 < (c.length * 0.75) / 1.75) {
+          maxSegA = 3;
+        }
+      }
       if (
         connectorsConflict(
           c,
@@ -917,16 +2940,33 @@ export function createLifeSimulation(
           otherConn,
           other.kind,
           otherStartSeg(o, otherConn, other.kind),
+          maxSegA,
         )
       ) {
         return false;
       }
     }
 
-    if (!roomAt(agent, agent.kind, c.endX, c.endZ, c.endAngle, walker ? 0.15 : 0.2)) {
+    if (yieldsToReadyCrosswalk(agent, node, link)) return false;
+
+    if (
+      !roomAt(
+        agent,
+        agent.kind,
+        c.endX,
+        c.endZ,
+        c.endAngle,
+        walker ? 0.15 : 0.2,
+        false,
+        resolveAgentSurface(agent.kind, MODE_LANE, link.toDId, link.entryS, c.endX, c.endZ).agentY,
+      )
+    ) {
       return false;
     }
-    if (!isNextMedianClear(agent.kind, walker, link)) {
+    if (walker && !isWalkerConnectorInteriorClear(agent, c)) {
+      return false;
+    }
+    if (!isNextMedianClear(agent.id, agent.kind, walker, slotDId[agent.id]!, link)) {
       return false;
     }
     return isCrossNodeClear(agent, node, link);
@@ -1022,16 +3062,12 @@ export function createLifeSimulation(
     blockedBySpace: boolean,
   ) => {
     const id = agent.id;
-    if (skipWait) {
-      slotWaitTicks[id] = 0;
-      return;
-    }
+    if (skipWait) return;
     const nextWait = Math.min(60000, slotWaitTicks[id]! + 1);
     slotWaitTicks[id] = nextWait;
     if (slotConnNode[id]! >= 0) {
       if (blockedBySpace && nextWait >= 30) {
-        slotConnNode[id] = -1;
-        slotConnId[id] = -1;
+        clearCommittedJunction(agent);
       }
       return;
     }
@@ -1040,7 +3076,8 @@ export function createLifeSimulation(
       slotYieldTicks[id] = 25;
       return;
     }
-    const minForwardDot = -LIFE_DIMENSIONS[agent.kind].halfLength;
+    const dims = LIFE_DIMENSIONS[agent.kind];
+    const minForwardDot = -dims.halfLength;
     const hx = Math.cos(agent.rotation);
     const hz = Math.sin(agent.rotation);
     const cgx = Math.floor(agent.x / AGENT_GRID_CELL);
@@ -1055,6 +3092,13 @@ export function createLifeSimulation(
           if (o === id || !agents[o]!.active || slotMode[o] !== MODE_CONN) continue;
           if (slotWaitTicks[o]! < 25) continue;
           const other = agents[o]!;
+          const otherDims = LIFE_DIMENSIONS[other.kind];
+          if (
+            agent.y + dims.height <= other.y + 0.05 ||
+            other.y + otherDims.height <= agent.y + 0.05
+          ) {
+            continue;
+          }
           const dx = other.x - agent.x;
           const dz = other.z - agent.z;
           if (dx * dx + dz * dz <= 25 && dx * hx + dz * hz >= minForwardDot) {
@@ -1080,21 +3124,831 @@ export function createLifeSimulation(
             ? 1
             : 0.75;
     const wet = settings.weather === "rain" || settings.weather === "storm";
+    const floodScale = clamp(1 - (settings.floodLevel ?? 0) * 0.55, 0.2, 1);
+    const walkerLaneCruise = 1.15 * (wet ? 0.78 : 1) * floodScale;
+    const briskCrossSpeedFor = (conn: RoutingConnector): number =>
+      computeBriskCrossSpeed(conn.minVCap, walkerLaneCruise, wet, floodScale);
     const desired = Math.ceil(agents.length * density * timeDensity * (wet ? 0.85 : 1));
     const signalPhase =
       profile?.signalIntersection !== undefined ? resolveTrafficSignalPhase(clock) : null;
+    const crosswalkAdmissionCutoff = (
+      curS: number,
+      stopS: number,
+      activeLink: TransitionLink,
+      speed: number,
+      cw: { mask: number; clearDistance: number },
+      dryFallback = false,
+    ): number => {
+      const conn = routing.connectors[activeLink.connectorId];
+      if (!conn) return -1;
+      const laneGap = Math.max(0, activeLink.fromS - Math.max(curS, stopS - 3.0));
+      const effCruise = dryFallback ? Math.max(walkerLaneCruise, 1.15) : walkerLaneCruise;
+      const effWet = dryFallback ? false : wet;
+      const effFloodScale = dryFallback ? 1 : floodScale;
+      return computeCrosswalkAdmissionCutoff(
+        cw.clearDistance,
+        conn.minVCap,
+        laneGap,
+        speed,
+        effCruise,
+        effWet,
+        effFloodScale,
+      );
+    };
+    const isInfeasibleSignalCrosswalk = (
+      kind: LifeKind,
+      stopS: number,
+      laneToNode: number,
+      activeLink: TransitionLink | null,
+      walker: boolean,
+    ): boolean => {
+      if (!signalPhase || !walker || !signalNode[laneToNode] || !activeLink) return false;
+      const cw = crosswalkProfile(kind, activeLink.connectorId, laneToNode);
+      const nextLane = routing.forKind(kind).lanes[activeLink.toDId];
+      const conn = routing.connectors[activeLink.connectorId];
+      const landingSignal =
+        nextLane && conn
+          ? evaluateWalkerConnectorLandingSignal(
+              kind,
+              laneToNode,
+              conn.pieces,
+              conn.length,
+              nextLane.edgeId,
+              nextLane.fromNode,
+              nextLane.toNode,
+              nextLane.pieces,
+              activeLink.entryS,
+            )
+          : { toNodeLandingMask: 0, unprotectableEndpoint: false };
+      if (landingSignal.unprotectableEndpoint) return true;
+      const combinedMask = cw.mask | landingSignal.toNodeLandingMask;
+      if (combinedMask === 0) return false;
+      if (isUnprotectableTwoPhaseCrosswalk(combinedMask)) return true;
+      const effectiveProfile =
+        conn && landingSignal.toNodeLandingMask !== 0
+          ? {
+              mask: combinedMask,
+              clearDistance: Math.max(
+                cw.clearDistance,
+                conn.length + LIFE_DIMENSIONS[kind].halfLength,
+              ),
+            }
+          : cw;
+      return (
+        crosswalkAdmissionCutoff(stopS, stopS, activeLink, 0, effectiveProfile) <=
+        MIN_VIABLE_CROSSWALK_WINDOW_S
+      );
+    };
+    const needsDryCrosswalkFallback = (
+      kind: LifeKind,
+      lane: { stopLineS: number; toNode: number },
+      list: readonly TransitionLink[],
+      walker: boolean,
+      halfLength: number,
+    ): boolean => {
+      if (
+        !signalPhase ||
+        !walker ||
+        !signalNode[lane.toNode] ||
+        (!wet && floodScale >= 1) ||
+        list.length === 0
+      ) {
+        return false;
+      }
+      let hasDryViable = false;
+      for (let i = 0; i < list.length; i++) {
+        const candLink = list[i]!;
+        if (!includeEstimatedSidewalks && !isWalkerTransitionSupported(kind, candLink)) {
+          continue;
+        }
+        const candStopS = Math.max(
+          0.1,
+          Math.min(lane.stopLineS, candLink.fromS) - halfLength - 0.25,
+        );
+        if (!isInfeasibleSignalCrosswalk(kind, candStopS, lane.toNode, candLink, walker)) {
+          return false;
+        }
+        const cw = crosswalkProfile(kind, candLink.connectorId, lane.toNode);
+        if (
+          cw.mask !== 0 &&
+          !isUnprotectableTwoPhaseCrosswalk(cw.mask) &&
+          crosswalkAdmissionCutoff(candStopS, candStopS, candLink, 0, cw, true) >
+            MIN_VIABLE_CROSSWALK_WINDOW_S
+        ) {
+          hasDryViable = true;
+        }
+      }
+      return hasDryViable;
+    };
+    const lockCrosswalkPace = (
+      id: number,
+      kind: LifeKind,
+      toNode: number,
+      link: TransitionLink,
+      walker: boolean,
+      dryFallback: boolean,
+    ) => {
+      if (!walker || !signalNode[toNode] || !isCrosswalkConnector(kind, link.connectorId, toNode)) {
+        slotApproachSpeed[id] = 0;
+        slotCrossSpeed[id] = 0;
+        return;
+      }
+      const conn = routing.connectors[link.connectorId]!;
+      slotApproachSpeed[id] = dryFallback ? Math.max(walkerLaneCruise, 1.15) : walkerLaneCruise;
+      slotCrossSpeed[id] = dryFallback
+        ? computeBriskCrossSpeed(conn.minVCap, 1.15, false, 1)
+        : briskCrossSpeedFor(conn);
+    };
+    const isHeldBySignal = (
+      kind: LifeKind,
+      dId: number,
+      curS: number,
+      stopS: number,
+      laneToNode: number,
+      activeLink: TransitionLink | null,
+      walker: boolean,
+      speed: number,
+      dryFallback = false,
+    ): boolean => {
+      if (!signalPhase) return false;
+      if (!walker) {
+        const ax = signalAxis[dId]!;
+        if (ax === 0) return false;
+        if (signalNode[laneToNode] && (activeCrosswalkAxisMask[laneToNode]! & (ax | 4)) !== 0) {
+          return true;
+        }
+        const aspect = ax === 1 ? signalPhase.ns : signalPhase.ew;
+        return aspect === "red" || (aspect === "yellow" && (stopS - curS > 3.0 || speed < 1.5));
+      }
+      if (!signalNode[laneToNode] || !activeLink) {
+        return false;
+      }
+      const cw = crosswalkProfile(kind, activeLink.connectorId, laneToNode);
+      if (cw.mask === 0) return false;
+      const tInHalf = ((clock % 12) + 12) % 12;
+      if (isUnprotectableTwoPhaseCrosswalk(cw.mask)) {
+        return signalPhase.ns !== "red" || signalPhase.ew !== "red" || tInHalf >= 8.0;
+      }
+      const walkAspect = (cw.mask & 1) !== 0 ? signalPhase.ew : signalPhase.ns;
+      if (walkAspect !== "green") return true;
+      return tInHalf >= crosswalkAdmissionCutoff(curS, stopS, activeLink, speed, cw, dryFallback);
+    };
+    const isConnCrosswalkWindowOpen = (
+      id: number,
+      cNode: number,
+      cId: number,
+      curS: number,
+      speed: number,
+      cw: { mask: number; clearDistance: number },
+      axisMask: number = cw.mask,
+      minClearS = 0,
+    ): boolean => {
+      if (!signalPhase || !signalNode[cNode] || axisMask === 0) return true;
+      if (isUnprotectableTwoPhaseCrosswalk(axisMask)) return false;
+      const conn = routing.connectors[cId];
+      if (!conn) return false;
+      const tInHalf = ((clock % 12) + 12) % 12;
+      const walkAspect = (axisMask & 1) !== 0 ? signalPhase.ew : signalPhase.ns;
+      if (walkAspect !== "green") return false;
+      const effCross = Math.max(briskCrossSpeedFor(conn), slotCrossSpeed[id]!);
+      const remClear = Math.max(0, Math.max(cw.clearDistance, minClearS) - curS);
+      const cutoff = computeCrosswalkCutoffForSpeeds(remClear, 0, speed, effCross, effCross);
+      return tInHalf < cutoff;
+    };
+    const isWalkerSignalAxisStepAllowed = (
+      agent: LifeAgent,
+      node: number,
+      candX: number,
+      candZ: number,
+      candHeading: number,
+      expectedRoadY: number,
+      expectedLayer: number,
+      axisResolver?: RoadSignalAxisResolver,
+      alreadyCrossedSignalAxisMask = 0,
+    ): boolean => {
+      if (!signalPhase || node < 0 || !signalNode[node]) return true;
+      let curMask: number;
+      if (axisResolver) {
+        const curDeck = walkerDeckForAgent(agent);
+        curMask = walkerPoseCarriagewayMask(
+          agent.kind,
+          agent.x,
+          agent.z,
+          agent.rotation,
+          curDeck.expectedRoadY,
+          curDeck.expectedLayer,
+          node,
+          axisResolver,
+        );
+      } else {
+        curMask = walkerOnCarriagewayMask(agent, node);
+      }
+      const nextMask = walkerPoseCarriagewayMask(
+        agent.kind,
+        candX,
+        candZ,
+        candHeading,
+        expectedRoadY,
+        expectedLayer,
+        node,
+        axisResolver,
+      );
+      const addedMask = nextMask & ~curMask;
+      if (addedMask === 0) return true;
+      if (isUnprotectableTwoPhaseCrosswalk(addedMask)) return false;
+      const walkAspect = (addedMask & 1) !== 0 ? signalPhase.ew : signalPhase.ns;
+      if (walkAspect !== "green") return false;
+      if ((alreadyCrossedSignalAxisMask & addedMask) === addedMask) return true;
+      const tInHalf = ((clock % 12) + 12) % 12;
+      const effCross = Math.max(walkerLaneCruise, 1.75 * (wet ? 0.85 : 1) * floodScale);
+      const cutoff = computeCrosswalkCutoffForSpeeds(
+        LIFE_DIMENSIONS[agent.kind].length + 0.5,
+        0,
+        agent.speed,
+        effCross,
+        effCross,
+      );
+      return tInHalf < cutoff;
+    };
+    const areWalkerLaneSignalEndpointsAllowed = (
+      agent: LifeAgent,
+      fromNode: number,
+      toNode: number,
+      candX: number,
+      candZ: number,
+      candHeading: number,
+      expectedRoadY: number,
+      expectedLayer: number,
+      excludeNode = -1,
+      ownNodeExcludeEdgeId?: number,
+      alreadyCrossedSignalAxisMask = 0,
+    ): boolean => {
+      const resolverFor = (node: number) =>
+        ownNodeExcludeEdgeId === undefined
+          ? undefined
+          : resolveOwnNodeSignalRoadAxis(node, ownNodeExcludeEdgeId);
+      return (
+        (fromNode < 0 ||
+          fromNode === excludeNode ||
+          !signalNode[fromNode] ||
+          isWalkerSignalAxisStepAllowed(
+            agent,
+            fromNode,
+            candX,
+            candZ,
+            candHeading,
+            expectedRoadY,
+            expectedLayer,
+            resolverFor(fromNode),
+            alreadyCrossedSignalAxisMask,
+          )) &&
+        (toNode < 0 ||
+          toNode === excludeNode ||
+          toNode === fromNode ||
+          !signalNode[toNode] ||
+          isWalkerSignalAxisStepAllowed(
+            agent,
+            toNode,
+            candX,
+            candZ,
+            candHeading,
+            expectedRoadY,
+            expectedLayer,
+            resolverFor(toNode),
+            alreadyCrossedSignalAxisMask,
+          ))
+      );
+    };
+    const recordWalkerLaneSignalOccupancy = (
+      agent: LifeAgent,
+      fromNode: number,
+      toNode: number,
+      excludeNode = -1,
+      ownNodeExcludeEdgeId?: number,
+      trackPostNode = true,
+    ) => {
+      const resolverFor = (node: number) =>
+        ownNodeExcludeEdgeId === undefined
+          ? undefined
+          : resolveOwnNodeSignalRoadAxis(node, ownNodeExcludeEdgeId);
+      if (fromNode !== excludeNode) {
+        recordWalkerNodeSignalOccupancy(
+          agent,
+          fromNode,
+          agent.x,
+          agent.z,
+          agent.rotation,
+          undefined,
+          undefined,
+          resolverFor(fromNode),
+          trackPostNode,
+        );
+      }
+      if (toNode !== excludeNode && toNode !== fromNode) {
+        recordWalkerNodeSignalOccupancy(
+          agent,
+          toNode,
+          agent.x,
+          agent.z,
+          agent.rotation,
+          undefined,
+          undefined,
+          resolverFor(toNode),
+          trackPostNode,
+        );
+      }
+    };
+    const hasUnprotectableEndpointSignalMask = (
+      agent: LifeAgent,
+      fromNode: number,
+      toNode: number,
+      candX: number,
+      candZ: number,
+      candHeading: number,
+      expectedRoadY: number,
+      expectedLayer: number,
+      excludeNode = -1,
+      ownNodeExcludeEdgeId?: number,
+    ): boolean => {
+      if (!signalPhase) return false;
+      for (const epNode of [fromNode, toNode]) {
+        if (epNode < 0 || epNode === excludeNode || !signalNode[epNode]) continue;
+        const resolver = resolveOwnNodeSignalRoadAxis(epNode, ownNodeExcludeEdgeId);
+        const curDeck = walkerDeckForAgent(agent);
+        const curMask = walkerPoseCarriagewayMask(
+          agent.kind,
+          agent.x,
+          agent.z,
+          agent.rotation,
+          curDeck.expectedRoadY,
+          curDeck.expectedLayer,
+          epNode,
+          resolver,
+        );
+        const nextMask = walkerPoseCarriagewayMask(
+          agent.kind,
+          candX,
+          candZ,
+          candHeading,
+          expectedRoadY,
+          expectedLayer,
+          epNode,
+          resolver,
+        );
+        if (isUnprotectableTwoPhaseCrosswalk(nextMask & ~curMask)) return true;
+      }
+      return false;
+    };
+    const evaluateWalkerConnExitSignal = (
+      agent: LifeAgent,
+      cNode: number,
+      cId: number,
+      curS: number,
+      curRoadMask: number,
+      cw: { mask: number; clearDistance: number; lastBoxHitS: number },
+      connLength: number,
+      nextLane: ReturnType<RoutingNetwork["forKind"]>["lanes"][number],
+      candX: number,
+      candZ: number,
+      candHeading: number,
+      candRoadY: number,
+      candLayer: number,
+      alreadyCrossedConnAxis: number,
+    ) => {
+      const dims = LIFE_DIMENSIONS[agent.kind];
+      let addedMask = 0;
+      let entryMask = 0;
+      let cNodeOpen = true;
+      let cNodeUnprotectable = false;
+      if (cNode >= 0 && signalPhase && signalNode[cNode]) {
+        const nextMask = walkerPoseCarriagewayMask(
+          agent.kind,
+          candX,
+          candZ,
+          candHeading,
+          candRoadY,
+          candLayer,
+          cNode,
+        );
+        addedMask = nextMask & ~curRoadMask;
+        if (addedMask !== 0) {
+          entryMask = curRoadMask === 0 ? addedMask | cw.mask : addedMask;
+          cNodeUnprotectable = isUnprotectableTwoPhaseCrosswalk(entryMask);
+          cNodeOpen = isConnCrosswalkWindowOpen(
+            agent.id,
+            cNode,
+            cId,
+            curS,
+            agent.speed,
+            cw,
+            entryMask,
+            connLength + dims.halfLength,
+          );
+        }
+      }
+      const endpointsAllowed =
+        !signalPhase ||
+        areWalkerLaneSignalEndpointsAllowed(
+          agent,
+          nextLane.fromNode,
+          nextLane.toNode,
+          candX,
+          candZ,
+          candHeading,
+          candRoadY,
+          candLayer,
+          cNode,
+          -1,
+          alreadyCrossedConnAxis,
+        );
+      return { addedMask, entryMask, cNodeOpen, cNodeUnprotectable, endpointsAllowed };
+    };
+    const tryRotateWalkerInPlace = (
+      agent: LifeAgent,
+      nextHeading: number,
+      cNode: number,
+      curRoadMask: number,
+      nextLane: ReturnType<RoutingNetwork["forKind"]>["lanes"][number],
+      ownNodeExcludeEdgeId: number,
+    ): boolean => {
+      const id = agent.id;
+      const curDeck = walkerDeckForAgent(agent);
+      const curSurf = resolveAgentSurface(
+        agent.kind,
+        MODE_CONN,
+        slotDId[id]!,
+        slotS[id]!,
+        agent.x,
+        agent.z,
+        slotConnId[id]!,
+        slotTargetDId[id]!,
+      );
+      if (
+        !safeAt(agent.x, agent.z, nextHeading, agent.kind, curSurf.deckY, curSurf.agentY) ||
+        !roomAt(agent, agent.kind, agent.x, agent.z, nextHeading, 0.12, false, curSurf.agentY) ||
+        (isRaisedRoadDeck(curDeck.expectedLayer, curDeck.expectedRoadY) &&
+          !isElevatedStepSupported(
+            agent.kind,
+            agent.x,
+            agent.z,
+            agent.rotation,
+            agent.x,
+            agent.z,
+            nextHeading,
+            curDeck.expectedRoadY,
+            curDeck.expectedLayer,
+            true,
+          ))
+      ) {
+        return false;
+      }
+      if (signalPhase) {
+        if (cNode >= 0 && signalNode[cNode]) {
+          const rotatedMask = walkerPoseCarriagewayMask(
+            agent.kind,
+            agent.x,
+            agent.z,
+            nextHeading,
+            curDeck.expectedRoadY,
+            curDeck.expectedLayer,
+            cNode,
+          );
+          if ((rotatedMask & ~curRoadMask) !== 0) return false;
+        }
+        const alreadyCrossed = cNode >= 0 && signalNode[cNode] ? curRoadMask : 0;
+        if (
+          !areWalkerLaneSignalEndpointsAllowed(
+            agent,
+            nextLane.fromNode,
+            nextLane.toNode,
+            agent.x,
+            agent.z,
+            nextHeading,
+            curDeck.expectedRoadY,
+            curDeck.expectedLayer,
+            cNode,
+            ownNodeExcludeEdgeId,
+            alreadyCrossed,
+          )
+        ) {
+          return false;
+        }
+      }
+      agent.rotation = nextHeading;
+      agent.targetSpeed = 0;
+      agent.speed = 0;
+      slotWaitTicks[id] = 0;
+      return true;
+    };
+    const reroutePose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+    const rerouteWalkerFromUnsafeConn = (
+      agent: LifeAgent,
+      kr: ReturnType<RoutingNetwork["forKind"]>,
+      fromDId: number,
+      cNode: number,
+      cId: number,
+      targetDId: number,
+      curS: number,
+      curRoadMask: number,
+    ): boolean => {
+      const candidates: Array<{ candDId: number; candS: number }> = [];
+      for (const link of kr.transitions[fromDId] ?? []) {
+        if (link.connectorId !== cId && link.toDId !== targetDId) {
+          candidates.push({ candDId: link.toDId, candS: link.entryS });
+        }
+      }
+      if (curS <= LANE_STEP_CAP_METRES && dCount > 0) {
+        const revDId = fromDId ^ 1;
+        if (revDId !== targetDId && revDId >= 0 && revDId < kr.lanes.length) {
+          const revLane = kr.lanes[revDId]!;
+          candidates.push({ candDId: revDId, candS: Math.max(0, revLane.trimStart) });
+        }
+      }
+      const curDeck = walkerDeckForAgent(agent);
+      const curSurf = resolveAgentSurface(
+        agent.kind,
+        MODE_CONN,
+        fromDId,
+        curS,
+        agent.x,
+        agent.z,
+        cId,
+        targetDId,
+      );
+      const curAgentY = agent.y;
+      for (const { candDId, candS } of candidates) {
+        if (!kr.suitableDir[candDId]) continue;
+        if (!includeEstimatedSidewalks && !isWalkerLaneSupported(agent.kind, candDId)) continue;
+        const candLane = kr.lanes[candDId];
+        if (!candLane) continue;
+        samplePieceChain(candLane.pieces, candS, reroutePose);
+        const dist = Math.hypot(reroutePose.x - agent.x, reroutePose.z - agent.z);
+        if (dist > LANE_STEP_CAP_METRES) continue;
+        const recoveryHeading = stepHeading(agent.rotation, reroutePose.angle, true);
+        const altLanding = resolveConnectorLandingPose(
+          agent,
+          candLane,
+          candDId,
+          candS,
+          candS,
+          recoveryHeading,
+          reroutePose,
+          signalPhase,
+          0,
+        );
+        if (!altLanding) continue;
+        if (
+          (isRaisedRoadDeck(curDeck.expectedLayer, curDeck.expectedRoadY) ||
+            isRaisedRoadDeck(altLanding.landLayer, altLanding.landRoadY)) &&
+          !isElevatedStepSupported(
+            agent.kind,
+            agent.x,
+            agent.z,
+            agent.rotation,
+            reroutePose.x,
+            reroutePose.z,
+            altLanding.heading,
+            altLanding.landRoadY,
+            altLanding.landLayer,
+            false,
+          )
+        ) {
+          continue;
+        }
+        const sig = evaluateWalkerConnExitSignal(
+          agent,
+          cNode,
+          cId,
+          curS,
+          curRoadMask,
+          { mask: 0, clearDistance: 0, lastBoxHitS: 0 },
+          0,
+          candLane,
+          reroutePose.x,
+          reroutePose.z,
+          altLanding.heading,
+          altLanding.landRoadY,
+          altLanding.landLayer,
+          cNode >= 0 && signalNode[cNode] ? curRoadMask : 0,
+        );
+        if (
+          sig.addedMask !== 0 ||
+          !sig.cNodeOpen ||
+          sig.cNodeUnprotectable ||
+          !sig.endpointsAllowed ||
+          hasUnprotectableEndpointSignalMask(
+            agent,
+            candLane.fromNode,
+            candLane.toNode,
+            reroutePose.x,
+            reroutePose.z,
+            altLanding.heading,
+            altLanding.landRoadY,
+            altLanding.landLayer,
+            cNode,
+          )
+        ) {
+          continue;
+        }
+        const landSurf = resolveAgentSurface(
+          agent.kind,
+          altLanding.nextMode,
+          candDId,
+          altLanding.clampedLandedS,
+          reroutePose.x,
+          reroutePose.z,
+        );
+        const steps = Math.max(2, Math.ceil(dist / 0.05));
+        let pathOk = true;
+        for (let k = 1; k < steps; k++) {
+          const frac = k / steps;
+          const sx = agent.x + (reroutePose.x - agent.x) * frac;
+          const sz = agent.z + (reroutePose.z - agent.z) * frac;
+          const sHeading = wrapAngle(
+            agent.rotation + wrapAngle(altLanding.heading - agent.rotation) * frac,
+          );
+          const sSafeDeckY = curSurf.deckY + (landSurf.deckY - curSurf.deckY) * frac;
+          const sSignalRoadY =
+            curDeck.expectedRoadY + (altLanding.landRoadY - curDeck.expectedRoadY) * frac;
+          const sAgentY = curAgentY + (landSurf.agentY - curAgentY) * frac;
+          if (
+            !safeAt(sx, sz, sHeading, agent.kind, sSafeDeckY, sAgentY) ||
+            !roomAt(agent, agent.kind, sx, sz, sHeading, 0.12, false, sAgentY)
+          ) {
+            pathOk = false;
+            break;
+          }
+          const stepSig = evaluateWalkerConnExitSignal(
+            agent,
+            cNode,
+            cId,
+            curS,
+            curRoadMask,
+            { mask: 0, clearDistance: 0, lastBoxHitS: 0 },
+            0,
+            candLane,
+            sx,
+            sz,
+            sHeading,
+            sSignalRoadY,
+            altLanding.landLayer,
+            cNode >= 0 && signalNode[cNode] ? curRoadMask : 0,
+          );
+          if (
+            stepSig.addedMask !== 0 ||
+            !stepSig.cNodeOpen ||
+            stepSig.cNodeUnprotectable ||
+            !stepSig.endpointsAllowed ||
+            hasUnprotectableEndpointSignalMask(
+              agent,
+              candLane.fromNode,
+              candLane.toNode,
+              sx,
+              sz,
+              sHeading,
+              sSignalRoadY,
+              altLanding.landLayer,
+              cNode,
+            )
+          ) {
+            pathOk = false;
+            break;
+          }
+        }
+        if (!pathOk) continue;
+        if (tryLandFromConnector(agent, cNode, candLane, candDId, altLanding, reroutePose)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const holdWalkerInUnsafeConn = (
+      agent: LifeAgent,
+      cNode: number,
+      liveRoadMask: number,
+      fromLane: ReturnType<RoutingNetwork["forKind"]>["lanes"][number],
+      nextLane: ReturnType<RoutingNetwork["forKind"]>["lanes"][number],
+      holdMask: number | null,
+    ) => {
+      const id = agent.id;
+      if (holdMask !== null && cNode >= 0 && signalNode[cNode]) {
+        slotConnHeld[id] = 1;
+        slotConnHeldMask[id] = holdMask;
+      }
+      agent.targetSpeed = 0;
+      agent.speed = 0;
+      slotWaitTicks[id] = 0;
+      if (cNode >= 0 && signalNode[cNode] && liveRoadMask !== 0) {
+        activeCrosswalkAxisMask[cNode] = activeCrosswalkAxisMask[cNode]! | liveRoadMask;
+      }
+      if (slotPostCrossNode[id]! >= 0 || extraPostCrossNodes.has(id)) {
+        refreshPostCrosswalkOccupancy(agent);
+      }
+      if (fromLane.fromNode !== cNode) {
+        recordWalkerNodeSignalOccupancy(
+          agent,
+          fromLane.fromNode,
+          agent.x,
+          agent.z,
+          agent.rotation,
+          undefined,
+          undefined,
+          resolveOwnNodeSignalRoadAxis(fromLane.fromNode, fromLane.edgeId),
+          false,
+        );
+      }
+      recordWalkerLaneSignalOccupancy(
+        agent,
+        nextLane.fromNode,
+        nextLane.toNode,
+        cNode,
+        nextLane.edgeId,
+        false,
+      );
+    };
+    const canResumeHeldWalkerConn = (
+      agent: LifeAgent,
+      cNode: number,
+      cId: number,
+      targetDId: number,
+      targetS: number,
+    ): boolean => {
+      const conn = routing.connectors[cId];
+      if (!conn) return false;
+      if (isControlledNode(cNode)) {
+        for (let o = connNodeHead[cNode]!; o !== -1; o = connNodeNext[o]!) {
+          if (o === agent.id || !agents[o]!.active) continue;
+          if (
+            (slotMode[o] !== MODE_CONN && slotMode[o] !== MODE_LANE) ||
+            slotConnNode[o] !== cNode
+          ) {
+            continue;
+          }
+          const otherConnId = slotConnId[o]!;
+          if (otherConnId < 0 || otherConnId === cId) continue;
+          const other = agents[o]!;
+          if (slotConnHeld[o] === 1) {
+            if (connectorSweepsAgent(conn, agent.kind, other, 0.2, slotS[agent.id]! + 0.1)) {
+              return false;
+            }
+            continue;
+          }
+          const otherConn = routing.connectors[otherConnId]!;
+          if (
+            connectorsConflict(
+              conn,
+              agent.kind,
+              otherConn,
+              other.kind,
+              otherStartSeg(o, otherConn, other.kind),
+            )
+          ) {
+            return false;
+          }
+        }
+      }
+      return (
+        roomAt(
+          agent,
+          agent.kind,
+          conn.endX,
+          conn.endZ,
+          conn.endAngle,
+          0.15,
+          true,
+          resolveAgentSurface(agent.kind, MODE_LANE, targetDId, targetS, conn.endX, conn.endZ)
+            .agentY,
+        ) &&
+        isWalkerConnectorInteriorClear(agent, conn, slotS[agent.id]!) &&
+        isCrossNodeClear(agent, cNode, {
+          fromDId: slotDId[agent.id]!,
+          connectorId: cId,
+          toDId: targetDId,
+          fromS: 0,
+          entryS: targetS,
+          rankDelta: 0,
+          score: 0,
+          sameRoad: false,
+          dotHeading: 1,
+        })
+      );
+    };
 
     if (dCount > 0) laneHead.fill(-1);
     gridHead.fill(-1);
     connNodeHead.fill(-1);
+    activeCrosswalkAxisMask.fill(0);
+    readyWalkHead.fill(-1);
     nodeBestWaiter.fill(-1);
     nodeBestWaitTicks.fill(0);
+    nodeBestWaiterConn.fill(-1);
 
     for (const agent of agents) {
       const id = agent.id;
       snapDId[id] = slotDId[id]!;
       snapS[id] = slotS[id]!;
       snapSpeed[id] = agent.speed;
+      agent.blockedAltTargetEdge = -1;
       if (!agent.active) continue;
       insertAgentGrid(id, agent.x, agent.z);
       if (slotMode[id] === MODE_LANE && dCount > 0) {
@@ -1110,6 +3964,233 @@ export function createLifeSimulation(
         const node = slotConnNode[id]!;
         connNodeNext[id] = connNodeHead[node]!;
         connNodeHead[node] = id;
+        if (isWalkerKind(agent.kind)) {
+          const cw = crosswalkProfile(agent.kind, slotConnId[id]!, node);
+          const liveRoadMask = walkerOnCarriagewayMask(agent, node);
+          const onRoadNow = liveRoadMask !== 0;
+          if (slotMode[id] === MODE_CONN) {
+            slotConnOnRoad[id] = liveRoadMask;
+            if (onRoadNow) {
+              slotConnTouchedRoad[id] = 1;
+              if (slotConnHeld[id] === 1 && (slotConnHeldMask[id]! & ~liveRoadMask) === 0) {
+                slotConnHeld[id] = 0;
+                slotConnHeldMask[id] = 0;
+              }
+            }
+            const remainingPlannedMask = cw.mask & ~liveRoadMask;
+            if (
+              slotConnHeld[id] === 0 &&
+              remainingPlannedMask !== 0 &&
+              slotS[id]! < (slotConnTouchedRoad[id] === 0 ? cw.clearDistance : cw.lastBoxHitS)
+            ) {
+              const checkMask = liveRoadMask === 0 ? cw.mask : remainingPlannedMask;
+              if (
+                !isConnCrosswalkWindowOpen(
+                  id,
+                  node,
+                  slotConnId[id]!,
+                  slotS[id]!,
+                  agent.speed,
+                  cw,
+                  checkMask,
+                  slotS[id]! + LIFE_DIMENSIONS[agent.kind].halfLength,
+                )
+              ) {
+                slotConnHeld[id] = 1;
+                slotConnHeldMask[id] = remainingPlannedMask;
+              }
+            }
+          }
+          if (liveRoadMask !== 0) {
+            activeCrosswalkAxisMask[node] = activeCrosswalkAxisMask[node]! | liveRoadMask;
+          }
+          if (
+            cw.mask !== 0 &&
+            ((onRoadNow && (slotMode[id] !== MODE_CONN || slotConnHeld[id] === 0)) ||
+              (slotMode[id] === MODE_CONN &&
+                slotConnHeld[id] === 0 &&
+                slotS[id]! <
+                  (slotConnTouchedRoad[id] === 0 ? cw.clearDistance + 0.05 : cw.lastBoxHitS)))
+          ) {
+            activeCrosswalkAxisMask[node] = activeCrosswalkAxisMask[node]! | cw.mask;
+          }
+        }
+      }
+      if (isWalkerKind(agent.kind)) {
+        if (signalPhase && dCount > 0) {
+          const lanes = routing.forKind(agent.kind).lanes;
+          if (slotMode[id] === MODE_LANE || slotMode[id] === MODE_EXIT_FADE) {
+            const lane = lanes[slotDId[id]!]!;
+            if (signalNode[lane.toNode] && lane.toNode !== slotConnNode[id]) {
+              const liveToMask = walkerOnOwnNodeCarriagewayMask(agent, lane.toNode);
+              if (liveToMask !== 0) {
+                activeCrosswalkAxisMask[lane.toNode] =
+                  activeCrosswalkAxisMask[lane.toNode]! | liveToMask;
+              }
+            }
+            if (
+              signalNode[lane.fromNode] &&
+              lane.fromNode !== slotConnNode[id] &&
+              lane.fromNode !== lane.toNode
+            ) {
+              const liveFromMask = walkerOnOwnNodeCarriagewayMask(agent, lane.fromNode);
+              if (liveFromMask !== 0) {
+                activeCrosswalkAxisMask[lane.fromNode] =
+                  activeCrosswalkAxisMask[lane.fromNode]! | liveFromMask;
+              }
+            }
+          } else if (slotMode[id] === MODE_CONN) {
+            const fromLane = lanes[slotDId[id]!]!;
+            if (signalNode[fromLane.fromNode] && fromLane.fromNode !== slotConnNode[id]) {
+              const liveFromMask = walkerOnOwnNodeCarriagewayMask(
+                agent,
+                fromLane.fromNode,
+                fromLane.edgeId,
+              );
+              if (liveFromMask !== 0) {
+                activeCrosswalkAxisMask[fromLane.fromNode] =
+                  activeCrosswalkAxisMask[fromLane.fromNode]! | liveFromMask;
+              }
+            }
+            if (slotTargetDId[id]! >= 0) {
+              const targetLane = lanes[slotTargetDId[id]!]!;
+              if (
+                signalNode[targetLane.toNode] &&
+                targetLane.toNode !== slotConnNode[id] &&
+                targetLane.toNode !== fromLane.fromNode
+              ) {
+                const liveTargetMask = walkerOnOwnNodeCarriagewayMask(
+                  agent,
+                  targetLane.toNode,
+                  targetLane.edgeId,
+                );
+                if (liveTargetMask !== 0) {
+                  activeCrosswalkAxisMask[targetLane.toNode] =
+                    activeCrosswalkAxisMask[targetLane.toNode]! | liveTargetMask;
+                }
+              }
+            }
+          }
+        }
+        if (slotPostCrossNode[id]! >= 0 || extraPostCrossNodes.has(id)) {
+          refreshPostCrosswalkOccupancy(agent);
+        }
+      }
+    }
+
+    if (signalPhase && dCount > 0) {
+      for (const agent of agents) {
+        const id = agent.id;
+        if (!agent.active || !isWalkerKind(agent.kind)) continue;
+        if (slotMode[id] === MODE_CONN) {
+          const cNode = slotConnNode[id]!;
+          const cId = slotConnId[id]!;
+          if (slotConnHeld[id] !== 1 || cNode < 0 || cId < 0 || !signalNode[cNode]) continue;
+          if (
+            !includeEstimatedSidewalks &&
+            (!isWalkerConnSupported(agent.kind, cId) ||
+              slotTargetDId[id]! < 0 ||
+              !isWalkerLaneSupported(agent.kind, slotTargetDId[id]!))
+          ) {
+            continue;
+          }
+          const cw = crosswalkProfile(agent.kind, cId, cNode);
+          const curRoadMask = slotConnOnRoad[id]!;
+          const heldMask = slotConnHeldMask[id]! & ~curRoadMask || cw.mask & ~curRoadMask;
+          if (heldMask === 0) continue;
+          if (
+            !isConnCrosswalkWindowOpen(
+              id,
+              cNode,
+              cId,
+              slotS[id]!,
+              agent.speed,
+              cw,
+              heldMask,
+              slotS[id]! + LIFE_DIMENSIONS[agent.kind].halfLength,
+            )
+          ) {
+            continue;
+          }
+          readyWalkConn[id] = cId;
+          readyWalkNarrow[id] = 1;
+          readyWalkNext[id] = readyWalkHead[cNode]!;
+          readyWalkHead[cNode] = id;
+          continue;
+        }
+        if (slotMode[id] !== MODE_LANE) continue;
+        if (slotConnNode[id]! >= 0 || slotYieldTicks[id]! > 0) continue;
+        const dId = slotDId[id]!;
+        const kr = routing.forKind(agent.kind);
+        const lane = kr.lanes[dId]!;
+        const node = lane.toNode;
+        if (lane.isPerimeterExit || !signalNode[node] || !isControlledNode(node)) continue;
+        const curS = slotS[id]!;
+        if (hasSameBandLeader(id, agent.kind, dId, curS)) continue;
+        const list = kr.transitions[dId]!;
+        let linkIdx = slotPlannedLink[id]!;
+        if (linkIdx < 0 || linkIdx >= list.length) {
+          linkIdx = !includeEstimatedSidewalks
+            ? chooseLinkIndex(agent, dId)
+            : list.length > 0
+              ? 0
+              : -1;
+        }
+        if (linkIdx < 0) continue;
+        const planned = list[linkIdx]!;
+        if (!includeEstimatedSidewalks && !isWalkerTransitionSupported(agent.kind, planned)) {
+          continue;
+        }
+        const cw = crosswalkProfile(agent.kind, planned.connectorId, node);
+        if (cw.mask === 0) continue;
+        const halfLength = LIFE_DIMENSIONS[agent.kind].halfLength;
+        const dryFallback = needsDryCrosswalkFallback(agent.kind, lane, list, true, halfLength);
+        const stopS = Math.max(0.1, Math.min(lane.stopLineS, planned.fromS) - halfLength - 0.25);
+        const commitS = Math.max(0.1, planned.fromS - halfLength - 0.25);
+        if (curS < commitS - 1.5) continue;
+        if (
+          isHeldBySignal(
+            agent.kind,
+            dId,
+            curS,
+            stopS,
+            node,
+            planned,
+            true,
+            agent.speed,
+            dryFallback,
+          )
+        )
+          continue;
+        const pConn = routing.connectors[planned.connectorId]!;
+        if (
+          !roomAt(
+            agent,
+            agent.kind,
+            pConn.endX,
+            pConn.endZ,
+            pConn.endAngle,
+            0.15,
+            true,
+            resolveAgentSurface(
+              agent.kind,
+              MODE_LANE,
+              planned.toDId,
+              planned.entryS,
+              pConn.endX,
+              pConn.endZ,
+            ).agentY,
+          )
+        )
+          continue;
+        if (!isWalkerConnectorInteriorClear(agent, pConn)) continue;
+        readyWalkConn[id] = planned.connectorId;
+        readyWalkNarrow[id] =
+          crosswalkAdmissionCutoff(curS, stopS, planned, agent.speed, cw, dryFallback) < 7.99
+            ? 1
+            : 0;
+        readyWalkNext[id] = readyWalkHead[node]!;
+        readyWalkHead[node] = id;
       }
     }
 
@@ -1129,30 +4210,50 @@ export function createLifeSimulation(
       if (hasSameBandLeader(id, agent.kind, dId, curS)) continue;
 
       const walker = isWalkerKind(agent.kind);
-      if (signalPhase && !walker && signalAxis[dId]! > 0) {
-        const aspect = signalAxis[dId]! === 1 ? signalPhase.ns : signalPhase.ew;
-        const stopS = Math.max(0.1, lane.stopLineS - LIFE_DIMENSIONS[agent.kind].halfLength - 0.25);
-        if (
-          curS <= stopS + 0.5 &&
-          (aspect === "red" || (aspect === "yellow" && stopS - curS > 3.0))
-        ) {
-          continue;
-        }
-      }
-
       const list = kr.transitions[dId]!;
       let linkIdx = slotPlannedLink[id]!;
-      if (linkIdx < 0 || linkIdx >= list.length) linkIdx = list.length > 0 ? 0 : -1;
+      if (linkIdx < 0 || linkIdx >= list.length) {
+        linkIdx =
+          walker && !includeEstimatedSidewalks
+            ? chooseLinkIndex(agent, dId)
+            : list.length > 0
+              ? 0
+              : -1;
+      }
       if (linkIdx < 0) continue;
 
       const planned = list[linkIdx]!;
-      const commitS = Math.max(0.1, planned.fromS - LIFE_DIMENSIONS[agent.kind].halfLength - 0.25);
+      const halfLength = LIFE_DIMENSIONS[agent.kind].halfLength;
+      const dryFallback = needsDryCrosswalkFallback(agent.kind, lane, list, walker, halfLength);
+      const stopS = Math.max(0.1, Math.min(lane.stopLineS, planned.fromS) - halfLength - 0.25);
+      if (
+        isHeldBySignal(
+          agent.kind,
+          dId,
+          curS,
+          stopS,
+          lane.toNode,
+          planned,
+          walker,
+          agent.speed,
+          dryFallback,
+        )
+      ) {
+        continue;
+      }
+
+      const commitS = Math.max(0.1, planned.fromS - halfLength - 0.25);
       if (curS < commitS - 3.0) continue;
 
       const exitPad = walker ? 0.15 : 0.2;
       const plannedConn = routing.connectors[planned.connectorId]!;
+      let waiterConnId = planned.connectorId;
       let feasible =
-        isNextMedianClear(agent.kind, walker, planned) &&
+        (!walker ||
+          includeEstimatedSidewalks ||
+          isWalkerTransitionSupported(agent.kind, planned)) &&
+        !yieldsToReadyCrosswalk(agent, lane.toNode, planned) &&
+        isNextMedianClear(id, agent.kind, walker, dId, planned) &&
         roomAt(
           agent,
           agent.kind,
@@ -1161,14 +4262,51 @@ export function createLifeSimulation(
           plannedConn.endAngle,
           exitPad,
           true,
+          resolveAgentSurface(
+            agent.kind,
+            MODE_LANE,
+            planned.toDId,
+            planned.entryS,
+            plannedConn.endX,
+            plannedConn.endZ,
+          ).agentY,
         ) &&
         isCrossNodeClear(agent, lane.toNode, planned);
       if (!feasible && list.length > 1) {
         for (let alt = 1; alt < list.length; alt++) {
           const altLink = list[(linkIdx + alt) % list.length]!;
+          const altStopS = Math.max(
+            0.1,
+            Math.min(lane.stopLineS, altLink.fromS) - halfLength - 0.25,
+          );
+          const altCommitS = Math.max(0.1, altLink.fromS - halfLength - 0.25);
+          if (curS < altCommitS - 3.0) {
+            continue;
+          }
+          if (
+            isHeldBySignal(
+              agent.kind,
+              dId,
+              curS,
+              altStopS,
+              lane.toNode,
+              altLink,
+              walker,
+              agent.speed,
+              dryFallback,
+            )
+          ) {
+            agent.blockedAltTargetEdge = altLink.toDId >> 1;
+            diagnostics.altLinkSignalBlocks!++;
+            continue;
+          }
           const altConn = routing.connectors[altLink.connectorId]!;
           if (
-            isNextMedianClear(agent.kind, walker, altLink) &&
+            (!walker ||
+              includeEstimatedSidewalks ||
+              isWalkerTransitionSupported(agent.kind, altLink)) &&
+            !yieldsToReadyCrosswalk(agent, lane.toNode, altLink) &&
+            isNextMedianClear(id, agent.kind, walker, dId, altLink) &&
             roomAt(
               agent,
               agent.kind,
@@ -1177,10 +4315,19 @@ export function createLifeSimulation(
               altConn.endAngle,
               exitPad,
               true,
+              resolveAgentSurface(
+                agent.kind,
+                MODE_LANE,
+                altLink.toDId,
+                altLink.entryS,
+                altConn.endX,
+                altConn.endZ,
+              ).agentY,
             ) &&
             isCrossNodeClear(agent, lane.toNode, altLink)
           ) {
             feasible = true;
+            waiterConnId = altLink.connectorId;
             break;
           }
         }
@@ -1192,6 +4339,7 @@ export function createLifeSimulation(
         if (prevBest < 0 || waitTicks > prevTicks || (waitTicks === prevTicks && id < prevBest)) {
           nodeBestWaiter[node] = id;
           nodeBestWaitTicks[node] = waitTicks;
+          nodeBestWaiterConn[node] = waiterConnId;
         }
       }
     }
@@ -1209,6 +4357,7 @@ export function createLifeSimulation(
           agent.fade = Math.max(0, agent.fade - 5 * dt);
           if (agent.fade === 0 && agent.active) {
             agent.active = false;
+            clearPostCrosswalkNodes(id);
             slotMode[id] = MODE_DORMANT;
             slotDormantTick[id] = tickCount;
           }
@@ -1218,7 +4367,10 @@ export function createLifeSimulation(
           if (tickCount > slotDormantTick[id]!) placeInitial(agent);
           continue;
         }
-        if (agent.fade < 0.01 && !roomAt(agent, agent.kind, agent.x, agent.z, agent.rotation)) {
+        if (
+          agent.fade < 0.01 &&
+          !roomAt(agent, agent.kind, agent.x, agent.z, agent.rotation, 0.12, false, agent.y)
+        ) {
           continue;
         }
         agent.fade = Math.min(1, agent.fade + dt * 3);
@@ -1239,39 +4391,84 @@ export function createLifeSimulation(
         agent.ending = true;
         agent.targetSpeed = 0;
         agent.speed = Math.max(0, agent.speed - 4 * dt);
-        agent.fade = Math.max(0, agent.fade - 5 * dt);
+        agent.fade = Math.max(0, agent.fade - EXIT_FADE_DECAY_RATE * dt);
 
         const dId = slotDId[id]!;
         const lane = routing.forKind(agent.kind).lanes[dId]!;
-        const advance = Math.min(0.23, agent.speed * dt);
+        const advance = Math.min(EXIT_FADE_STEP_CAP_METRES, agent.speed * dt);
         const nextS = Math.min(lane.length, slotS[id]! + advance);
         samplePieceChain(lane.pieces, nextS, pose);
         const heading = stepHeading(agent.rotation, pose.angle, walker);
+        const exitEdgeIdx = dId >> 1;
+        const exitRoadY = roadRenderYByEdge[exitEdgeIdx] ?? 0.02;
+        const exitLayer = roadLayerByEdge[exitEdgeIdx] ?? 0;
+        const surf = resolveAgentSurface(agent.kind, MODE_EXIT_FADE, dId, nextS, pose.x, pose.z);
         if (
           advance > 0 &&
-          safeAt(pose.x, pose.z, heading, agent.kind) &&
-          roomAt(agent, agent.kind, pose.x, pose.z, heading)
+          (!walker ||
+            areWalkerLaneSignalEndpointsAllowed(
+              agent,
+              lane.fromNode,
+              lane.toNode,
+              pose.x,
+              pose.z,
+              heading,
+              exitRoadY,
+              exitLayer,
+            )) &&
+          isElevatedLaneIntervalSupported(
+            agent.kind,
+            lane,
+            slotS[id]!,
+            nextS,
+            agent.rotation,
+            heading,
+            exitRoadY,
+            exitLayer,
+          ) &&
+          safeAt(
+            pose.x,
+            pose.z,
+            heading,
+            agent.kind,
+            surf.deckY,
+            walker ? surf.agentY : undefined,
+          ) &&
+          roomAt(agent, agent.kind, pose.x, pose.z, heading, 0.12, false, surf.agentY)
         ) {
-          commitAgentPose(agent, MODE_EXIT_FADE, dId, nextS, pose.x, pose.z, heading);
+          commitAgentPose(
+            agent,
+            MODE_EXIT_FADE,
+            dId,
+            nextS,
+            pose.x,
+            pose.z,
+            heading,
+            -1,
+            -1,
+            0,
+            surf.agentY,
+          );
+          if (walker && (slotPostCrossNode[id]! >= 0 || extraPostCrossNodes.has(id))) {
+            refreshPostCrosswalkOccupancy(agent);
+          }
+          if (walker) {
+            recordWalkerLaneSignalOccupancy(agent, lane.fromNode, lane.toNode);
+          }
+        } else {
+          agent.speed = 0;
         }
 
         if (agent.fade <= 0.001) {
-          agent.active = false;
-          agent.fade = 0;
-          agent.ending = false;
-          agent.speed = 0;
-          agent.junction = -1;
-          slotConnNode[id] = -1;
-          slotConnId[id] = -1;
-          slotMode[id] = MODE_DORMANT;
-          slotDormantTick[id] = tickCount;
-          slotWaitTicks[id] = 0;
-          slotYieldTicks[id] = 0;
+          deactivateAgent(agent);
         }
         continue;
       }
 
-      if (agent.fade < 0.01 && !roomAt(agent, agent.kind, agent.x, agent.z, agent.rotation)) {
+      if (
+        agent.fade < 0.01 &&
+        !roomAt(agent, agent.kind, agent.x, agent.z, agent.rotation, 0.12, false, agent.y)
+      ) {
         continue;
       }
       agent.fade = Math.min(1, agent.fade + dt * 3);
@@ -1286,26 +4483,196 @@ export function createLifeSimulation(
             : agent.kind === "car"
               ? 6
               : 7;
+      const laneForPause =
+        mode === MODE_LANE && dCount > 0 && agent.kind === "pedestrian"
+          ? routing.forKind(agent.kind).lanes[slotDId[id]!]
+          : undefined;
+      const pauseAllowed =
+        laneForPause !== undefined &&
+        slotS[id]! >= laneForPause.trimStart + 1.5 &&
+        !(signalNode[laneForPause.toNode] === 1 && slotS[id]! >= laneForPause.stopLineS - 3.0);
       const waitAtCrossing =
-        mode === MODE_LANE &&
+        pauseAllowed &&
         slotConnNode[id]! < 0 &&
         slotWaitTicks[id]! < 30 &&
-        agent.kind === "pedestrian" &&
         Math.floor(clock + (agent.seed % 17)) % 15 < 3;
       const cruise = waitAtCrossing
         ? 0
-        : base * (wet ? 0.78 : 1) * clamp(1 - (settings.floodLevel ?? 0) * 0.55, 0.2, 1);
+        : walker
+          ? walkerLaneCruise
+          : base * (wet ? 0.78 : 1) * floodScale;
 
       if (mode === MODE_CONN) {
         const cId = slotConnId[id]!;
         const conn = routing.connectors[cId]!;
         const curS = slotS[id]!;
-        let wantSpeed = Math.min(cruise, conn.minVCap);
+        const cNode = slotConnNode[id]!;
         const targetDId = slotTargetDId[id]!;
         const targetS = slotTargetS[id]!;
+        if (walker && cNode >= 0) {
+          const liveRoadMask = walkerOnCarriagewayMask(agent, cNode);
+          slotConnOnRoad[id] = liveRoadMask;
+          if (liveRoadMask !== 0) {
+            slotConnTouchedRoad[id] = 1;
+            activeCrosswalkAxisMask[cNode] = activeCrosswalkAxisMask[cNode]! | liveRoadMask;
+          }
+          if (signalPhase && signalNode[cNode]) {
+            const cw = crosswalkProfile(agent.kind, cId, cNode);
+            const remainingPlannedMask = cw.mask & ~liveRoadMask;
+            const heldMask = slotConnHeldMask[id]! & ~liveRoadMask;
+            if (slotConnHeld[id] === 1) {
+              const resumeMask = heldMask !== 0 ? heldMask : remainingPlannedMask;
+              if (resumeMask !== 0 && isUnprotectableTwoPhaseCrosswalk(resumeMask)) {
+                const krConn = routing.forKind(agent.kind);
+                const fromLaneConn = krConn.lanes[slotDId[id]!]!;
+                const nextLaneConn = krConn.lanes[targetDId]!;
+                const nearExit = curS + 1e-4 >= conn.length;
+                if (nearExit) {
+                  samplePieceChain(nextLaneConn.pieces, targetS, pose);
+                } else {
+                  samplePieceChain(
+                    conn.pieces,
+                    Math.min(conn.length, curS + LANE_STEP_CAP_METRES),
+                    pose,
+                  );
+                }
+                if (Math.abs(wrapAngle(pose.angle - agent.rotation)) > 1e-3) {
+                  const alignHeading = stepHeading(agent.rotation, pose.angle, true);
+                  if (
+                    tryRotateWalkerInPlace(
+                      agent,
+                      alignHeading,
+                      cNode,
+                      liveRoadMask,
+                      nextLaneConn,
+                      nearExit ? -1 : nextLaneConn.edgeId,
+                    )
+                  ) {
+                    if (Math.abs(wrapAngle(pose.angle - alignHeading)) <= 1e-3) {
+                      slotConnHeld[id] = 0;
+                      slotConnHeldMask[id] = 0;
+                    }
+                    continue;
+                  }
+                }
+                if (
+                  !rerouteWalkerFromUnsafeConn(
+                    agent,
+                    krConn,
+                    slotDId[id]!,
+                    cNode,
+                    cId,
+                    targetDId,
+                    curS,
+                    liveRoadMask,
+                  )
+                ) {
+                  holdWalkerInUnsafeConn(
+                    agent,
+                    cNode,
+                    liveRoadMask,
+                    fromLaneConn,
+                    nextLaneConn,
+                    resumeMask,
+                  );
+                }
+                continue;
+              }
+              if (
+                resumeMask !== 0 &&
+                !isConnCrosswalkWindowOpen(
+                  id,
+                  cNode,
+                  cId,
+                  curS,
+                  agent.speed,
+                  cw,
+                  resumeMask,
+                  curS + dims.halfLength,
+                )
+              ) {
+                agent.targetSpeed = 0;
+                agent.speed = 0;
+                slotWaitTicks[id] = 0;
+                continue;
+              }
+              if (
+                resumeMask !== 0 &&
+                !canResumeHeldWalkerConn(agent, cNode, cId, targetDId, targetS)
+              ) {
+                agent.targetSpeed = 0;
+                agent.speed = 0;
+                slotWaitTicks[id] = Math.min(60000, slotWaitTicks[id]! + 1);
+                continue;
+              }
+              slotConnHeld[id] = 0;
+              slotConnHeldMask[id] = 0;
+              activeCrosswalkAxisMask[cNode] =
+                activeCrosswalkAxisMask[cNode]! | liveRoadMask | cw.mask | resumeMask;
+            } else {
+              const upcomingCarriageway =
+                remainingPlannedMask !== 0 &&
+                curS < (slotConnTouchedRoad[id] === 0 ? cw.clearDistance : cw.lastBoxHitS);
+              if (
+                upcomingCarriageway &&
+                !isConnCrosswalkWindowOpen(
+                  id,
+                  cNode,
+                  cId,
+                  curS,
+                  agent.speed,
+                  cw,
+                  liveRoadMask === 0 ? cw.mask : remainingPlannedMask,
+                  curS + dims.halfLength,
+                )
+              ) {
+                if (isUnprotectableTwoPhaseCrosswalk(remainingPlannedMask)) {
+                  const krConn = routing.forKind(agent.kind);
+                  if (
+                    !rerouteWalkerFromUnsafeConn(
+                      agent,
+                      krConn,
+                      slotDId[id]!,
+                      cNode,
+                      cId,
+                      targetDId,
+                      curS,
+                      liveRoadMask,
+                    )
+                  ) {
+                    holdWalkerInUnsafeConn(
+                      agent,
+                      cNode,
+                      liveRoadMask,
+                      krConn.lanes[slotDId[id]!]!,
+                      krConn.lanes[targetDId]!,
+                      remainingPlannedMask,
+                    );
+                  }
+                  continue;
+                }
+                slotConnHeld[id] = 1;
+                slotConnHeldMask[id] = remainingPlannedMask;
+                agent.targetSpeed = 0;
+                agent.speed = 0;
+                slotWaitTicks[id] = 0;
+                continue;
+              }
+            }
+          } else if (slotConnHeld[id] === 1) {
+            slotConnHeld[id] = 0;
+            slotConnHeldMask[id] = 0;
+          }
+        }
+        const briskJunctionCross =
+          walker &&
+          cNode >= 0 &&
+          (conn.length > 5.0 || isCrosswalkConnector(agent.kind, cId, cNode));
+        let wantSpeed = briskJunctionCross
+          ? Math.max(briskCrossSpeedFor(conn), slotCrossSpeed[id]!)
+          : Math.min(cruise, conn.minVCap);
 
         const look = Math.max(6, conn.length - curS + 4);
-        const cNode = slotConnNode[id]!;
         if (cNode >= 0) {
           for (let o = connNodeHead[cNode]!; o !== -1; o = connNodeNext[o]!) {
             if (o === id || !agents[o]!.active || slotMode[o] !== MODE_CONN) continue;
@@ -1361,19 +4728,225 @@ export function createLifeSimulation(
           0,
           7,
         );
-        const budget = Math.min(0.233, agent.speed * dt);
+        const budget = Math.min(LANE_STEP_CAP_METRES, agent.speed * dt);
         if (budget <= 1e-5) {
           slotWaitTicks[id] = waitAtCrossing ? 0 : Math.min(60000, slotWaitTicks[id]! + 1);
           continue;
         }
 
         const nextS = curS + budget;
+        const nextLane = routing.forKind(agent.kind).lanes[targetDId]!;
         if (nextS < conn.length) {
           samplePieceChain(conn.pieces, nextS, pose);
           const heading = stepHeading(agent.rotation, pose.angle, walker);
+          const nextDeck = resolveConnectorExpectedDeck(
+            conn.fromEdgeId,
+            conn.toEdgeId,
+            conn.length > 0 ? nextS / conn.length : 0,
+          );
+          const curRoadMask = slotConnOnRoad[id]!;
+          const nextMask =
+            walker && cNode >= 0 && (curRoadMask === 0 || Boolean(signalPhase && signalNode[cNode]))
+              ? walkerPoseCarriagewayMask(
+                  agent.kind,
+                  pose.x,
+                  pose.z,
+                  heading,
+                  nextDeck.expectedRoadY,
+                  nextDeck.expectedLayer,
+                  cNode,
+                )
+              : 0;
+          const addedMask = nextMask & ~curRoadMask;
+          if (walker && cNode >= 0 && addedMask !== 0 && signalPhase && signalNode[cNode]) {
+            const cw = crosswalkProfile(agent.kind, cId, cNode);
+            const entryMask = curRoadMask === 0 ? addedMask | cw.mask : addedMask;
+            if (
+              !isConnCrosswalkWindowOpen(
+                id,
+                cNode,
+                cId,
+                curS,
+                agent.speed,
+                cw,
+                entryMask,
+                Math.min(conn.length, nextS + dims.halfLength),
+              )
+            ) {
+              if (isUnprotectableTwoPhaseCrosswalk(entryMask)) {
+                if (Math.abs(wrapAngle(pose.angle - heading)) > 1e-3) {
+                  const alignedMask = walkerPoseCarriagewayMask(
+                    agent.kind,
+                    pose.x,
+                    pose.z,
+                    pose.angle,
+                    nextDeck.expectedRoadY,
+                    nextDeck.expectedLayer,
+                    cNode,
+                  );
+                  const alignedEntryMask =
+                    curRoadMask === 0
+                      ? (alignedMask & ~curRoadMask) | cw.mask
+                      : alignedMask & ~curRoadMask;
+                  if (
+                    !isUnprotectableTwoPhaseCrosswalk(alignedEntryMask) &&
+                    tryRotateWalkerInPlace(
+                      agent,
+                      heading,
+                      cNode,
+                      curRoadMask,
+                      nextLane,
+                      nextLane.edgeId,
+                    )
+                  ) {
+                    continue;
+                  }
+                }
+                const krConn = routing.forKind(agent.kind);
+                if (
+                  !rerouteWalkerFromUnsafeConn(
+                    agent,
+                    krConn,
+                    slotDId[id]!,
+                    cNode,
+                    cId,
+                    targetDId,
+                    curS,
+                    curRoadMask,
+                  )
+                ) {
+                  holdWalkerInUnsafeConn(
+                    agent,
+                    cNode,
+                    curRoadMask,
+                    krConn.lanes[slotDId[id]!]!,
+                    nextLane,
+                    entryMask,
+                  );
+                }
+                continue;
+              }
+              slotConnHeld[id] = 1;
+              slotConnHeldMask[id] = entryMask;
+              agent.targetSpeed = 0;
+              agent.speed = 0;
+              slotWaitTicks[id] = 0;
+              continue;
+            }
+          }
           if (
-            safeAt(pose.x, pose.z, heading, agent.kind) &&
-            roomAt(agent, agent.kind, pose.x, pose.z, heading)
+            walker &&
+            signalPhase &&
+            !areWalkerLaneSignalEndpointsAllowed(
+              agent,
+              nextLane.fromNode,
+              nextLane.toNode,
+              pose.x,
+              pose.z,
+              heading,
+              nextDeck.expectedRoadY,
+              nextDeck.expectedLayer,
+              cNode,
+              nextLane.edgeId,
+              cNode >= 0 && signalNode[cNode] ? curRoadMask : 0,
+            )
+          ) {
+            if (
+              hasUnprotectableEndpointSignalMask(
+                agent,
+                nextLane.fromNode,
+                nextLane.toNode,
+                pose.x,
+                pose.z,
+                heading,
+                nextDeck.expectedRoadY,
+                nextDeck.expectedLayer,
+                cNode,
+                nextLane.edgeId,
+              )
+            ) {
+              if (
+                Math.abs(wrapAngle(pose.angle - heading)) > 1e-3 &&
+                !hasUnprotectableEndpointSignalMask(
+                  agent,
+                  nextLane.fromNode,
+                  nextLane.toNode,
+                  pose.x,
+                  pose.z,
+                  pose.angle,
+                  nextDeck.expectedRoadY,
+                  nextDeck.expectedLayer,
+                  cNode,
+                  nextLane.edgeId,
+                ) &&
+                tryRotateWalkerInPlace(
+                  agent,
+                  heading,
+                  cNode,
+                  curRoadMask,
+                  nextLane,
+                  nextLane.edgeId,
+                )
+              ) {
+                continue;
+              }
+              const krConn = routing.forKind(agent.kind);
+              if (
+                !rerouteWalkerFromUnsafeConn(
+                  agent,
+                  krConn,
+                  slotDId[id]!,
+                  cNode,
+                  cId,
+                  targetDId,
+                  curS,
+                  curRoadMask,
+                )
+              ) {
+                holdWalkerInUnsafeConn(
+                  agent,
+                  cNode,
+                  curRoadMask,
+                  krConn.lanes[slotDId[id]!]!,
+                  nextLane,
+                  null,
+                );
+              }
+              continue;
+            }
+            agent.targetSpeed = 0;
+            agent.speed = 0;
+            slotWaitTicks[id] = 0;
+            continue;
+          }
+          const surf = resolveAgentSurface(
+            agent.kind,
+            MODE_CONN,
+            slotDId[id]!,
+            nextS,
+            pose.x,
+            pose.z,
+            cId,
+            targetDId,
+          );
+          if (
+            isElevatedConnectorIntervalSupported(
+              agent.kind,
+              conn,
+              curS,
+              nextS,
+              agent.rotation,
+              heading,
+            ) &&
+            safeAt(
+              pose.x,
+              pose.z,
+              heading,
+              agent.kind,
+              surf.deckY,
+              walker ? surf.agentY : undefined,
+            ) &&
+            roomAt(agent, agent.kind, pose.x, pose.z, heading, 0.12, false, surf.agentY)
           ) {
             commitAgentPose(
               agent,
@@ -1386,7 +4959,28 @@ export function createLifeSimulation(
               cId,
               targetDId,
               targetS,
+              surf.agentY,
             );
+            slotConnOnRoad[id] = nextMask;
+            if (nextMask !== 0) {
+              slotConnTouchedRoad[id] = 1;
+              if (cNode >= 0) {
+                activeCrosswalkAxisMask[cNode] = activeCrosswalkAxisMask[cNode]! | nextMask;
+              }
+            }
+            if (walker && (slotPostCrossNode[id]! >= 0 || extraPostCrossNodes.has(id))) {
+              refreshPostCrosswalkOccupancy(agent);
+            }
+            if (walker) {
+              recordWalkerLaneSignalOccupancy(
+                agent,
+                nextLane.fromNode,
+                nextLane.toNode,
+                cNode,
+                nextLane.edgeId,
+                false,
+              );
+            }
             slotWaitTicks[id] = 0;
           } else {
             agent.speed = Math.max(0, agent.speed - 9 * dt);
@@ -1394,35 +4988,219 @@ export function createLifeSimulation(
           }
         } else {
           const residual = nextS - conn.length;
-          const kr = routing.forKind(agent.kind);
-          const nextLane = kr.lanes[targetDId]!;
           const landedS = Math.min(nextLane.length, targetS + residual);
           samplePieceChain(nextLane.pieces, landedS, pose);
-          const heading = stepHeading(agent.rotation, pose.angle, walker);
+          const rawHeading = stepHeading(agent.rotation, pose.angle, walker);
+          const curRoadMask = walker && cNode >= 0 ? slotConnOnRoad[id]! : 0;
+          const alreadyCrossedConnAxis = cNode >= 0 && signalNode[cNode] ? curRoadMask : 0;
+          const cwExit =
+            walker && cNode >= 0 && signalPhase && signalNode[cNode]
+              ? crosswalkProfile(agent.kind, cId, cNode)
+              : { mask: 0, clearDistance: 0, lastBoxHitS: 0 };
+          let landing = resolveConnectorLandingPose(
+            agent,
+            nextLane,
+            targetDId,
+            targetS,
+            landedS,
+            rawHeading,
+            pose,
+            signalPhase,
+            Math.max(0, conn.length - curS),
+            walker && signalPhase
+              ? (candX, candZ, candHeading, candRoadY, candLayer) => {
+                  const ev = evaluateWalkerConnExitSignal(
+                    agent,
+                    cNode,
+                    cId,
+                    curS,
+                    curRoadMask,
+                    cwExit,
+                    conn.length,
+                    nextLane,
+                    candX,
+                    candZ,
+                    candHeading,
+                    candRoadY,
+                    candLayer,
+                    alreadyCrossedConnAxis,
+                  );
+                  return ev.cNodeOpen && ev.endpointsAllowed;
+                }
+              : undefined,
+          );
+          if (!landing) {
+            agent.speed = Math.max(0, agent.speed - 9 * dt);
+            slotWaitTicks[id] = waitAtCrossing ? 0 : Math.min(60000, slotWaitTicks[id]! + 1);
+            continue;
+          }
+          if (walker && signalPhase) {
+            let sig = evaluateWalkerConnExitSignal(
+              agent,
+              cNode,
+              cId,
+              curS,
+              curRoadMask,
+              cwExit,
+              conn.length,
+              nextLane,
+              pose.x,
+              pose.z,
+              landing.heading,
+              landing.landRoadY,
+              landing.landLayer,
+              alreadyCrossedConnAxis,
+            );
+            if (
+              (!sig.cNodeOpen || !sig.endpointsAllowed) &&
+              landing.clampedLandedS > targetS + 1e-4
+            ) {
+              samplePieceChain(nextLane.pieces, targetS, pose);
+              const exactRawHeading = stepHeading(agent.rotation, pose.angle, walker);
+              const exactLanding = resolveConnectorLandingPose(
+                agent,
+                nextLane,
+                targetDId,
+                targetS,
+                targetS,
+                exactRawHeading,
+                pose,
+                signalPhase,
+                Math.max(0, conn.length - curS),
+              );
+              if (!exactLanding) {
+                agent.speed = Math.max(0, agent.speed - 9 * dt);
+                slotWaitTicks[id] = waitAtCrossing ? 0 : Math.min(60000, slotWaitTicks[id]! + 1);
+                continue;
+              }
+              landing = { ...exactLanding, clampedAtSignalStop: true };
+              sig = evaluateWalkerConnExitSignal(
+                agent,
+                cNode,
+                cId,
+                curS,
+                curRoadMask,
+                cwExit,
+                conn.length,
+                nextLane,
+                pose.x,
+                pose.z,
+                landing.heading,
+                landing.landRoadY,
+                landing.landLayer,
+                alreadyCrossedConnAxis,
+              );
+            }
+            if (!sig.cNodeOpen || !sig.endpointsAllowed) {
+              const endpointUnprotectable =
+                !sig.endpointsAllowed &&
+                hasUnprotectableEndpointSignalMask(
+                  agent,
+                  nextLane.fromNode,
+                  nextLane.toNode,
+                  pose.x,
+                  pose.z,
+                  landing.heading,
+                  landing.landRoadY,
+                  landing.landLayer,
+                  cNode,
+                );
+              if (sig.cNodeUnprotectable || endpointUnprotectable) {
+                if (Math.abs(wrapAngle(pose.angle - landing.heading)) > 1e-3) {
+                  const alignedSig = evaluateWalkerConnExitSignal(
+                    agent,
+                    cNode,
+                    cId,
+                    curS,
+                    curRoadMask,
+                    cwExit,
+                    conn.length,
+                    nextLane,
+                    pose.x,
+                    pose.z,
+                    pose.angle,
+                    landing.landRoadY,
+                    landing.landLayer,
+                    alreadyCrossedConnAxis,
+                  );
+                  const alignedEndpointUnprotectable = hasUnprotectableEndpointSignalMask(
+                    agent,
+                    nextLane.fromNode,
+                    nextLane.toNode,
+                    pose.x,
+                    pose.z,
+                    pose.angle,
+                    landing.landRoadY,
+                    landing.landLayer,
+                    cNode,
+                  );
+                  if (
+                    !alignedSig.cNodeUnprotectable &&
+                    !alignedEndpointUnprotectable &&
+                    tryRotateWalkerInPlace(agent, landing.heading, cNode, curRoadMask, nextLane, -1)
+                  ) {
+                    continue;
+                  }
+                }
+                const krConn = routing.forKind(agent.kind);
+                if (
+                  !rerouteWalkerFromUnsafeConn(
+                    agent,
+                    krConn,
+                    slotDId[id]!,
+                    cNode,
+                    cId,
+                    targetDId,
+                    curS,
+                    curRoadMask,
+                  )
+                ) {
+                  holdWalkerInUnsafeConn(
+                    agent,
+                    cNode,
+                    curRoadMask,
+                    krConn.lanes[slotDId[id]!]!,
+                    nextLane,
+                    sig.cNodeUnprotectable || !sig.cNodeOpen ? sig.entryMask : null,
+                  );
+                }
+                continue;
+              }
+              if (!sig.cNodeOpen) {
+                slotConnHeld[id] = 1;
+                slotConnHeldMask[id] = sig.entryMask;
+              }
+              agent.targetSpeed = 0;
+              agent.speed = 0;
+              slotWaitTicks[id] = 0;
+              continue;
+            }
+          }
+          const landedAdvance = Math.max(0, landing.clampedLandedS - targetS);
+          const connRem = Math.max(0, conn.length - curS);
+          const handoffHeading =
+            connRem + landedAdvance > 1e-6
+              ? wrapAngle(
+                  agent.rotation +
+                    wrapAngle(landing.heading - agent.rotation) *
+                      (connRem / (connRem + landedAdvance)),
+                )
+              : landing.heading;
           if (
-            safeAt(pose.x, pose.z, heading, agent.kind) &&
-            roomAt(agent, agent.kind, pose.x, pose.z, heading)
+            !isElevatedConnectorIntervalSupported(
+              agent.kind,
+              conn,
+              curS,
+              conn.length,
+              agent.rotation,
+              handoffHeading,
+            )
           ) {
-            const prevEdge = slotDId[id]! >> 1;
-            const nextEdge = targetDId >> 1;
-            if (nextEdge !== prevEdge) {
-              agent.transitions++;
-              diagnostics.edgeTransitions!++;
-            }
-            slotConnNode[id] = -1;
-            slotConnId[id] = -1;
-            slotWaitTicks[id] = 0;
-            if (nextLane.isPerimeterExit && landedS >= nextLane.exitS) {
-              agent.ending = true;
-              slotPlannedLink[id] = -1;
-              commitAgentPose(agent, MODE_EXIT_FADE, targetDId, landedS, pose.x, pose.z, heading);
-            } else {
-              slotPlannedLink[id] = nextLane.isPerimeterExit
-                ? -1
-                : chooseLinkIndex(agent, targetDId);
-              commitAgentPose(agent, MODE_LANE, targetDId, landedS, pose.x, pose.z, heading);
-            }
-          } else {
+            agent.speed = Math.max(0, agent.speed - 9 * dt);
+            slotWaitTicks[id] = waitAtCrossing ? 0 : Math.min(60000, slotWaitTicks[id]! + 1);
+            continue;
+          }
+          if (!tryLandFromConnector(agent, cNode, nextLane, targetDId, landing, pose)) {
             agent.speed = Math.max(0, agent.speed - 9 * dt);
             slotWaitTicks[id] = waitAtCrossing ? 0 : Math.min(60000, slotWaitTicks[id]! + 1);
           }
@@ -1440,7 +5218,18 @@ export function createLifeSimulation(
       let linkIdx = slotPlannedLink[id]!;
       if (!lane.isPerimeterExit && (linkIdx < 0 || linkIdx >= list.length)) {
         linkIdx = list.length > 0 ? chooseLinkIndex(agent, dId) : -1;
-        slotPlannedLink[id] = linkIdx;
+        setPlannedLink(agent, dId, linkIdx);
+      } else if (
+        !lane.isPerimeterExit &&
+        walker &&
+        !includeEstimatedSidewalks &&
+        linkIdx >= 0 &&
+        linkIdx < list.length &&
+        !isWalkerTransitionSupported(agent.kind, list[linkIdx]!)
+      ) {
+        clearCommittedJunction(agent);
+        linkIdx = chooseLinkIndex(agent, dId);
+        setPlannedLink(agent, dId, linkIdx);
       }
 
       const initialLink = !lane.isPerimeterExit && linkIdx >= 0 ? list[linkIdx]! : null;
@@ -1458,30 +5247,182 @@ export function createLifeSimulation(
         continue;
       }
 
+      const dryFallback = needsDryCrosswalkFallback(
+        agent.kind,
+        lane,
+        list,
+        walker,
+        dims.halfLength,
+      );
+      const initialStopS = initialLink
+        ? Math.max(0.1, Math.min(lane.stopLineS, initialLink.fromS) - dims.halfLength - 0.25)
+        : 0;
+      const initialInfeasibleCrosswalk =
+        curS >= initialStopS - 3.0 &&
+        isInfeasibleSignalCrosswalk(agent.kind, initialStopS, lane.toNode, initialLink, walker);
       if (
         !committed &&
-        !lane.isPerimeterExit &&
-        linkIdx >= 0 &&
-        slotWaitTicks[id]! >= 30 &&
-        list.length > 1
+        initialLink &&
+        list.length > 1 &&
+        (initialInfeasibleCrosswalk ||
+          (!isHeldBySignal(
+            agent.kind,
+            dId,
+            curS,
+            initialStopS,
+            lane.toNode,
+            initialLink,
+            walker,
+            agent.speed,
+            dryFallback,
+          ) &&
+            slotWaitTicks[id]! >= 30))
       ) {
+        let switched = false;
+        let fallbackFeasibleIdx = -1;
         for (let alt = 1; alt < list.length; alt++) {
           const candIdx = (linkIdx + alt) % list.length;
-          if (canEnterJunction(agent, lane.toNode, list[candIdx]!)) {
+          const candLink = list[candIdx]!;
+          if (
+            walker &&
+            !includeEstimatedSidewalks &&
+            !isWalkerTransitionSupported(agent.kind, candLink)
+          ) {
+            continue;
+          }
+          const candStopS = Math.max(
+            0.1,
+            Math.min(lane.stopLineS, candLink.fromS) - dims.halfLength - 0.25,
+          );
+          if (
+            fallbackFeasibleIdx < 0 &&
+            initialInfeasibleCrosswalk &&
+            curS <= candStopS + 0.5 &&
+            !isInfeasibleSignalCrosswalk(agent.kind, candStopS, lane.toNode, candLink, walker)
+          ) {
+            fallbackFeasibleIdx = candIdx;
+          }
+          if (
+            isHeldBySignal(
+              agent.kind,
+              dId,
+              curS,
+              candStopS,
+              lane.toNode,
+              candLink,
+              walker,
+              agent.speed,
+              dryFallback,
+            )
+          ) {
+            agent.blockedAltTargetEdge = candLink.toDId >> 1;
+            diagnostics.altLinkSignalBlocks!++;
+            continue;
+          }
+          if (canEnterJunction(agent, lane.toNode, candLink)) {
             linkIdx = candIdx;
-            slotPlannedLink[id] = candIdx;
+            setPlannedLink(agent, dId, candIdx);
+            diagnostics.altLinkSwitches!++;
+            switched = true;
             break;
           }
+        }
+        if (!switched && fallbackFeasibleIdx >= 0) {
+          linkIdx = fallbackFeasibleIdx;
+          setPlannedLink(agent, dId, fallbackFeasibleIdx);
+          diagnostics.altLinkSwitches!++;
         }
       }
 
       const activeLink = !lane.isPerimeterExit && linkIdx >= 0 ? list[linkIdx]! : null;
+      const stopS = Math.max(
+        0.1,
+        Math.min(lane.stopLineS, activeLink ? activeLink.fromS : lane.stopLineS) -
+          dims.halfLength -
+          0.25,
+      );
       committed =
         activeLink !== null &&
         isControlledNode(lane.toNode) &&
         slotConnNode[id] === lane.toNode &&
         slotConnId[id] === activeLink.connectorId;
-      const minBackS = lane.length < 16 ? 0.2 : Math.max(0.2, lane.trimStart);
+      if (
+        committed &&
+        walker &&
+        signalPhase &&
+        signalNode[lane.toNode] &&
+        activeLink &&
+        isCrosswalkConnector(agent.kind, activeLink.connectorId, lane.toNode)
+      ) {
+        const cw = crosswalkProfile(agent.kind, activeLink.connectorId, lane.toNode);
+        const remMask = cw.mask & ~walkerOnCarriagewayMask(agent, lane.toNode);
+        if (remMask !== 0) {
+          const tInHalf = ((clock % 12) + 12) % 12;
+          const walkAspect = (remMask & 1) !== 0 ? signalPhase.ew : signalPhase.ns;
+          const conn = routing.connectors[activeLink.connectorId];
+          const effApproach = Math.max(
+            dryFallback ? Math.max(walkerLaneCruise, 1.15) : walkerLaneCruise,
+            slotApproachSpeed[id]!,
+          );
+          const effCross = conn
+            ? Math.max(
+                dryFallback
+                  ? computeBriskCrossSpeed(conn.minVCap, 1.15, false, 1)
+                  : briskCrossSpeedFor(conn),
+                slotCrossSpeed[id]!,
+              )
+            : 0;
+          const lockedCutoff = conn
+            ? computeCrosswalkCutoffForSpeeds(
+                cw.clearDistance,
+                Math.max(0, activeLink.fromS - curS),
+                agent.speed,
+                effApproach,
+                effCross,
+              )
+            : -1;
+          const stillCleared =
+            conn !== undefined &&
+            !isUnprotectableTwoPhaseCrosswalk(remMask) &&
+            walkAspect === "green" &&
+            tInHalf < lockedCutoff + 0.05;
+          if (!stillCleared) {
+            clearCommittedJunction(agent);
+            committed = false;
+          }
+        }
+      }
+      if (
+        committed &&
+        !walker &&
+        signalPhase &&
+        signalNode[lane.toNode] &&
+        activeLink &&
+        isHeldBySignal(
+          agent.kind,
+          dId,
+          curS,
+          stopS,
+          lane.toNode,
+          activeLink,
+          false,
+          agent.speed,
+          dryFallback,
+        )
+      ) {
+        const ax = signalAxis[dId]!;
+        const crosswalkBlocked = (activeCrosswalkAxisMask[lane.toNode]! & (ax | 4)) !== 0;
+        if (
+          crosswalkBlocked ||
+          curS <= stopS + 0.25 ||
+          agent.speed < 1.5 ||
+          slotWaitTicks[id]! > 0
+        ) {
+          clearCommittedJunction(agent);
+          committed = false;
+        }
+      }
+      const minBackS = laneReverseYieldMinS(lane, routing.physicalDeg, dims.halfLength);
       if (!committed && slotYieldTicks[id]! > 0) {
         slotYieldTicks[id] = slotYieldTicks[id]! - 1;
         agent.targetSpeed = 0;
@@ -1489,11 +5430,90 @@ export function createLifeSimulation(
         const backS = Math.max(minBackS, curS - 0.06);
         if (backS < curS - 1e-4) {
           samplePieceChain(lane.pieces, backS, pose);
+          const backEdgeIdx = dId >> 1;
+          const backRoadY = roadRenderYByEdge[backEdgeIdx] ?? 0.02;
+          const backLayer = roadLayerByEdge[backEdgeIdx] ?? 0;
+          const reverseSignalAllowed =
+            !walker ||
+            !signalPhase ||
+            ((!signalNode[lane.fromNode] ||
+              isWalkerSignalAxisStepAllowed(
+                agent,
+                lane.fromNode,
+                pose.x,
+                pose.z,
+                agent.rotation,
+                backRoadY,
+                backLayer,
+              )) &&
+              (!signalNode[lane.toNode] ||
+                lane.toNode === lane.fromNode ||
+                isWalkerSignalAxisStepAllowed(
+                  agent,
+                  lane.toNode,
+                  pose.x,
+                  pose.z,
+                  agent.rotation,
+                  backRoadY,
+                  backLayer,
+                )));
+          const surf = resolveAgentSurface(agent.kind, MODE_LANE, dId, backS, pose.x, pose.z);
           if (
-            safeAt(pose.x, pose.z, agent.rotation, agent.kind) &&
-            roomAt(agent, agent.kind, pose.x, pose.z, agent.rotation)
+            reverseSignalAllowed &&
+            isElevatedStepSupported(
+              agent.kind,
+              agent.x,
+              agent.z,
+              agent.rotation,
+              pose.x,
+              pose.z,
+              agent.rotation,
+              backRoadY,
+              backLayer,
+            ) &&
+            safeAt(
+              pose.x,
+              pose.z,
+              agent.rotation,
+              agent.kind,
+              surf.deckY,
+              walker ? surf.agentY : undefined,
+            ) &&
+            roomAt(agent, agent.kind, pose.x, pose.z, agent.rotation, 0.12, false, surf.agentY)
           ) {
-            commitAgentPose(agent, MODE_LANE, dId, backS, pose.x, pose.z, agent.rotation);
+            commitAgentPose(
+              agent,
+              MODE_LANE,
+              dId,
+              backS,
+              pose.x,
+              pose.z,
+              agent.rotation,
+              -1,
+              -1,
+              0,
+              surf.agentY,
+            );
+            if (walker && signalPhase) {
+              if (signalNode[lane.toNode]) {
+                const liveMask = walkerOnOwnNodeCarriagewayMask(agent, lane.toNode);
+                if (liveMask !== 0) {
+                  activeCrosswalkAxisMask[lane.toNode] =
+                    activeCrosswalkAxisMask[lane.toNode]! | liveMask;
+                }
+              }
+              if (slotPostCrossNode[id]! >= 0 || extraPostCrossNodes.has(id)) {
+                refreshPostCrosswalkOccupancy(agent);
+              }
+              if (signalNode[lane.fromNode] && lane.fromNode !== lane.toNode) {
+                const liveFromMask = walkerOnOwnNodeCarriagewayMask(agent, lane.fromNode);
+                if (liveFromMask !== 0) {
+                  addPostCrosswalkNode(id, lane.fromNode);
+                  activeCrosswalkAxisMask[lane.fromNode] =
+                    activeCrosswalkAxisMask[lane.fromNode]! | liveFromMask;
+                }
+              }
+            }
           }
         }
         continue;
@@ -1544,43 +5564,61 @@ export function createLifeSimulation(
 
       let waitingAtRed = false;
       let vStop = Infinity;
-      const ax = signalAxis[dId]!;
-      const stopS = Math.max(
-        0.1,
-        Math.min(lane.stopLineS, activeLink ? activeLink.fromS : lane.stopLineS) -
-          dims.halfLength -
-          0.25,
-      );
-      if (!committed && signalPhase && !walker && ax > 0) {
-        const aspect = ax === 1 ? signalPhase.ns : signalPhase.ew;
-        if (
-          curS <= stopS + 0.5 &&
-          (aspect === "red" || (aspect === "yellow" && stopS - curS > 3.0))
-        ) {
-          waitingAtRed = true;
-          vStop = Math.sqrt(2 * SERVICE_BRAKE * Math.max(0, stopS - curS));
-        }
+      if (
+        !committed &&
+        ((walker && clock > 40) /*MUTATION*/ ||
+        isHeldBySignal(
+          agent.kind,
+          dId,
+          curS,
+          stopS,
+          lane.toNode,
+          activeLink,
+          walker,
+          agent.speed,
+          dryFallback,
+        ))
+      ) {
+        waitingAtRed = true;
+        vStop = Math.sqrt(2 * SERVICE_BRAKE * Math.max(0, stopS - curS));
       }
 
       const controlledTarget = activeLink !== null && isControlledNode(lane.toNode);
+      const downstreamSignalHold =
+        !walker &&
+        activeLink !== null &&
+        !isDownstreamSignalEntryClear(agent.kind, dId, activeLink);
       const commitS = activeLink
         ? Math.max(0.1, activeLink.fromS - dims.halfLength - 0.25)
         : limitS;
-      const nodeWaiter = controlledTarget ? nodeBestWaiter[lane.toNode]! : -1;
+      const yieldS = Math.max(0.1, limitS - 0.05);
       let mustYield = false;
       if (!committed && !waitingAtRed && controlledTarget && activeLink) {
         if (
           curS >= commitS - 3.0 &&
           (!canEnterJunction(agent, lane.toNode, activeLink) ||
-            (nodeWaiter >= 0 && nodeWaiter !== id))
+            yieldsToNodeWaiter(agent, lane.toNode, activeLink))
         ) {
           mustYield = true;
           const vY = Math.sqrt(2 * SERVICE_BRAKE * Math.max(0, commitS - curS));
           if (vY < vStop) vStop = vY;
         }
+      } else if (!committed && !waitingAtRed && !controlledTarget && downstreamSignalHold) {
+        if (curS >= yieldS - 3.0) {
+          const vY = Math.sqrt(2 * SERVICE_BRAKE * Math.max(0, yieldS - curS));
+          if (vY < vStop) vStop = vY;
+        }
       }
 
-      const targetSpeed = Math.min(cruise, vCurve, vFollow, vStop);
+      const laneCruise =
+        !waitAtCrossing && walker
+          ? committed
+            ? Math.max(cruise, slotApproachSpeed[id]!)
+            : dryFallback && curS >= stopS - 3.0
+              ? Math.max(cruise, 1.15)
+              : cruise
+          : cruise;
+      const targetSpeed = Math.min(laneCruise, vCurve, vFollow, vStop);
       agent.targetSpeed = targetSpeed;
       agent.speed = clamp(
         agent.speed + clamp(targetSpeed - agent.speed, -SERVICE_BRAKE * dt, ACCEL_RATE * dt),
@@ -1588,9 +5626,9 @@ export function createLifeSimulation(
         7,
       );
 
-      let budget = Math.min(0.233, agent.speed * dt);
-      if (waitingAtRed && ax > 0) {
-        if (curS + budget >= stopS && curS <= stopS + 0.5) {
+      let budget = Math.min(LANE_STEP_CAP_METRES, agent.speed * dt);
+      if (waitingAtRed) {
+        if (curS + budget >= stopS) {
           budget = Math.max(0, stopS - curS);
           agent.speed = 0;
         }
@@ -1600,50 +5638,262 @@ export function createLifeSimulation(
           budget = Math.max(0, commitS - curS);
           agent.speed = 0;
         }
+      } else if (!committed && !waitingAtRed && !controlledTarget && downstreamSignalHold) {
+        if (curS + budget >= yieldS && curS <= yieldS + 0.5) {
+          budget = Math.max(0, yieldS - curS);
+          agent.speed = 0;
+        }
       }
 
       if (budget <= 1e-5) {
-        noteLaneWait(agent, curS, minBackS, waitingAtRed || waitAtCrossing, false);
+        noteLaneWait(
+          agent,
+          curS,
+          minBackS,
+          waitingAtRed || waitAtCrossing || downstreamSignalHold,
+          false,
+        );
         continue;
       }
 
+      const laneEdgeIdx = dId >> 1;
+      const laneRoadY = roadRenderYByEdge[laneEdgeIdx] ?? 0.02;
+      const laneLayer = roadLayerByEdge[laneEdgeIdx] ?? 0;
       const nextS = curS + budget;
       if (nextS < limitS) {
+        const canWalkerAdvanceLaneStep = (
+          candX: number,
+          candZ: number,
+          candHeading: number,
+        ): boolean => {
+          if (!walker || !signalPhase) return true;
+          if (signalNode[lane.toNode]) {
+            if (activeLink) {
+              const curRoadMask = walkerOnCarriagewayMask(agent, lane.toNode);
+              const nextMask = walkerPoseCarriagewayMask(
+                agent.kind,
+                candX,
+                candZ,
+                candHeading,
+                laneRoadY,
+                laneLayer,
+                lane.toNode,
+              );
+              const addedMask = nextMask & ~curRoadMask;
+              if (addedMask !== 0) {
+                const cw = crosswalkProfile(agent.kind, activeLink.connectorId, lane.toNode);
+                const checkMask = curRoadMask === 0 ? addedMask | cw.mask : addedMask;
+                if (
+                  !isConnCrosswalkWindowOpen(
+                    id,
+                    lane.toNode,
+                    activeLink.connectorId,
+                    0,
+                    agent.speed,
+                    cw,
+                    checkMask,
+                    Math.max(dims.halfLength, cw.clearDistance),
+                  )
+                ) {
+                  return false;
+                }
+              }
+            } else if (
+              !isWalkerSignalAxisStepAllowed(
+                agent,
+                lane.toNode,
+                candX,
+                candZ,
+                candHeading,
+                laneRoadY,
+                laneLayer,
+              )
+            ) {
+              return false;
+            }
+          }
+          if (
+            signalNode[lane.fromNode] &&
+            lane.fromNode !== lane.toNode &&
+            !isWalkerSignalAxisStepAllowed(
+              agent,
+              lane.fromNode,
+              candX,
+              candZ,
+              candHeading,
+              laneRoadY,
+              laneLayer,
+            )
+          ) {
+            return false;
+          }
+          return true;
+        };
+        let pendingCommit = false;
         if (!committed && controlledTarget && activeLink && nextS > commitS) {
           const allowCross =
             !waitingAtRed &&
             canEnterJunction(agent, lane.toNode, activeLink) &&
-            (nodeWaiter < 0 || nodeWaiter === id);
+            !yieldsToNodeWaiter(agent, lane.toNode, activeLink);
           if (allowCross) {
-            slotConnNode[id] = lane.toNode;
-            slotConnId[id] = activeLink.connectorId;
-            connNodeNext[id] = connNodeHead[lane.toNode]!;
-            connNodeHead[lane.toNode] = id;
-            committed = true;
+            pendingCommit = true;
           } else {
+            let blockedBySignalStep = false;
             if (commitS > curS + 1e-4) {
               samplePieceChain(lane.pieces, commitS, pose);
               const heading = stepHeading(agent.rotation, pose.angle, walker);
+              const surf = resolveAgentSurface(agent.kind, MODE_LANE, dId, commitS, pose.x, pose.z);
+              const laneStepSignalAllowed = canWalkerAdvanceLaneStep(pose.x, pose.z, heading);
+              blockedBySignalStep = !laneStepSignalAllowed;
               if (
-                safeAt(pose.x, pose.z, heading, agent.kind) &&
-                roomAt(agent, agent.kind, pose.x, pose.z, heading)
+                laneStepSignalAllowed &&
+                isElevatedLaneIntervalSupported(
+                  agent.kind,
+                  lane,
+                  curS,
+                  commitS,
+                  agent.rotation,
+                  heading,
+                  laneRoadY,
+                  laneLayer,
+                ) &&
+                safeAt(
+                  pose.x,
+                  pose.z,
+                  heading,
+                  agent.kind,
+                  surf.deckY,
+                  walker ? surf.agentY : undefined,
+                ) &&
+                roomAt(agent, agent.kind, pose.x, pose.z, heading, 0.12, false, surf.agentY)
               ) {
-                commitAgentPose(agent, MODE_LANE, dId, commitS, pose.x, pose.z, heading);
+                commitAgentPose(
+                  agent,
+                  MODE_LANE,
+                  dId,
+                  commitS,
+                  pose.x,
+                  pose.z,
+                  heading,
+                  -1,
+                  -1,
+                  0,
+                  surf.agentY,
+                );
+                if (walker && (slotPostCrossNode[id]! >= 0 || extraPostCrossNodes.has(id))) {
+                  refreshPostCrosswalkOccupancy(agent);
+                }
+                if (walker && !activeLink) {
+                  recordWalkerLaneSignalOccupancy(agent, lane.fromNode, lane.toNode);
+                } else {
+                  if (walker && signalNode[lane.toNode]) {
+                    const liveMask = walkerOnOwnNodeCarriagewayMask(agent, lane.toNode);
+                    if (liveMask !== 0) {
+                      activeCrosswalkAxisMask[lane.toNode] =
+                        activeCrosswalkAxisMask[lane.toNode]! | liveMask;
+                    }
+                  }
+                  if (walker && signalNode[lane.fromNode] && lane.fromNode !== lane.toNode) {
+                    const liveFromMask = walkerOnOwnNodeCarriagewayMask(agent, lane.fromNode);
+                    if (liveFromMask !== 0) {
+                      addPostCrosswalkNode(id, lane.fromNode);
+                      activeCrosswalkAxisMask[lane.fromNode] =
+                        activeCrosswalkAxisMask[lane.fromNode]! | liveFromMask;
+                    }
+                  }
+                }
               }
             }
             agent.speed = Math.max(0, agent.speed - 9 * dt);
-            noteLaneWait(agent, curS, minBackS, waitingAtRed || waitAtCrossing, false);
+            noteLaneWait(
+              agent,
+              curS,
+              minBackS,
+              waitingAtRed || waitAtCrossing || blockedBySignalStep,
+              false,
+            );
             continue;
           }
         }
         samplePieceChain(lane.pieces, nextS, pose);
         const heading = stepHeading(agent.rotation, pose.angle, walker);
+        if (!canWalkerAdvanceLaneStep(pose.x, pose.z, heading)) {
+          if (committed) {
+            clearCommittedJunction(agent);
+            committed = false;
+          }
+          agent.targetSpeed = 0;
+          agent.speed = 0;
+          noteLaneWait(agent, curS, minBackS, true, false);
+          continue;
+        }
+        const surf = resolveAgentSurface(agent.kind, MODE_LANE, dId, nextS, pose.x, pose.z);
         if (
-          safeAt(pose.x, pose.z, heading, agent.kind) &&
-          roomAt(agent, agent.kind, pose.x, pose.z, heading)
+          isElevatedLaneIntervalSupported(
+            agent.kind,
+            lane,
+            curS,
+            nextS,
+            agent.rotation,
+            heading,
+            laneRoadY,
+            laneLayer,
+          ) &&
+          safeAt(
+            pose.x,
+            pose.z,
+            heading,
+            agent.kind,
+            surf.deckY,
+            walker ? surf.agentY : undefined,
+          ) &&
+          roomAt(agent, agent.kind, pose.x, pose.z, heading, 0.12, false, surf.agentY)
         ) {
-          commitAgentPose(agent, MODE_LANE, dId, nextS, pose.x, pose.z, heading);
+          if (pendingCommit && activeLink) {
+            setCommittedJunction(agent, lane.toNode, activeLink.connectorId);
+            lockCrosswalkPace(id, agent.kind, lane.toNode, activeLink, walker, dryFallback);
+            committed = true;
+          }
+          commitAgentPose(
+            agent,
+            MODE_LANE,
+            dId,
+            nextS,
+            pose.x,
+            pose.z,
+            heading,
+            -1,
+            -1,
+            0,
+            surf.agentY,
+          );
           slotWaitTicks[id] = 0;
+          if (walker && (slotPostCrossNode[id]! >= 0 || extraPostCrossNodes.has(id))) {
+            refreshPostCrosswalkOccupancy(agent);
+          }
+          if (walker && !activeLink) {
+            recordWalkerLaneSignalOccupancy(agent, lane.fromNode, lane.toNode);
+          } else {
+            if (walker && signalNode[lane.toNode]) {
+              const liveMask = walkerOnOwnNodeCarriagewayMask(agent, lane.toNode);
+              if (liveMask !== 0) {
+                activeCrosswalkAxisMask[lane.toNode] =
+                  activeCrosswalkAxisMask[lane.toNode]! |
+                  liveMask |
+                  (committed && activeLink
+                    ? crosswalkProfile(agent.kind, activeLink.connectorId, lane.toNode).mask
+                    : 0);
+              }
+            }
+            if (walker && signalNode[lane.fromNode] && lane.fromNode !== lane.toNode) {
+              const liveFromMask = walkerOnOwnNodeCarriagewayMask(agent, lane.fromNode);
+              if (liveFromMask !== 0) {
+                addPostCrosswalkNode(id, lane.fromNode);
+                activeCrosswalkAxisMask[lane.fromNode] =
+                  activeCrosswalkAxisMask[lane.fromNode]! | liveFromMask;
+              }
+            }
+          }
         } else {
           agent.speed = Math.max(0, agent.speed - 9 * dt);
           noteLaneWait(agent, curS, minBackS, waitingAtRed || waitAtCrossing, true);
@@ -1656,13 +5906,75 @@ export function createLifeSimulation(
         samplePieceChain(lane.pieces, lane.exitS, pose);
         const heading = stepHeading(agent.rotation, pose.angle, walker);
         if (
-          safeAt(pose.x, pose.z, heading, agent.kind) &&
-          roomAt(agent, agent.kind, pose.x, pose.z, heading)
+          walker &&
+          signalPhase &&
+          !areWalkerLaneSignalEndpointsAllowed(
+            agent,
+            lane.fromNode,
+            lane.toNode,
+            pose.x,
+            pose.z,
+            heading,
+            laneRoadY,
+            laneLayer,
+          )
         ) {
-          commitAgentPose(agent, MODE_EXIT_FADE, dId, lane.exitS, pose.x, pose.z, heading);
+          agent.targetSpeed = 0;
+          agent.speed = 0;
+          noteLaneWait(agent, curS, minBackS, true, false);
+          continue;
+        }
+        const surf = resolveAgentSurface(
+          agent.kind,
+          MODE_EXIT_FADE,
+          dId,
+          lane.exitS,
+          pose.x,
+          pose.z,
+        );
+        if (
+          isElevatedLaneIntervalSupported(
+            agent.kind,
+            lane,
+            curS,
+            lane.exitS,
+            agent.rotation,
+            heading,
+            laneRoadY,
+            laneLayer,
+          ) &&
+          safeAt(
+            pose.x,
+            pose.z,
+            heading,
+            agent.kind,
+            surf.deckY,
+            walker ? surf.agentY : undefined,
+          ) &&
+          roomAt(agent, agent.kind, pose.x, pose.z, heading, 0.12, false, surf.agentY)
+        ) {
+          commitAgentPose(
+            agent,
+            MODE_EXIT_FADE,
+            dId,
+            lane.exitS,
+            pose.x,
+            pose.z,
+            heading,
+            -1,
+            -1,
+            0,
+            surf.agentY,
+          );
           agent.ending = true;
           slotWaitTicks[id] = 0;
           slotYieldTicks[id] = 0;
+          if (walker && (slotPostCrossNode[id]! >= 0 || extraPostCrossNodes.has(id))) {
+            refreshPostCrosswalkOccupancy(agent);
+          }
+          if (walker) {
+            recordWalkerLaneSignalOccupancy(agent, lane.fromNode, lane.toNode);
+          }
         } else {
           agent.speed = Math.max(0, agent.speed - 9 * dt);
           noteLaneWait(agent, curS, minBackS, false, true);
@@ -1671,6 +5983,13 @@ export function createLifeSimulation(
       }
 
       if (!activeLink) {
+        if (walker && !includeEstimatedSidewalks) {
+          commitAgentPose(agent, MODE_EXIT_FADE, dId, curS, agent.x, agent.z, agent.rotation);
+          agent.ending = true;
+          slotWaitTicks[id] = 0;
+          slotYieldTicks[id] = 0;
+          continue;
+        }
         agent.speed = 0;
         noteLaneWait(agent, curS, minBackS, false, false);
         continue;
@@ -1680,26 +5999,150 @@ export function createLifeSimulation(
         !committed &&
         (waitingAtRed ||
           !canEnterJunction(agent, lane.toNode, activeLink) ||
-          (controlledTarget && nodeWaiter >= 0 && nodeWaiter !== id))
+          (controlledTarget && yieldsToNodeWaiter(agent, lane.toNode, activeLink)))
       ) {
         agent.speed = Math.max(0, agent.speed - 9 * dt);
-        noteLaneWait(agent, curS, minBackS, waitingAtRed, false);
+        noteLaneWait(agent, curS, minBackS, waitingAtRed || downstreamSignalHold, false);
         continue;
       }
 
       const rem = nextS - limitS;
       const conn = routing.connectors[activeLink.connectorId]!;
+      const nextLane = kr.lanes[activeLink.toDId]!;
       if (rem < conn.length) {
         samplePieceChain(conn.pieces, rem, pose);
         const heading = stepHeading(agent.rotation, pose.angle, walker);
+        const curRoadMask = walker ? walkerOnCarriagewayMask(agent, lane.toNode) : 0;
+        const remDeck = resolveConnectorExpectedDeck(
+          conn.fromEdgeId,
+          conn.toEdgeId,
+          conn.length > 0 ? rem / conn.length : 0,
+        );
+        const entryMask = walker
+          ? walkerPoseCarriagewayMask(
+              agent.kind,
+              pose.x,
+              pose.z,
+              heading,
+              remDeck.expectedRoadY,
+              remDeck.expectedLayer,
+              lane.toNode,
+            )
+          : 0;
+        const addedMask = entryMask & ~curRoadMask;
+        if (walker && signalPhase && signalNode[lane.toNode] && addedMask !== 0) {
+          const cw = crosswalkProfile(agent.kind, activeLink.connectorId, lane.toNode);
+          const checkMask = curRoadMask === 0 ? addedMask | cw.mask : addedMask;
+          if (
+            !isConnCrosswalkWindowOpen(
+              id,
+              lane.toNode,
+              activeLink.connectorId,
+              rem,
+              agent.speed,
+              cw,
+              checkMask,
+              Math.min(conn.length, rem + dims.halfLength),
+            )
+          ) {
+            clearCommittedJunction(agent);
+            agent.targetSpeed = 0;
+            agent.speed = 0;
+            noteLaneWait(agent, curS, minBackS, true, false);
+            continue;
+          }
+        }
+        const alreadyCrossedLaneAxis = signalNode[lane.toNode] ? curRoadMask : 0;
         if (
-          safeAt(pose.x, pose.z, heading, agent.kind) &&
-          roomAt(agent, agent.kind, pose.x, pose.z, heading)
+          walker &&
+          signalPhase &&
+          (!areWalkerLaneSignalEndpointsAllowed(
+            agent,
+            lane.fromNode,
+            -1,
+            pose.x,
+            pose.z,
+            heading,
+            remDeck.expectedRoadY,
+            remDeck.expectedLayer,
+            lane.toNode,
+            lane.edgeId,
+            alreadyCrossedLaneAxis,
+          ) ||
+            !areWalkerLaneSignalEndpointsAllowed(
+              agent,
+              nextLane.fromNode,
+              nextLane.toNode,
+              pose.x,
+              pose.z,
+              heading,
+              remDeck.expectedRoadY,
+              remDeck.expectedLayer,
+              lane.toNode,
+              nextLane.edgeId,
+              alreadyCrossedLaneAxis,
+            ))
         ) {
-          if (slotConnNode[id] !== lane.toNode) {
-            slotConnNode[id] = lane.toNode;
-            connNodeNext[id] = connNodeHead[lane.toNode]!;
-            connNodeHead[lane.toNode] = id;
+          clearCommittedJunction(agent);
+          agent.targetSpeed = 0;
+          agent.speed = 0;
+          noteLaneWait(agent, curS, minBackS, true, false);
+          continue;
+        }
+        const surf = resolveAgentSurface(
+          agent.kind,
+          MODE_CONN,
+          dId,
+          rem,
+          pose.x,
+          pose.z,
+          activeLink.connectorId,
+          activeLink.toDId,
+        );
+        const totalStep = Math.max(1e-6, nextS - curS);
+        const headingAtLimit = wrapAngle(
+          agent.rotation + wrapAngle(heading - agent.rotation) * ((limitS - curS) / totalStep),
+        );
+        if (
+          isElevatedLaneIntervalSupported(
+            agent.kind,
+            lane,
+            curS,
+            limitS,
+            agent.rotation,
+            headingAtLimit,
+            laneRoadY,
+            laneLayer,
+          ) &&
+          isElevatedConnectorIntervalSupported(agent.kind, conn, 0, rem, headingAtLimit, heading) &&
+          safeAt(
+            pose.x,
+            pose.z,
+            heading,
+            agent.kind,
+            surf.deckY,
+            walker ? surf.agentY : undefined,
+          ) &&
+          roomAt(agent, agent.kind, pose.x, pose.z, heading, 0.12, false, surf.agentY)
+        ) {
+          if (!committed) {
+            setCommittedJunction(agent, lane.toNode, activeLink.connectorId);
+            lockCrosswalkPace(id, agent.kind, lane.toNode, activeLink, walker, dryFallback);
+          }
+          slotConnHeld[id] = 0;
+          slotConnHeldMask[id] = 0;
+          slotConnOnRoad[id] = entryMask;
+          slotConnTouchedRoad[id] = curRoadMask !== 0 || entryMask !== 0 ? 1 : 0;
+          if (walker && lane.toNode >= 0) {
+            if (entryMask !== 0) {
+              activeCrosswalkAxisMask[lane.toNode] =
+                activeCrosswalkAxisMask[lane.toNode]! | entryMask;
+            }
+            const cw = crosswalkProfile(agent.kind, activeLink.connectorId, lane.toNode);
+            if (cw.mask !== 0 && (entryMask !== 0 || rem < cw.clearDistance + 0.05)) {
+              activeCrosswalkAxisMask[lane.toNode] =
+                activeCrosswalkAxisMask[lane.toNode]! | cw.mask;
+            }
           }
           slotWaitTicks[id] = 0;
           commitAgentPose(
@@ -1713,52 +6156,193 @@ export function createLifeSimulation(
             activeLink.connectorId,
             activeLink.toDId,
             activeLink.entryS,
+            surf.agentY,
           );
+          if (walker && (slotPostCrossNode[id]! >= 0 || extraPostCrossNodes.has(id))) {
+            refreshPostCrosswalkOccupancy(agent);
+          }
+          if (walker) {
+            recordWalkerLaneSignalOccupancy(
+              agent,
+              lane.fromNode,
+              -1,
+              lane.toNode,
+              lane.edgeId,
+              false,
+            );
+            recordWalkerLaneSignalOccupancy(
+              agent,
+              nextLane.fromNode,
+              nextLane.toNode,
+              lane.toNode,
+              nextLane.edgeId,
+              false,
+            );
+          }
         } else {
           agent.speed = Math.max(0, agent.speed - 9 * dt);
           noteLaneWait(agent, curS, minBackS, waitAtCrossing, true);
         }
       } else {
-        const nextLane = kr.lanes[activeLink.toDId]!;
         const landedS = Math.min(nextLane.length, activeLink.entryS + (rem - conn.length));
         samplePieceChain(nextLane.pieces, landedS, pose);
-        const heading = stepHeading(agent.rotation, pose.angle, walker);
+        const rawHeading = stepHeading(agent.rotation, pose.angle, walker);
+        const curRoadMask = walker ? walkerOnCarriagewayMask(agent, lane.toNode) : 0;
+        const alreadyCrossedLaneAxis = signalNode[lane.toNode] ? curRoadMask : 0;
+        const cwFastExit =
+          walker && signalPhase && signalNode[lane.toNode]
+            ? crosswalkProfile(agent.kind, activeLink.connectorId, lane.toNode)
+            : { mask: 0, clearDistance: 0, lastBoxHitS: 0 };
+        const fastLandingSignalAllowed = (
+          candX: number,
+          candZ: number,
+          candHeading: number,
+          candRoadY: number,
+          candLayer: number,
+        ): boolean => {
+          const ev = evaluateWalkerConnExitSignal(
+            agent,
+            lane.toNode,
+            activeLink.connectorId,
+            conn.length,
+            curRoadMask,
+            cwFastExit,
+            conn.length,
+            nextLane,
+            candX,
+            candZ,
+            candHeading,
+            candRoadY,
+            candLayer,
+            alreadyCrossedLaneAxis,
+          );
+          if (!ev.cNodeOpen || !ev.endpointsAllowed) return false;
+          return areWalkerLaneSignalEndpointsAllowed(
+            agent,
+            lane.fromNode,
+            -1,
+            candX,
+            candZ,
+            candHeading,
+            candRoadY,
+            candLayer,
+            lane.toNode,
+            -1,
+            alreadyCrossedLaneAxis,
+          );
+        };
+        let landing = resolveConnectorLandingPose(
+          agent,
+          nextLane,
+          activeLink.toDId,
+          activeLink.entryS,
+          landedS,
+          rawHeading,
+          pose,
+          signalPhase,
+          Math.max(0, limitS - curS) + conn.length,
+          walker && signalPhase ? fastLandingSignalAllowed : undefined,
+        );
+        if (!landing) {
+          agent.speed = Math.max(0, agent.speed - 9 * dt);
+          noteLaneWait(agent, curS, minBackS, waitAtCrossing, true);
+          continue;
+        }
         if (
-          safeAt(pose.x, pose.z, heading, agent.kind) &&
-          roomAt(agent, agent.kind, pose.x, pose.z, heading)
+          walker &&
+          signalPhase &&
+          !fastLandingSignalAllowed(
+            pose.x,
+            pose.z,
+            landing.heading,
+            landing.landRoadY,
+            landing.landLayer,
+          ) &&
+          landing.clampedLandedS > activeLink.entryS + 1e-4
         ) {
-          const prevEdge = dId >> 1;
-          const nextEdge = activeLink.toDId >> 1;
-          if (nextEdge !== prevEdge) {
-            agent.transitions++;
-            diagnostics.edgeTransitions!++;
+          samplePieceChain(nextLane.pieces, activeLink.entryS, pose);
+          const exactRawHeading = stepHeading(agent.rotation, pose.angle, walker);
+          const exactLanding = resolveConnectorLandingPose(
+            agent,
+            nextLane,
+            activeLink.toDId,
+            activeLink.entryS,
+            activeLink.entryS,
+            exactRawHeading,
+            pose,
+            signalPhase,
+            Math.max(0, limitS - curS) + conn.length,
+          );
+          if (!exactLanding) {
+            agent.speed = Math.max(0, agent.speed - 9 * dt);
+            noteLaneWait(agent, curS, minBackS, waitAtCrossing, true);
+            continue;
           }
-          slotConnNode[id] = -1;
-          slotConnId[id] = -1;
-          slotWaitTicks[id] = 0;
-          if (nextLane.isPerimeterExit && landedS >= nextLane.exitS) {
-            agent.ending = true;
-            slotPlannedLink[id] = -1;
-            commitAgentPose(
-              agent,
-              MODE_EXIT_FADE,
-              activeLink.toDId,
-              landedS,
-              pose.x,
-              pose.z,
-              heading,
-            );
-          } else {
-            slotPlannedLink[id] = nextLane.isPerimeterExit
-              ? -1
-              : chooseLinkIndex(agent, activeLink.toDId);
-            commitAgentPose(agent, MODE_LANE, activeLink.toDId, landedS, pose.x, pose.z, heading);
+          landing = { ...exactLanding, clampedAtSignalStop: true };
+        }
+        if (
+          walker &&
+          signalPhase &&
+          !fastLandingSignalAllowed(
+            pose.x,
+            pose.z,
+            landing.heading,
+            landing.landRoadY,
+            landing.landLayer,
+          )
+        ) {
+          clearCommittedJunction(agent);
+          agent.targetSpeed = 0;
+          agent.speed = 0;
+          noteLaneWait(agent, curS, minBackS, true, false);
+          continue;
+        }
+        const laneSpan = Math.max(0, limitS - curS);
+        const landedAdvance = Math.max(0, landing.clampedLandedS - activeLink.entryS);
+        const totalSpan = Math.max(1e-6, laneSpan + conn.length + landedAdvance);
+        const headingAtLimit = wrapAngle(
+          agent.rotation + wrapAngle(landing.heading - agent.rotation) * (laneSpan / totalSpan),
+        );
+        const headingAtConnEnd = wrapAngle(
+          agent.rotation +
+            wrapAngle(landing.heading - agent.rotation) * ((laneSpan + conn.length) / totalSpan),
+        );
+        if (
+          !isElevatedLaneIntervalSupported(
+            agent.kind,
+            lane,
+            curS,
+            limitS,
+            agent.rotation,
+            headingAtLimit,
+            laneRoadY,
+            laneLayer,
+          ) ||
+          !isElevatedConnectorIntervalSupported(
+            agent.kind,
+            conn,
+            0,
+            conn.length,
+            headingAtLimit,
+            headingAtConnEnd,
+          )
+        ) {
+          agent.speed = Math.max(0, agent.speed - 9 * dt);
+          noteLaneWait(agent, curS, minBackS, waitAtCrossing, true);
+          continue;
+        }
+        if (tryLandFromConnector(agent, lane.toNode, nextLane, activeLink.toDId, landing, pose)) {
+          if (walker) {
+            recordWalkerLaneSignalOccupancy(agent, lane.fromNode, -1, lane.toNode, -1, true);
           }
         } else {
           agent.speed = Math.max(0, agent.speed - 9 * dt);
           noteLaneWait(agent, curS, minBackS, waitAtCrossing, true);
         }
       }
+    }
+    for (const agent of agents) {
+      agent.waitTicks = agent.active ? slotWaitTicks[agent.id]! : 0;
     }
   };
 
@@ -1773,6 +6357,21 @@ export function createLifeSimulation(
     },
     update(dt, settings = {}) {
       if (disposed) return;
+      const nextIncludeEstimatedSidewalks = !settings.hideEstimatedSidewalks;
+      const estimatedSidewalksChanged = nextIncludeEstimatedSidewalks !== includeEstimatedSidewalks;
+      includeEstimatedSidewalks = nextIncludeEstimatedSidewalks;
+      const prevRouting = routing;
+      const targetBundle = !includeEstimatedSidewalks
+        ? (confidenceBundle ??= buildRoutingBundle(createWorldSafePose(world, null), false))
+        : normalBundle;
+      const routingChanged = targetBundle.routing !== routing;
+      if (routingChanged) {
+        routing = targetBundle.routing;
+        coreDirectedIds = targetBundle.coreDirectedIds;
+        safeAt = targetBundle.safeAt;
+        confidenceLaneSupportCache.clear();
+        confidenceConnSupportCache.clear();
+      }
       if (Number.isFinite(settings.density)) density = clamp(settings.density!, 0, 1);
       requestedTier = settings.tier ?? requestedTier;
       fps = Number.isFinite(settings.fps) ? clamp(settings.fps!, 1, 240) : fps;
@@ -1789,7 +6388,270 @@ export function createLifeSimulation(
         populate(tier);
       }
       if (density === 0) agents.length = 0;
-      diagnostics.agentCount = agents.length;
+      const isWalkerCurrentPoseSupported = (
+        agent: LifeAgent,
+        expectedRoadY: number,
+        expectedLayer: number,
+        onConnector: boolean,
+      ): boolean =>
+        !isRaisedRoadDeck(expectedLayer, expectedRoadY) ||
+        isElevatedStepSupported(
+          agent.kind,
+          agent.x,
+          agent.z,
+          agent.rotation,
+          agent.x,
+          agent.z,
+          agent.rotation,
+          expectedRoadY,
+          expectedLayer,
+          onConnector,
+        );
+      if (estimatedSidewalksChanged || routingChanged) {
+        for (const agent of agents) {
+          if (!agent.active) continue;
+          const id = agent.id;
+          const walker = isWalkerKind(agent.kind);
+          const mode = slotMode[id]!;
+          const dId = slotDId[id]!;
+          const connId = slotConnId[id]!;
+          const targetDId = slotTargetDId[id]!;
+          if (routingChanged) {
+            if (mode === MODE_CONN) {
+              const prevConn = connId >= 0 ? prevRouting.connectors[connId] : undefined;
+              if (!prevConn || dCount === 0) {
+                deactivateAgent(agent);
+                continue;
+              }
+              const frac = prevConn.length > 0 ? slotS[id]! / prevConn.length : 0;
+              const stepDeck = resolveConnectorExpectedDeck(
+                prevConn.fromEdgeId,
+                prevConn.toEdgeId,
+                frac,
+              );
+              const curSurf = resolveSurfaceAtDeck(
+                agent.kind,
+                prevConn.fromEdgeId,
+                prevConn.toEdgeId,
+                frac,
+                agent.x,
+                agent.z,
+              );
+              const list = routing.forKind(agent.kind).transitions[dId] ?? [];
+              let matchedIdx = -1;
+              const prevStartX = prevConn.pieces[0]?.p0x ?? prevConn.pts[0] ?? 0;
+              const prevStartZ = prevConn.pieces[0]?.p0z ?? prevConn.pts[1] ?? 0;
+              for (let idx = 0; idx < list.length; idx += 1) {
+                const candidateLink = list[idx]!;
+                if (candidateLink.toDId !== targetDId) continue;
+                const candConn = routing.connectors[candidateLink.connectorId];
+                const candStartX = candConn ? (candConn.pieces[0]?.p0x ?? candConn.pts[0] ?? 0) : 0;
+                const candStartZ = candConn ? (candConn.pieces[0]?.p0z ?? candConn.pts[1] ?? 0) : 0;
+                if (
+                  candConn &&
+                  Math.abs(candConn.length - prevConn.length) <= 1e-3 &&
+                  Math.hypot(candStartX - prevStartX, candStartZ - prevStartZ) <= 1e-3 &&
+                  Math.hypot(candConn.endX - prevConn.endX, candConn.endZ - prevConn.endZ) <= 1e-3
+                ) {
+                  matchedIdx = idx;
+                  break;
+                }
+              }
+              const matchedLink = matchedIdx >= 0 ? list[matchedIdx]! : undefined;
+              if (
+                !matchedLink ||
+                !safeAt(
+                  agent.x,
+                  agent.z,
+                  agent.rotation,
+                  agent.kind,
+                  curSurf.deckY,
+                  walker ? curSurf.agentY : undefined,
+                ) ||
+                (walker &&
+                  !includeEstimatedSidewalks &&
+                  (!isWalkerCurrentPoseSupported(
+                    agent,
+                    stepDeck.expectedRoadY,
+                    stepDeck.expectedLayer,
+                    true,
+                  ) ||
+                    !isWalkerLaneSupported(agent.kind, targetDId) ||
+                    !isWalkerConnSupported(agent.kind, matchedLink.connectorId)))
+              ) {
+                deactivateAgent(agent);
+                continue;
+              }
+              const newConn = routing.connectors[matchedLink.connectorId]!;
+              slotConnId[id] = matchedLink.connectorId;
+              slotPlannedLink[id] = matchedIdx;
+              agent.committedConnectorLength = newConn.length;
+              agent.committedConnectorCrosswalk = walker
+                ? isCrosswalkConnector(agent.kind, matchedLink.connectorId, slotConnNode[id]!)
+                : false;
+              agent.y = curSurf.agentY;
+              continue;
+            }
+            if (mode === MODE_LANE) {
+              const stepDeck = resolveConnectorExpectedDeck(dId >> 1, -1, 0);
+              const curSurf = resolveAgentSurface(
+                agent.kind,
+                MODE_LANE,
+                dId,
+                slotS[id]!,
+                agent.x,
+                agent.z,
+              );
+              const kr = dCount > 0 ? routing.forKind(agent.kind) : null;
+              const lane = kr ? kr.lanes[dId] : undefined;
+              const laneSuitable =
+                !kr ||
+                (kr.suitableDir[dId] === 1 &&
+                  lane !== undefined &&
+                  (samplePieceChain(lane.pieces, slotS[id]!, pose),
+                  Math.hypot(pose.x - agent.x, pose.z - agent.z) <= 0.05));
+              if (
+                !laneSuitable ||
+                !safeAt(
+                  agent.x,
+                  agent.z,
+                  agent.rotation,
+                  agent.kind,
+                  curSurf.deckY,
+                  walker ? curSurf.agentY : undefined,
+                ) ||
+                (walker &&
+                  !includeEstimatedSidewalks &&
+                  (!isWalkerCurrentPoseSupported(
+                    agent,
+                    stepDeck.expectedRoadY,
+                    stepDeck.expectedLayer,
+                    false,
+                  ) ||
+                    (dCount > 0 && !isWalkerLaneSupported(agent.kind, dId))))
+              ) {
+                deactivateAgent(agent);
+                continue;
+              }
+              if (slotConnNode[id]! >= 0) {
+                clearCommittedJunction(agent);
+              }
+              if (dCount > 0 && lane) {
+                setPlannedLink(
+                  agent,
+                  dId,
+                  agent.kind === "vendor" || lane.isPerimeterExit
+                    ? -1
+                    : chooseLinkIndex(agent, dId),
+                );
+              }
+              agent.y = curSurf.agentY;
+              continue;
+            }
+            const stepDeck = resolveConnectorExpectedDeck(dId >> 1, -1, 0);
+            const curSurf = resolveAgentSurface(
+              agent.kind,
+              mode,
+              dId,
+              slotS[id]!,
+              agent.x,
+              agent.z,
+            );
+            const kr = dCount > 0 ? routing.forKind(agent.kind) : null;
+            const lane = kr ? kr.lanes[dId] : undefined;
+            const laneSuitable =
+              !kr ||
+              (kr.suitableDir[dId] === 1 &&
+                lane !== undefined &&
+                (samplePieceChain(lane.pieces, slotS[id]!, pose),
+                Math.hypot(pose.x - agent.x, pose.z - agent.z) <= 0.05));
+            if (
+              !laneSuitable ||
+              !safeAt(
+                agent.x,
+                agent.z,
+                agent.rotation,
+                agent.kind,
+                curSurf.deckY,
+                walker ? curSurf.agentY : undefined,
+              ) ||
+              (walker &&
+                !includeEstimatedSidewalks &&
+                (!isWalkerCurrentPoseSupported(
+                  agent,
+                  stepDeck.expectedRoadY,
+                  stepDeck.expectedLayer,
+                  false,
+                ) ||
+                  (dCount > 0 && !isWalkerLaneSupported(agent.kind, dId))))
+            ) {
+              deactivateAgent(agent);
+              continue;
+            }
+            agent.y = curSurf.agentY;
+            continue;
+          }
+          if (!walker) continue;
+          if (!includeEstimatedSidewalks) {
+            const deck = walkerDeckForAgent(agent);
+            const poseSupported = isWalkerCurrentPoseSupported(
+              agent,
+              deck.expectedRoadY,
+              deck.expectedLayer,
+              mode === MODE_CONN,
+            );
+            const routeSupported =
+              mode === MODE_CONN
+                ? connId >= 0 &&
+                  targetDId >= 0 &&
+                  isWalkerLaneSupported(agent.kind, targetDId) &&
+                  isWalkerConnSupported(agent.kind, connId)
+                : dCount === 0 || isWalkerLaneSupported(agent.kind, dId);
+            if (!poseSupported || !routeSupported) {
+              deactivateAgent(agent);
+              continue;
+            }
+            if (mode === MODE_LANE && dCount > 0) {
+              const list = routing.forKind(agent.kind).transitions[dId]!;
+              const linkIdx = slotPlannedLink[id]!;
+              if (
+                linkIdx >= 0 &&
+                linkIdx < list.length &&
+                !isWalkerTransitionSupported(agent.kind, list[linkIdx]!)
+              ) {
+                clearCommittedJunction(agent);
+                setPlannedLink(agent, dId, chooseLinkIndex(agent, dId));
+              }
+            }
+          }
+          const nextSurf = resolveAgentSurface(
+            agent.kind,
+            mode,
+            dId,
+            slotS[id]!,
+            agent.x,
+            agent.z,
+            connId,
+            targetDId,
+          );
+          if (
+            !safeAt(agent.x, agent.z, agent.rotation, agent.kind, nextSurf.deckY, nextSurf.agentY)
+          ) {
+            deactivateAgent(agent);
+            continue;
+          }
+          agent.y = nextSurf.agentY;
+        }
+      }
+      const syncAgentDiagnostics = () => {
+        let activeCount = 0;
+        for (const agent of agents) {
+          if (agent.active && agent.fade >= 0.05) activeCount += 1;
+        }
+        diagnostics.agentCount = agents.length;
+        diagnostics.activeAgentCount = activeCount;
+      };
+      syncAgentDiagnostics();
       diagnostics.fps = fps;
       if (settings.visible === false) {
         accumulator = 0;
@@ -1805,6 +6667,7 @@ export function createLifeSimulation(
         clock += fixed;
         steps++;
       }
+      syncAgentDiagnostics();
       diagnostics.simulatedSeconds = clock;
       if (accumulator >= fixed) {
         diagnostics.droppedCatchup += accumulator;
@@ -1815,7 +6678,17 @@ export function createLifeSimulation(
       disposed = true;
       agents.length = 0;
       slotMode.fill(MODE_DORMANT);
+      slotConnNode.fill(-1);
+      slotConnId.fill(-1);
+      slotPostCrossNode.fill(-1);
+      extraPostCrossNodes.clear();
+      slotConnTouchedRoad.fill(0);
+      slotConnOnRoad.fill(0);
+      slotConnHeld.fill(0);
+      slotConnHeldMask.fill(0);
+      slotPlannedLink.fill(-1);
       diagnostics.agentCount = 0;
+      diagnostics.activeAgentCount = 0;
     },
   };
 }
