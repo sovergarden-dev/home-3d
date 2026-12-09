@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import type { MassingPlan } from "@/world/enrichment/planMassing";
 import type { WorldData } from "@/world/schema";
 import { useAppStore } from "@/state/appStore";
 import {
@@ -11,6 +12,7 @@ import { LIFE_DIMENSIONS } from "./dimensions";
 import { createLifeRenderer } from "./rendering";
 import { createPovController } from "./pov";
 import type { CollisionBox } from "./collision";
+import { isConfidenceVisible } from "@/world/featureSelection";
 import { updateLifeStatus } from "./session";
 
 /** Owns a presentation layer, not the source world. Driven only by demoScene's RAF. */
@@ -23,9 +25,15 @@ export function createLifeRuntime(options: {
   isInputBlocked?: (() => boolean) | undefined;
   tier?: LifeTier | undefined;
   profile?: LifeGenerationProfile | undefined;
+  massingPlan?: MassingPlan | null | undefined;
   invalidate: () => void;
 }) {
-  const simulation = createLifeSimulation(options.world, 90421, options.profile);
+  const simulation = createLifeSimulation(
+    options.world,
+    90421,
+    options.profile,
+    options.massingPlan,
+  );
   const rendering = createLifeRenderer(simulation);
   let disposed = false;
   let transitioning = false;
@@ -64,7 +72,13 @@ export function createLifeRuntime(options: {
   const settings: LifeSettings = {};
   const cpu = new Float64Array(600);
   const sortedCpu = new Float64Array(600);
-  const metricSnapshot = { ...simulation.diagnostics, cpuSamples: 0, cpuP50Ms: 0, cpuP95Ms: 0 };
+  const metricSnapshot = {
+    ...simulation.diagnostics,
+    renderedAgentCount: 0,
+    cpuSamples: 0,
+    cpuP50Ms: 0,
+    cpuP95Ms: 0,
+  };
   const endedStatus = { rideEnded: false };
   let cpuIndex = 0,
     cpuCount = 0;
@@ -82,6 +96,7 @@ export function createLifeRuntime(options: {
       state.realWeatherEnabled && state.realWeatherKind ? state.realWeatherKind : state.weather;
     settings.festival = state.festival;
     settings.floodLevel = state.floodLevel;
+    settings.hideEstimatedSidewalks = isConfidenceVisible();
     // The same density setting is presentation-only and never edits the package.
     (settings as LifeSettings & { density: number }).density = state.lifeDensity;
     rendering.setDiorama(state.viewMode === "diorama");
@@ -168,6 +183,7 @@ export function createLifeRuntime(options: {
       for (let i = 0; i < sortedCpu.length; i++) sortedCpu[i] = i < cpuCount ? cpu[i]! : Infinity;
       sortedCpu.sort();
       Object.assign(metricSnapshot, simulation.diagnostics);
+      metricSnapshot.renderedAgentCount = rendering.renderedInstanceCount;
       metricSnapshot.cpuSamples = cpuCount;
       metricSnapshot.cpuP50Ms = cpuCount
         ? sortedCpu[Math.max(0, Math.ceil(cpuCount * 0.5) - 1)]!
