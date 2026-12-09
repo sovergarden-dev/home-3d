@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { isQaTelemetryHistoryEnabled } from "@/engine/demoScene";
 import { createFrameMetrics } from "@/engine/quality/frameMetrics";
 
 describe("frame metrics", () => {
@@ -23,5 +24,16 @@ describe("frame metrics", () => {
       p95Ms: 40,
       longestMs: 40,
     });
+  });
+
+  it("gates QA telemetry history behind explicit flag or query opt-in", () => {
+    expect(isQaTelemetryHistoryEnabled(undefined)).toBe(false);
+    expect(isQaTelemetryHistoryEnabled({ location: { search: "" } })).toBe(false);
+    expect(isQaTelemetryHistoryEnabled({ location: { search: "?local-preview=1" } })).toBe(false);
+    expect(isQaTelemetryHistoryEnabled({ location: { search: "?qa-telemetry=0" } })).toBe(false);
+    expect(isQaTelemetryHistoryEnabled({ location: { search: "?qa-telemetry=1" } })).toBe(true);
+    expect(
+      isQaTelemetryHistoryEnabled({ location: { search: "" }, __HOME3D_QA_TELEMETRY__: true }),
+    ).toBe(true);
   });
 });
