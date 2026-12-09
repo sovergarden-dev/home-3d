@@ -5,6 +5,8 @@ import {
   dioramaFocusSpan,
   homeMarkerElevation,
   isSoftwareWebGLContext,
+  resolveShadowMapNeedsUpdate,
+  shouldInvalidateShadowMap,
   worldCameraCentre,
   worldCameraFrame,
   worldHomeCentre,
@@ -275,6 +277,75 @@ describe("software WebGL context detection", () => {
         getParameter: () => {
           throw new Error("CONTEXT_LOST");
         },
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("shadow map invalidation", () => {
+  it("invalidates immediately on caster visibility changes during an atmosphere transition while deferring pure sun updates until settled", () => {
+    expect(
+      shouldInvalidateShadowMap({
+        casterVisibilityChanged: true,
+        sunShadowChanged: false,
+        atmosphereTransitionActive: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldInvalidateShadowMap({
+        casterVisibilityChanged: false,
+        sunShadowChanged: true,
+        atmosphereTransitionActive: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldInvalidateShadowMap({
+        casterVisibilityChanged: false,
+        sunShadowChanged: true,
+        atmosphereTransitionActive: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldInvalidateShadowMap({
+        casterVisibilityChanged: false,
+        sunShadowChanged: false,
+        atmosphereTransitionActive: false,
+      }),
+    ).toBe(false);
+    expect(
+      resolveShadowMapNeedsUpdate({
+        shadowCastingActive: false,
+        currentNeedsUpdate: true,
+        casterVisibilityChanged: true,
+        sunShadowChanged: true,
+        atmosphereTransitionActive: false,
+      }),
+    ).toBe(false);
+    expect(
+      resolveShadowMapNeedsUpdate({
+        shadowCastingActive: true,
+        currentNeedsUpdate: true,
+        casterVisibilityChanged: false,
+        sunShadowChanged: false,
+        atmosphereTransitionActive: false,
+      }),
+    ).toBe(true);
+    expect(
+      resolveShadowMapNeedsUpdate({
+        shadowCastingActive: true,
+        currentNeedsUpdate: false,
+        casterVisibilityChanged: false,
+        sunShadowChanged: true,
+        atmosphereTransitionActive: false,
+      }),
+    ).toBe(true);
+    expect(
+      resolveShadowMapNeedsUpdate({
+        shadowCastingActive: true,
+        currentNeedsUpdate: false,
+        casterVisibilityChanged: false,
+        sunShadowChanged: false,
+        atmosphereTransitionActive: false,
       }),
     ).toBe(false);
   });
