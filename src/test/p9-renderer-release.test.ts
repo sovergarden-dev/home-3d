@@ -316,4 +316,65 @@ describe("P9 true 1:1 scale, fixed non-tinted materials, heading and lamps", () 
       rendering.dispose();
     },
   );
+
+  it("tracks only active visible instanced counts within tier cap in renderedInstanceCount", () => {
+    const lowAgents: LifeAgent[] = [
+      ...Array.from({ length: 70 }, (_, idx) => makeAgent(idx + 1, "motorbike")),
+      { ...makeAgent(200, "car"), active: false },
+      { ...makeAgent(201, "pedestrian"), fade: 0.01 },
+    ];
+    const sim = stubSimulation(lowAgents, "low");
+    const rendering = createLifeRenderer(sim);
+    rendering.update(0, { visible: true, hour: 12 });
+    // Low tier caps each kind at 60 active instances; inactive and below-0.05 fade slots stay excluded.
+    expect(rendering.renderedInstanceCount).toBe(60);
+
+    rendering.setVisible(false);
+    expect(rendering.renderedInstanceCount).toBe(0);
+    rendering.setVisible(true);
+    expect(rendering.renderedInstanceCount).toBe(60);
+    rendering.update(0, { visible: false, hour: 12 });
+    expect(rendering.renderedInstanceCount).toBe(0);
+    rendering.setVisible(true);
+    expect(rendering.renderedInstanceCount).toBe(60);
+    rendering.update(0, { visible: true, hour: 12 });
+    expect(rendering.renderedInstanceCount).toBe(60);
+
+    lowAgents.length = 0;
+    rendering.update(0.1, { visible: false, hour: 12 });
+    expect(rendering.renderedInstanceCount).toBe(0);
+    rendering.setVisible(true);
+    expect(rendering.renderedInstanceCount).toBe(0);
+    for (const mesh of rendering.group.children as THREE.InstancedMesh[]) {
+      expect(mesh.count).toBe(0);
+    }
+
+    lowAgents.push(
+      { ...makeAgent(301, "motorbike"), x: 42, z: -17 },
+      { ...makeAgent(302, "car"), x: -11, z: 23 },
+    );
+    rendering.update(0.1, { visible: false, hour: 22 });
+    expect(rendering.renderedInstanceCount).toBe(0);
+    rendering.setVisible(true);
+    expect(rendering.renderedInstanceCount).toBe(2);
+    const byName = new Map(
+      (rendering.group.children as THREE.InstancedMesh[]).map((m) => [m.name, m]),
+    );
+    const mat = new THREE.Matrix4();
+    const pos = new THREE.Vector3();
+    byName.get("life-motorbike")!.getMatrixAt(0, mat);
+    pos.setFromMatrixPosition(mat);
+    expect(pos.x).toBeCloseTo(42, 4);
+    expect(pos.z).toBeCloseTo(-17, 4);
+    byName.get("life-car")!.getMatrixAt(0, mat);
+    pos.setFromMatrixPosition(mat);
+    expect(pos.x).toBeCloseTo(-11, 4);
+    expect(pos.z).toBeCloseTo(23, 4);
+    expect(byName.get("life-motorbike")!.count).toBe(1);
+    expect(byName.get("life-car")!.count).toBe(1);
+    expect(byName.get("life-headlamps")!.count).toBe(6);
+
+    rendering.dispose();
+    expect(rendering.renderedInstanceCount).toBe(0);
+  });
 });
