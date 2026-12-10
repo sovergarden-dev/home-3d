@@ -44,3 +44,8 @@ private-world/
 src/engine/life/audio-local/
 *.private.json
 *.private.geojson
+
+# Geographic source snapshots must remain in the G1-relative format.
+/pipeline/data/home-300m/osm-buildings-350m.json
+/pipeline/data/home-300m/overture-ms-350m.geojson
+/pipeline/data/home-300m/open-buildings-350m.geojson
