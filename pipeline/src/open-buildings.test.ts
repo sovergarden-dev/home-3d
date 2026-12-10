@@ -93,7 +93,7 @@ test("uses the median of usable footprint cells, excludes holes and subtracts kn
   expect(changed.wallHeight).toBe(8);
   expect(changed.geometry).toEqual(b.geometry);
   expect(changed.roofHeight).toBe(2);
-  expect(changed.attributes?.wallHeight).toMatchObject({
+  expect(changed.attributes?.["wallHeight"]).toMatchObject({
     source: "open_buildings",
     quality: "inferred",
     sourceRevision: "v1/2023",
@@ -113,7 +113,7 @@ test("preserves source/level/override heights and leaves centre or lot intersect
     center = building("center", -2, -2),
     lot = building("lot", -40, 20);
   known.wallHeight = 7;
-  known.attributes!.wallHeight = { source: "survey", quality: "verified" };
+  known.attributes!["wallHeight"] = { source: "survey", quality: "verified" };
   level.wallHeight = 6;
   level.levels = 2;
   const input = fixture([known, level, overridden, center, lot]);
