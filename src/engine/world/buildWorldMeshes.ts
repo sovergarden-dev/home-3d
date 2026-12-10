@@ -8,9 +8,16 @@ import type {
   PlannedFacadeInstance,
 } from "@/world/enrichment/planMassingFacades";
 import {
+  INFILL_FACADE_PROTRUSION_METRES,
+  infillItemFrame,
+  type UrbanInfillPlan,
+} from "@/world/enrichment/planUrbanInfill";
+import {
+  isAxisAlignedRectangle,
   pointInPolygon,
   polygonsOf,
   ringWithoutClosure,
+  signedRingArea,
   surfaceCentroid,
   surfacePartitionCovers,
 } from "@/world/geometry";
@@ -33,15 +40,28 @@ import {
 } from "@/engine/world/focalStreetscape";
 import { createWorldNightWindows } from "@/engine/world/nightIllumination";
 import {
+  computeRoadJunctionHulls,
+  dedupeConsecutivePolylinePoints,
+  getCachedRaisedSidewalks,
+  getCachedStructureSidewalks,
+  offsetPolyline,
   planProceduralStreetTrim,
+  raisedSidewalkPointPosAt,
+  raisedSidewalkPointTopYAt,
+  raisedSidewalkSegmentStrips,
+  resolveRoadStructure,
   resolveRoadSurfaceStyle,
+  ribbonQuadToTriangulatedPolygons,
   roadDisplayElevation,
-  roadDominanceRank,
   roadSurfaceRenderElevation,
   STREET_TRIM_MATERIALS,
   type ProceduralStreetTrimKind,
   type ProceduralStreetTrimPlan,
+  type RaisedSidewalkPlan,
+  type RaisedSidewalkPoint,
+  type RaisedSidewalkRun,
   type StreetTrimQuad,
+  type StructureSidewalkPiece,
 } from "@/engine/world/streetStyling";
 
 type Disposable = { dispose: () => void };
@@ -87,13 +107,15 @@ function colorFor(localId: string) {
 function shapeForPolygon(geometry: Extract<SurfaceGeometry, { type: "Polygon" }>) {
   const [outer, ...holes] = geometry.coordinates;
   if (!outer) throw new Error("WORLD_POLYGON_WITHOUT_OUTER_RING");
-  const outerPoints = ringWithoutClosure(outer);
+  const rawOuter = ringWithoutClosure(outer);
+  const outerPoints = signedRingArea(rawOuter) > 0 ? [...rawOuter].reverse() : rawOuter;
   const shape = new THREE.Shape();
   shape.moveTo(outerPoints[0]![0], -outerPoints[0]![1]);
   outerPoints.slice(1).forEach(([x, z]) => shape.lineTo(x, -z));
   shape.closePath();
   holes.forEach((hole) => {
-    const holePoints = ringWithoutClosure(hole);
+    const rawHole = ringWithoutClosure(hole);
+    const holePoints = signedRingArea(rawHole) < 0 ? [...rawHole].reverse() : rawHole;
     const path = new THREE.Path();
     path.moveTo(holePoints[0]![0], -holePoints[0]![1]);
     holePoints.slice(1).forEach(([x, z]) => path.lineTo(x, -z));
@@ -219,6 +241,66 @@ function mergeStaticLayer(
   if (mergedGroup.children.length > 0) layer.add(mergedGroup);
 }
 
+function mergeNonPickableGroup(group: THREE.Group, disposables: Disposable[], mergedName: string) {
+  const sources: THREE.Mesh[] = [];
+  group.traverse((object) => {
+    if (!(object instanceof THREE.Mesh) || object instanceof THREE.InstancedMesh) return;
+    if (Array.isArray(object.material) || object.userData["mergedStatic"]) return;
+    sources.push(object);
+  });
+  const buckets = new Map<string, { material: THREE.Material; meshes: THREE.Mesh[] }>();
+  for (const mesh of sources) {
+    const material = mesh.material as THREE.Material;
+    const key = [
+      material.uuid,
+      mesh.castShadow ? "c" : "",
+      mesh.receiveShadow ? "r" : "",
+      attributeSignature(mesh.geometry),
+    ].join("|");
+    const bucket = buckets.get(key);
+    if (bucket) bucket.meshes.push(mesh);
+    else buckets.set(key, { material, meshes: [mesh] });
+  }
+  for (const { material, meshes } of buckets.values()) {
+    if (meshes.length === 1) {
+      disposables.push(meshes[0]!.geometry);
+      continue;
+    }
+    if (meshes.length < 2) continue;
+    const baked = meshes.map(bakeWorldGeometry);
+    let mergedGeometry: THREE.BufferGeometry | null = null;
+    try {
+      mergedGeometry = mergeGeometries(baked, false);
+    } catch {
+      mergedGeometry = null;
+    }
+    baked.forEach((geometry) => geometry.dispose());
+    if (!mergedGeometry) {
+      meshes.forEach((mesh) => disposables.push(mesh.geometry));
+      continue;
+    }
+    mergedGeometry.computeBoundingBox();
+    mergedGeometry.computeBoundingSphere();
+    const merged = new THREE.Mesh(mergedGeometry, material);
+    merged.name = mergedName;
+    merged.castShadow = meshes[0]!.castShadow;
+    merged.receiveShadow = meshes[0]!.receiveShadow;
+    merged.raycast = () => {};
+    merged.userData = {
+      mergedStatic: true,
+      origin: "estimated_procedural",
+      estimated: true,
+      nonPickable: true,
+    };
+    for (const mesh of meshes) {
+      mesh.removeFromParent();
+      mesh.geometry.dispose();
+    }
+    group.add(merged);
+    disposables.push(mergedGeometry);
+  }
+}
+
 function roofMaterial(
   roofType: RoofType,
   cache: Map<string, THREE.MeshStandardMaterial>,
@@ -254,17 +336,6 @@ function footprintBounds(geometry: SurfaceGeometry) {
     }
   }
   return { minX, minZ, maxX, maxZ };
-}
-
-function isAxisAlignedRectangle(geometry: SurfaceGeometry): boolean {
-  if (geometry.type !== "Polygon" || geometry.coordinates.length !== 1) return false;
-  const points = ringWithoutClosure(geometry.coordinates[0] ?? []);
-  if (points.length !== 4) return false;
-  const xs = [...new Set(points.map(([x]) => x))];
-  const zs = [...new Set(points.map(([, z]) => z))];
-  if (xs.length !== 2 || zs.length !== 2) return false;
-  const corners = new Set(points.map(([x, z]) => `${x},${z}`));
-  return corners.size === 4 && xs.every((x) => zs.every((z) => corners.has(`${x},${z}`)));
 }
 
 // Explicitly approximated roof volumes for pitched roof types: a ridge prism over the
@@ -525,33 +596,6 @@ function addBuilding(
   group.add(buildingGroup);
 }
 
-function normalized(vector: Position2): Position2 {
-  const length = Math.hypot(vector[0], vector[1]);
-  return length > 0 ? [vector[0] / length, vector[1] / length] : [0, 0];
-}
-
-function offsetPolyline(points: Position2[], offset: number) {
-  return points.map((point, index) => {
-    const previous = points[Math.max(0, index - 1)]!;
-    const next = points[Math.min(points.length - 1, index + 1)]!;
-    const before = normalized([point[0] - previous[0], point[1] - previous[1]]);
-    const after = normalized([next[0] - point[0], next[1] - point[1]]);
-    const beforeNormal: Position2 = [-before[1], before[0]];
-    const afterNormal: Position2 = [-after[1], after[0]];
-    const miter = normalized([beforeNormal[0] + afterNormal[0], beforeNormal[1] + afterNormal[1]]);
-    const denominator = Math.abs(miter[0] * afterNormal[0] + miter[1] * afterNormal[1]);
-    const miterLength =
-      denominator > 1e-6
-        ? Math.min(Math.abs(offset) / denominator, Math.abs(offset) * 4)
-        : Math.abs(offset);
-    const sign = offset < 0 ? -1 : 1;
-    return [
-      point[0] + miter[0] * miterLength * sign,
-      point[1] + miter[1] * miterLength * sign,
-    ] as Position2;
-  });
-}
-
 function computePlanarRoadUvs(positions: ArrayLike<number>, scale = 6) {
   const count = Math.floor(positions.length / 3);
   const uvs = new Float32Array(count * 2);
@@ -600,26 +644,17 @@ function createAsphaltGrainTexture(disposables: Disposable[]): THREE.CanvasTextu
   return texture;
 }
 
-function createStrip(
-  left: Position2[],
-  right: Position2[],
+function createTrianglesMesh(
+  triangles: ReadonlyArray<readonly [Position2, Position2, Position2]>,
   y: number,
   material: THREE.Material,
-  disposables: Disposable[],
+  disposables?: Disposable[],
 ) {
   const positions: number[] = [];
-  const pushUpwardTriangle = (a: Position2, b: Position2, c: Position2) => {
+  for (const [a, b, c] of triangles) {
     const signedArea = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
     const vertices = signedArea > 0 ? [a, c, b] : [a, b, c];
     for (const [x, z] of vertices) positions.push(x, y, z);
-  };
-  for (let index = 0; index < left.length - 1; index += 1) {
-    const aLeft = left[index]!;
-    const aRight = right[index]!;
-    const bLeft = left[index + 1]!;
-    const bRight = right[index + 1]!;
-    pushUpwardTriangle(aLeft, bLeft, bRight);
-    pushUpwardTriangle(aLeft, bRight, aRight);
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
@@ -627,8 +662,29 @@ function createStrip(
   geometry.computeVertexNormals();
   const mesh = new THREE.Mesh(geometry, material);
   mesh.receiveShadow = true;
-  disposables.push(geometry);
+  if (disposables) disposables.push(geometry);
   return mesh;
+}
+
+function createStrip(
+  left: Position2[],
+  right: Position2[],
+  y: number,
+  material: THREE.Material,
+  disposables: Disposable[],
+) {
+  const triangles: Array<[Position2, Position2, Position2]> = [];
+  for (let index = 0; index < left.length - 1; index += 1) {
+    for (const poly of ribbonQuadToTriangulatedPolygons(
+      left[index]!,
+      left[index + 1]!,
+      right[index + 1]!,
+      right[index]!,
+    )) {
+      triangles.push(...poly.triangles);
+    }
+  }
+  return createTrianglesMesh(triangles, y, material, disposables);
 }
 
 const frozenStreetTrimCache = new WeakMap<WorldData, ProceduralStreetTrimPlan>();
@@ -744,53 +800,419 @@ function createStreetTrimGroup(
   return { group: trimGroup, mesh: instanced, material, dryRoughness };
 }
 
-const ROAD_NODE_TOLERANCE_METRES = 0.001;
+const RAISED_SIDEWALK_DRY_ROUGHNESS = 0.92;
+const RAISED_SIDEWALK_WET_ROUGHNESS = 0.48;
+const RAISED_SIDEWALK_COLORS = {
+  curbTop: "#d4d6d1",
+  pavingTop: "#babcb6",
+  curbRiser: "#9ea19c",
+  backWall: "#969994",
+} as const;
 
-type RoadEndpoint = {
-  road: RoadSegment;
-  atStart: boolean;
-  point: Position2;
-};
+type Vec3Tuple = readonly [number, number, number];
 
-function cross2d(a: Position2, b: Position2, c: Position2) {
-  return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-}
-
-function convexHull(points: Position2[]) {
-  const sorted = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  const unique = sorted.filter(
-    (point, index) =>
-      index === 0 ||
-      Math.hypot(point[0] - sorted[index - 1]![0], point[1] - sorted[index - 1]![1]) > 1e-8,
-  );
-  if (unique.length < 3) return unique;
-
-  const lower: Position2[] = [];
-  unique.forEach((point) => {
-    while (lower.length >= 2 && cross2d(lower.at(-2)!, lower.at(-1)!, point) <= 1e-8) {
-      lower.pop();
-    }
-    lower.push(point);
-  });
-
-  const upper: Position2[] = [];
-  [...unique].reverse().forEach((point) => {
-    while (upper.length >= 2 && cross2d(upper.at(-2)!, upper.at(-1)!, point) <= 1e-8) {
-      upper.pop();
-    }
-    upper.push(point);
-  });
-  return [...lower.slice(0, -1), ...upper.slice(0, -1)];
-}
-
-function polygonArea(points: Position2[]) {
-  let twiceArea = 0;
-  for (let index = 0; index < points.length; index += 1) {
-    const current = points[index]!;
-    const next = points[(index + 1) % points.length]!;
-    twiceArea += current[0] * next[1] - next[0] * current[1];
+function pushOrientedTriangle(
+  positions: number[],
+  normals: number[],
+  colors: number[],
+  uvs: number[],
+  a: Vec3Tuple,
+  b: Vec3Tuple,
+  c: Vec3Tuple,
+  nx: number,
+  ny: number,
+  nz: number,
+  color: THREE.Color,
+) {
+  const e1x = b[0] - a[0];
+  const e1y = b[1] - a[1];
+  const e1z = b[2] - a[2];
+  const e2x = c[0] - a[0];
+  const e2y = c[1] - a[1];
+  const e2z = c[2] - a[2];
+  const cx = e1y * e2z - e1z * e2y;
+  const cy = e1z * e2x - e1x * e2z;
+  const cz = e1x * e2y - e1y * e2x;
+  if (cx * cx + cy * cy + cz * cz <= 1e-12) return;
+  const vertices = cx * nx + cy * ny + cz * nz >= 0 ? [a, b, c] : [a, c, b];
+  for (const [x, y, z] of vertices) {
+    positions.push(x, y, z);
+    normals.push(nx, ny, nz);
+    colors.push(color.r, color.g, color.b);
+    uvs.push(x * 0.25, z * 0.25);
   }
-  return Math.abs(twiceArea) / 2;
+}
+
+function pushOrientedQuad(
+  positions: number[],
+  normals: number[],
+  colors: number[],
+  uvs: number[],
+  a: Vec3Tuple,
+  b: Vec3Tuple,
+  c: Vec3Tuple,
+  d: Vec3Tuple,
+  nx: number,
+  ny: number,
+  nz: number,
+  color: THREE.Color,
+) {
+  pushOrientedTriangle(positions, normals, colors, uvs, a, b, c, nx, ny, nz, color);
+  pushOrientedTriangle(positions, normals, colors, uvs, a, c, d, nx, ny, nz, color);
+}
+
+function upwardTriangleNormal(a: Vec3Tuple, b: Vec3Tuple, c: Vec3Tuple): Vec3Tuple {
+  const e1x = b[0] - a[0];
+  const e1y = b[1] - a[1];
+  const e1z = b[2] - a[2];
+  const e2x = c[0] - a[0];
+  const e2y = c[1] - a[1];
+  const e2z = c[2] - a[2];
+  let nx = e1y * e2z - e1z * e2y;
+  let ny = e1z * e2x - e1x * e2z;
+  let nz = e1x * e2y - e1y * e2x;
+  const len = Math.hypot(nx, ny, nz);
+  if (len <= 1e-9) return [0, 1, 0];
+  if (ny < 0) {
+    nx = -nx;
+    ny = -ny;
+    nz = -nz;
+  }
+  return [nx / len, ny / len, nz / len];
+}
+
+function pushUpwardTopQuad(
+  positions: number[],
+  normals: number[],
+  colors: number[],
+  uvs: number[],
+  a: Vec3Tuple,
+  b: Vec3Tuple,
+  c: Vec3Tuple,
+  d: Vec3Tuple,
+  color: THREE.Color,
+) {
+  const n1 = upwardTriangleNormal(a, b, c);
+  pushOrientedTriangle(positions, normals, colors, uvs, a, b, c, n1[0], n1[1], n1[2], color);
+  const n2 = upwardTriangleNormal(a, c, d);
+  pushOrientedTriangle(positions, normals, colors, uvs, a, c, d, n2[0], n2[1], n2[2], color);
+}
+
+function horizontalOutwardNormal(
+  a: readonly [number, number],
+  b: readonly [number, number],
+  outwardHintX: number,
+  outwardHintZ: number,
+): Vec3Tuple | null {
+  const dx = b[0] - a[0];
+  const dz = b[1] - a[1];
+  const len = Math.hypot(dx, dz);
+  if (len <= 1e-6) return null;
+  let nx = -dz / len;
+  let nz = dx / len;
+  if (nx * outwardHintX + nz * outwardHintZ < 0) {
+    nx = -nx;
+    nz = -nz;
+  }
+  return [nx, 0, nz];
+}
+
+function internalSidewalkEnds(runs: readonly RaisedSidewalkRun[]) {
+  const internal = new Set<RaisedSidewalkPoint>();
+  const ends = new Map<string, { point: RaisedSidewalkPoint; side: number }>();
+  for (const { points, substrateY } of runs) {
+    if (points.length < 2) continue;
+    for (const [point, adjacent] of [[points[0]!, points[1]!], [points.at(-1)!, points.at(-2)!]] as const) {
+      const side = Math.sign(
+        (point.outer[0] - point.inner[0]) * (adjacent.curb[1] - point.curb[1]) -
+        (point.outer[1] - point.inner[1]) * (adjacent.curb[0] - point.curb[0]),
+      );
+      const key = JSON.stringify([point.inner, point.curb, point.outer, substrateY, point.topY, point.seamProfile]);
+      const other = ends.get(key);
+      if (side !== 0 && other?.side === -side) {
+        internal.add(other.point);
+        internal.add(point);
+      } else {
+        ends.set(key, { point, side });
+      }
+    }
+  }
+  return internal;
+}
+
+function buildRaisedSidewalkGeometry(
+  runs: readonly RaisedSidewalkRun[],
+  includeShadingAttrs: boolean,
+  internalEnds: ReadonlySet<RaisedSidewalkPoint>,
+): THREE.BufferGeometry | null {
+  if (runs.length === 0) {
+    return null;
+  }
+
+  const curbTopColor = new THREE.Color(RAISED_SIDEWALK_COLORS.curbTop);
+  const pavingTopColor = new THREE.Color(RAISED_SIDEWALK_COLORS.pavingTop);
+  const curbRiserColor = new THREE.Color(RAISED_SIDEWALK_COLORS.curbRiser);
+  const backWallColor = new THREE.Color(RAISED_SIDEWALK_COLORS.backWall);
+
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const colors: number[] = [];
+  const uvs: number[] = [];
+
+  const pushSidewalkEndCap = (
+    pt: RaisedSidewalkPoint,
+    adjPt: RaisedSidewalkPoint,
+    subY: number,
+    curbFrac: number,
+  ) => {
+    if (internalEnds.has(pt)) return;
+    const capNorm = horizontalOutwardNormal(
+      pt.inner,
+      pt.outer,
+      pt.curb[0] - adjPt.curb[0],
+      pt.curb[1] - adjPt.curb[1],
+    );
+    if (!capNorm) return;
+    const hasCurb = curbFrac > 1e-6 && curbFrac < 1 - 1e-6;
+    const fracs = pt.seamProfile?.length
+      ? pt.seamProfile.map((s) => s.frac)
+      : hasCurb
+        ? [0, curbFrac, 1]
+        : [0, 1];
+    for (let k = 0; k < fracs.length - 1; k += 1) {
+      const fL = fracs[k]!;
+      const fR = fracs[k + 1]!;
+      if (fR - fL <= 1e-6) continue;
+      const pL = raisedSidewalkPointPosAt(pt, fL, curbFrac);
+      const pR = raisedSidewalkPointPosAt(pt, fR, curbFrac);
+      const yL = raisedSidewalkPointTopYAt(pt, fL);
+      const yR = raisedSidewalkPointTopYAt(pt, fR);
+      pushOrientedQuad(
+        positions,
+        normals,
+        colors,
+        uvs,
+        [pL[0], subY, pL[1]],
+        [pR[0], subY, pR[1]],
+        [pR[0], yR, pR[1]],
+        [pL[0], yL, pL[1]],
+        capNorm[0],
+        capNorm[1],
+        capNorm[2],
+        hasCurb && fR <= curbFrac + 1e-4 ? curbRiserColor : backWallColor,
+      );
+    }
+  };
+
+  for (const run of runs) {
+    const pts = run.points;
+    if (pts.length < 2) continue;
+    const subY = run.substrateY;
+    const curbFrac = run.width > 1e-6 ? run.curbWidth / run.width : 0;
+
+    pushSidewalkEndCap(pts[0]!, pts[1]!, subY, curbFrac);
+
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const p0 = pts[i]!;
+      const p1 = pts[i + 1]!;
+      const inMidX = (p0.inner[0] + p1.inner[0]) * 0.5;
+      const inMidZ = (p0.inner[1] + p1.inner[1]) * 0.5;
+      const outMidX = (p0.outer[0] + p1.outer[0]) * 0.5;
+      const outMidZ = (p0.outer[1] + p1.outer[1]) * 0.5;
+      const toStreetX = inMidX - outMidX;
+      const toStreetZ = inMidZ - outMidZ;
+
+      for (const strip of raisedSidewalkSegmentStrips(p0, p1, curbFrac)) {
+        pushUpwardTopQuad(
+          positions,
+          normals,
+          colors,
+          uvs,
+          [strip.a0[0], strip.yA0, strip.a0[1]],
+          [strip.a1[0], strip.yA1, strip.a1[1]],
+          [strip.b1[0], strip.yB1, strip.b1[1]],
+          [strip.b0[0], strip.yB0, strip.b0[1]],
+          strip.isCurb ? curbTopColor : pavingTopColor,
+        );
+      }
+
+      const topY0In = raisedSidewalkPointTopYAt(p0, 0);
+      const topY1In = raisedSidewalkPointTopYAt(p1, 0);
+      const riserNorm = horizontalOutwardNormal(p0.inner, p1.inner, toStreetX, toStreetZ);
+      if (riserNorm) {
+        pushOrientedQuad(
+          positions,
+          normals,
+          colors,
+          uvs,
+          [p0.inner[0], subY, p0.inner[1]],
+          [p1.inner[0], subY, p1.inner[1]],
+          [p1.inner[0], topY1In, p1.inner[1]],
+          [p0.inner[0], topY0In, p0.inner[1]],
+          riserNorm[0],
+          riserNorm[1],
+          riserNorm[2],
+          curbRiserColor,
+        );
+      }
+
+      const topY0Out = raisedSidewalkPointTopYAt(p0, 1);
+      const topY1Out = raisedSidewalkPointTopYAt(p1, 1);
+      const backNorm = horizontalOutwardNormal(p0.outer, p1.outer, -toStreetX, -toStreetZ);
+      if (backNorm) {
+        pushOrientedQuad(
+          positions,
+          normals,
+          colors,
+          uvs,
+          [p0.outer[0], subY, p0.outer[1]],
+          [p1.outer[0], subY, p1.outer[1]],
+          [p1.outer[0], topY1Out, p1.outer[1]],
+          [p0.outer[0], topY0Out, p0.outer[1]],
+          backNorm[0],
+          backNorm[1],
+          backNorm[2],
+          backWallColor,
+        );
+      }
+    }
+
+    pushSidewalkEndCap(pts[pts.length - 1]!, pts[pts.length - 2]!, subY, curbFrac);
+  }
+
+  if (positions.length === 0) {
+    return null;
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  if (includeShadingAttrs) {
+    geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+    geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+  }
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+function buildSingleRaisedSidewalkMesh(
+  runs: readonly RaisedSidewalkRun[],
+  meshName: string,
+  origin: "source" | "estimated_procedural",
+  countsByOrigin: RaisedSidewalkPlan["countsByOrigin"],
+  internalEnds: ReadonlySet<RaisedSidewalkPoint>,
+  disposables: Disposable[],
+): {
+  mesh: THREE.Mesh;
+  material: THREE.MeshStandardMaterial;
+} | null {
+  const geometry = buildRaisedSidewalkGeometry(runs, true, internalEnds);
+  if (!geometry) {
+    return null;
+  }
+
+  const material = new THREE.MeshStandardMaterial({
+    color: "#ffffff",
+    vertexColors: true,
+    roughness: RAISED_SIDEWALK_DRY_ROUGHNESS,
+    metalness: 0,
+  });
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.name = meshName;
+  mesh.receiveShadow = true;
+  mesh.castShadow = false;
+  mesh.raycast = () => {};
+  mesh.userData = {
+    nonPickable: true,
+    origin,
+    runCount: runs.length,
+    countsByOrigin,
+  };
+  disposables.push(geometry, material);
+  return { mesh, material };
+}
+
+function createRaisedSidewalkMeshes(
+  plan: RaisedSidewalkPlan,
+  disposables: Disposable[],
+): {
+  sourceMesh: THREE.Mesh | null;
+  estimatedMesh: THREE.Mesh | null;
+  sourcePickProxyGroup: THREE.Group | null;
+  sourcePickProxies: THREE.Mesh[];
+  materials: THREE.MeshStandardMaterial[];
+} {
+  const sourceRuns = plan.runs.filter((run) => run.origin === "source");
+  const estimatedRuns = plan.runs.filter((run) => run.origin === "estimated_procedural");
+  // Source geometry must remain closed when confidence mode hides the estimated batch.
+  const sourceInternalEnds = internalSidewalkEnds(sourceRuns);
+  const sourceBatch = buildSingleRaisedSidewalkMesh(
+    sourceRuns,
+    "raised-sidewalks:source",
+    "source",
+    plan.countsByOrigin,
+    sourceInternalEnds,
+    disposables,
+  );
+  const estimatedBatch = buildSingleRaisedSidewalkMesh(
+    estimatedRuns,
+    "raised-sidewalks:mesh",
+    "estimated_procedural",
+    plan.countsByOrigin,
+    internalSidewalkEnds(estimatedRuns),
+    disposables,
+  );
+  let sourcePickProxyGroup: THREE.Group | null = null;
+  const sourcePickProxies: THREE.Mesh[] = [];
+  const materials: THREE.MeshStandardMaterial[] = [];
+  if (sourceBatch) materials.push(sourceBatch.material);
+  if (estimatedBatch) materials.push(estimatedBatch.material);
+  if (sourceRuns.length > 0) {
+    const byRoad = new Map<string, RaisedSidewalkRun[]>();
+    for (const run of sourceRuns) {
+      const list = byRoad.get(run.roadId);
+      if (list) list.push(run);
+      else byRoad.set(run.roadId, [run]);
+    }
+    const group = new THREE.Group();
+    group.name = "raised-sidewalks:source-pick-proxies";
+    for (const [roadId, roadRuns] of byRoad) {
+      const proxyGeo = buildRaisedSidewalkGeometry(roadRuns, true, sourceInternalEnds);
+      if (!proxyGeo) continue;
+      const proxyMat = new THREE.MeshStandardMaterial({
+        color: "#ffffff",
+        vertexColors: true,
+        roughness: RAISED_SIDEWALK_DRY_ROUGHNESS,
+        metalness: 0,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      });
+      disposables.push(proxyGeo, proxyMat);
+      materials.push(proxyMat);
+      const proxy = new THREE.Mesh(proxyGeo, proxyMat);
+      proxy.name = `raised-sidewalk-pick:${roadId}`;
+      proxy.layers.set(FEATURE_PICK_LAYER);
+      proxy.castShadow = false;
+      proxy.receiveShadow = true;
+      proxy.userData = {
+        featureId: roadId,
+        featureType: "road",
+        origin: "source",
+      };
+      group.add(proxy);
+      sourcePickProxies.push(proxy);
+    }
+    if (group.children.length > 0) sourcePickProxyGroup = group;
+  }
+  return {
+    sourceMesh: sourceBatch?.mesh ?? null,
+    estimatedMesh: estimatedBatch?.mesh ?? null,
+    sourcePickProxyGroup,
+    sourcePickProxies,
+    materials,
+  };
 }
 
 function appendUpwardTriangle(
@@ -806,124 +1228,26 @@ function appendUpwardTriangle(
 }
 
 function addRoadJunctionCoverage(roads: RoadSegment[], roadMeshes: Map<RoadSegment, THREE.Mesh>) {
-  const endpointGroups: RoadEndpoint[][] = [];
-  const endpointBuckets = new Map<string, Set<RoadEndpoint[]>>();
-  const cellKey = (x: number, z: number) => `${x}:${z}`;
-
-  roads.forEach((road) => {
-    if (
-      road.polylineENU.length < 2 ||
-      !road.carriagewayWidth ||
-      (road.structure !== undefined && road.structure !== "surface")
-    )
-      return;
-
-    ([true, false] as const).forEach((atStart) => {
-      const point = atStart ? road.polylineENU[0]! : road.polylineENU.at(-1)!;
-      const cellX = Math.floor(point[0] / ROAD_NODE_TOLERANCE_METRES);
-      const cellZ = Math.floor(point[1] / ROAD_NODE_TOLERANCE_METRES);
-      let matchingGroup: RoadEndpoint[] | undefined;
-      const seenGroups = new Set<RoadEndpoint[]>();
-
-      for (let offsetX = -1; offsetX <= 1 && !matchingGroup; offsetX += 1) {
-        for (let offsetZ = -1; offsetZ <= 1 && !matchingGroup; offsetZ += 1) {
-          const candidates = endpointBuckets.get(cellKey(cellX + offsetX, cellZ + offsetZ));
-          if (!candidates) continue;
-          for (const candidate of candidates) {
-            if (seenGroups.has(candidate)) continue;
-            seenGroups.add(candidate);
-            const anchor = candidate[0]!.point;
-            if (
-              Math.hypot(point[0] - anchor[0], point[1] - anchor[1]) <= ROAD_NODE_TOLERANCE_METRES
-            ) {
-              matchingGroup = candidate;
-              break;
-            }
-          }
-        }
-      }
-
-      const endpoint: RoadEndpoint = { road, atStart, point };
-      if (!matchingGroup) {
-        matchingGroup = [endpoint];
-        endpointGroups.push(matchingGroup);
-      } else {
-        matchingGroup.push(endpoint);
-      }
-
-      const key = cellKey(cellX, cellZ);
-      const bucket = endpointBuckets.get(key) ?? new Set<RoadEndpoint[]>();
-      bucket.add(matchingGroup);
-      endpointBuckets.set(key, bucket);
-    });
-  });
-
   const positionsByMesh = new Map<THREE.Mesh, number[]>();
   const patchesByMesh = new Map<THREE.Mesh, number>();
   const patchTrianglesByMesh = new Map<THREE.Mesh, number>();
 
-  endpointGroups.forEach((endpoints) => {
-    if (endpoints.length < 2) return;
-    const byElevationLayer = new Map<number, RoadEndpoint[]>();
-    endpoints.forEach((endpoint) => {
-      const layerEndpoints = byElevationLayer.get(endpoint.road.elevationLayer) ?? [];
-      layerEndpoints.push(endpoint);
-      byElevationLayer.set(endpoint.road.elevationLayer, layerEndpoints);
-    });
-
-    byElevationLayer.forEach((layerEndpoints) => {
-      const elevationGroups: Array<{ y: number; endpoints: RoadEndpoint[] }> = [];
-      layerEndpoints.forEach((endpoint) => {
-        const y = roadDisplayElevation(endpoint.road);
-        const elevationGroup = elevationGroups.find(
-          (candidate) => Math.abs(candidate.y - y) <= ROAD_NODE_TOLERANCE_METRES,
-        );
-        if (elevationGroup) elevationGroup.endpoints.push(endpoint);
-        else elevationGroups.push({ y, endpoints: [endpoint] });
-      });
-
-      elevationGroups.forEach(({ y, endpoints: sameElevationEndpoints }) => {
-        if (sameElevationEndpoints.length < 2) return;
-        const boundaryPoints: Position2[] = [];
-        sameElevationEndpoints.forEach(({ road, atStart }) => {
-          const halfWidth = road.carriagewayWidth! / 2;
-          const left = offsetPolyline(road.polylineENU, halfWidth);
-          const right = offsetPolyline(road.polylineENU, -halfWidth);
-          const endpointIndex = atStart ? 0 : road.polylineENU.length - 1;
-          const leftPoint = left[endpointIndex];
-          const rightPoint = right[endpointIndex];
-          if (leftPoint && rightPoint) boundaryPoints.push(leftPoint, rightPoint);
-        });
-
-        const hull = convexHull(boundaryPoints);
-        if (hull.length < 3 || polygonArea(hull) < 1e-3) return;
-        const dominantEndpoint = sameElevationEndpoints.reduce((best, candidate) => {
-          const bestRank = roadDominanceRank(best.road);
-          const candidateRank = roadDominanceRank(candidate.road);
-          if (candidateRank !== bestRank) return candidateRank > bestRank ? candidate : best;
-          return (candidate.road.carriagewayWidth ?? 0) > (best.road.carriagewayWidth ?? 0)
-            ? candidate
-            : best;
-        });
-        const targetMesh = roadMeshes.get(dominantEndpoint.road);
-        if (!targetMesh) return;
-
-        const renderY = roadSurfaceRenderElevation(dominantEndpoint.road);
-        const positions =
-          positionsByMesh.get(targetMesh) ??
-          Array.from(targetMesh.geometry.getAttribute("position").array);
-        for (let index = 1; index < hull.length - 1; index += 1) {
-          appendUpwardTriangle(positions, hull[0]!, hull[index]!, hull[index + 1]!, renderY);
-        }
-        positionsByMesh.set(targetMesh, positions);
-        patchesByMesh.set(targetMesh, (patchesByMesh.get(targetMesh) ?? 0) + 1);
-        patchTrianglesByMesh.set(
-          targetMesh,
-          (patchTrianglesByMesh.get(targetMesh) ?? 0) + hull.length - 2,
-        );
-      });
-    });
-  });
+  for (const { hull, dominantRoad, renderY } of computeRoadJunctionHulls(roads)) {
+    const targetMesh = roadMeshes.get(dominantRoad);
+    if (!targetMesh) continue;
+    const positions =
+      positionsByMesh.get(targetMesh) ??
+      Array.from(targetMesh.geometry.getAttribute("position").array);
+    for (let index = 1; index < hull.length - 1; index += 1) {
+      appendUpwardTriangle(positions, hull[0]!, hull[index]!, hull[index + 1]!, renderY);
+    }
+    positionsByMesh.set(targetMesh, positions);
+    patchesByMesh.set(targetMesh, (patchesByMesh.get(targetMesh) ?? 0) + 1);
+    patchTrianglesByMesh.set(
+      targetMesh,
+      (patchTrianglesByMesh.get(targetMesh) ?? 0) + hull.length - 2,
+    );
+  }
 
   positionsByMesh.forEach((positions, mesh) => {
     mesh.geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
@@ -947,9 +1271,13 @@ function addRoad(
     style: ReturnType<typeof resolveRoadSurfaceStyle>,
   ) => THREE.MeshStandardMaterial,
   sidewalkMaterialFactory: MaterialFactory,
+  getEstimatedStructureSidewalkMaterial: () => THREE.Material,
   disposables: Disposable[],
+  estimatedStructureSidewalkGroup: THREE.Group,
+  structureSidewalkPieces: readonly StructureSidewalkPiece[] | undefined,
 ): THREE.Mesh | null {
-  if (road.polylineENU.length < 2 || !road.carriagewayWidth) return null;
+  const pts = dedupeConsecutivePolylinePoints(road.polylineENU);
+  if (pts.length < 2 || !road.carriagewayWidth) return null;
   const surfaceStyle = resolveRoadSurfaceStyle(road);
   const roadGroup = new THREE.Group();
   roadGroup.name = `road:${road.localId}`;
@@ -961,35 +1289,40 @@ function addRoad(
     surfaceStyle: surfaceStyle.styleClass,
   };
   const halfCarriageway = road.carriagewayWidth / 2;
-  const left = offsetPolyline(road.polylineENU, halfCarriageway);
-  const right = offsetPolyline(road.polylineENU, -halfCarriageway);
+  const left = offsetPolyline(pts, halfCarriageway);
+  const right = offsetPolyline(pts, -halfCarriageway);
   // Explicit surveyed baseElevation wins; otherwise stratify structural layer and dominance rank to avoid coplanar z-fighting.
   const y = roadSurfaceRenderElevation(road);
   const carriageway = createStrip(left, right, y, roadSurfaceMaterial(surfaceStyle), disposables);
   roadGroup.add(carriageway);
 
-  const [leftSidewalk = 0, rightSidewalk = 0] = road.sidewalkWidths ?? [];
-  if (leftSidewalk > 0) {
-    roadGroup.add(
-      createStrip(
-        offsetPolyline(road.polylineENU, halfCarriageway + leftSidewalk),
-        left,
-        y + 0.1,
-        sidewalkMaterialFactory("#aaa393", 0.95, 0),
-        disposables,
-      ),
-    );
-  }
-  if (rightSidewalk > 0) {
-    roadGroup.add(
-      createStrip(
-        right,
-        offsetPolyline(road.polylineENU, -(halfCarriageway + rightSidewalk)),
-        y + 0.1,
-        sidewalkMaterialFactory("#aaa393", 0.95, 0),
-        disposables,
-      ),
-    );
+  if (structureSidewalkPieces && structureSidewalkPieces.length > 0) {
+    for (const side of [1, -1] as const) {
+      const sidePieces = structureSidewalkPieces.filter((piece) => piece.side === side);
+      if (sidePieces.length === 0) continue;
+      const sideTriangles = sidePieces.flatMap((piece) => piece.triangles);
+      const isSourced = sidePieces[0]!.origin === "source";
+      const strip = createTrianglesMesh(
+        sideTriangles,
+        sidePieces[0]!.renderY,
+        isSourced
+          ? sidewalkMaterialFactory("#aaa393", 0.95, 0)
+          : getEstimatedStructureSidewalkMaterial(),
+        isSourced ? disposables : undefined,
+      );
+      if (isSourced) {
+        roadGroup.add(strip);
+      } else {
+        strip.raycast = () => {};
+        strip.userData = {
+          origin: "estimated_procedural",
+          estimated: true,
+          nonPickable: true,
+          roadId: road.localId,
+        };
+        estimatedStructureSidewalkGroup.add(strip);
+      }
+    }
   }
   group.add(roadGroup);
   return carriageway;
@@ -1441,7 +1774,7 @@ function addEstimatedMassingItem(
   group.add(itemGroup);
 }
 
-function createMassingFacadesMesh(
+export function createMassingFacadesMesh(
   instances: readonly PlannedFacadeInstance[],
   disposables: Disposable[],
 ): THREE.InstancedMesh | null {
@@ -1505,12 +1838,182 @@ function createMassingFacadesMesh(
   return instanced;
 }
 
+export function createUrbanInfillGroup(
+  infillPlan: UrbanInfillPlan | null | undefined,
+  disposables: Disposable[],
+): THREE.Group | null {
+  if (!infillPlan || infillPlan.items.length === 0) return null;
+
+  const infillGroup = new THREE.Group();
+  infillGroup.name = "estimated-urban-infill";
+  infillGroup.userData = {
+    nonPickable: true,
+    origin: infillPlan.origin,
+    estimated: true,
+    algoVersion: infillPlan.algoVersion,
+    seed: infillPlan.seed,
+    provenance: { origin: infillPlan.origin, estimated: true },
+  };
+
+  const shellGeometry = new THREE.BoxGeometry(1, 1, 1);
+  const shellMaterial = new THREE.MeshStandardMaterial({ roughness: 0.88, metalness: 0.02 });
+  const shellsMesh = new THREE.InstancedMesh(shellGeometry, shellMaterial, infillPlan.items.length);
+  shellsMesh.name = "infill-shells:instanced";
+  shellsMesh.castShadow = true;
+  shellsMesh.receiveShadow = true;
+  shellsMesh.raycast = () => {};
+  shellsMesh.userData = {
+    nonPickable: true,
+    origin: infillPlan.origin,
+    estimated: true,
+  };
+
+  const vecX = new THREE.Vector3();
+  const vecY = new THREE.Vector3();
+  const vecZ = new THREE.Vector3();
+  const matrix = new THREE.Matrix4();
+  const colorCache = new Map<string, THREE.Color>();
+  const getColor = (hex: string) => {
+    let color = colorCache.get(hex);
+    if (!color) {
+      color = new THREE.Color(hex);
+      colorCache.set(hex, color);
+    }
+    return color;
+  };
+
+  const bandInstances: Array<{
+    x: number;
+    y: number;
+    z: number;
+    w: number;
+    h: number;
+    d: number;
+    ox: number;
+    oz: number;
+    color: string;
+  }> = [];
+
+  for (let index = 0; index < infillPlan.items.length; index += 1) {
+    const item = infillPlan.items[index]!;
+    const frame = infillItemFrame(item);
+    const c = frame.cos;
+    const s = frame.sin;
+    vecX.set(c * item.width, 0, s * item.width);
+    vecY.set(0, item.heightMetres, 0);
+    vecZ.set(-s * item.depth, 0, c * item.depth);
+    matrix.makeBasis(vecX, vecY, vecZ);
+    const cy = item.heightMetres * 0.5;
+    matrix.setPosition(item.center[0], cy, item.center[1]);
+    shellsMesh.setMatrixAt(index, matrix);
+    shellsMesh.setColorAt(index, getColor(item.bodyColor));
+
+    const ox = frame.ox;
+    const oz = frame.oz;
+    const fx = frame.frontCenter[0];
+    const fz = frame.frontCenter[1];
+    const shutterHeight = Math.min(2.3, item.heightMetres * 0.28);
+    const shutterDepth = INFILL_FACADE_PROTRUSION_METRES;
+    bandInstances.push({
+      x: fx + ox * (shutterDepth * 0.5),
+      y: shutterHeight * 0.5 + 0.04,
+      z: fz + oz * (shutterDepth * 0.5),
+      w: item.width * 0.72,
+      h: shutterHeight,
+      d: shutterDepth,
+      ox,
+      oz,
+      color: item.shutterColor,
+    });
+    const bandDepth = Math.min(0.045, INFILL_FACADE_PROTRUSION_METRES);
+    const bandCenterOffset = Math.min(
+      0.022,
+      Math.max(0, INFILL_FACADE_PROTRUSION_METRES - bandDepth * 0.5),
+    );
+    for (let floor = 1; floor < item.floors; floor += 1) {
+      bandInstances.push({
+        x: fx + ox * bandCenterOffset,
+        y: (floor * item.heightMetres) / item.floors,
+        z: fz + oz * bandCenterOffset,
+        w: item.width * 0.96,
+        h: 0.18,
+        d: bandDepth,
+        ox,
+        oz,
+        color: item.bandColor,
+      });
+    }
+    const parapetDepth = INFILL_FACADE_PROTRUSION_METRES;
+    const parapetCenterOffset = Math.min(
+      0.022,
+      Math.max(0, INFILL_FACADE_PROTRUSION_METRES - parapetDepth * 0.5),
+    );
+    bandInstances.push({
+      x: fx + ox * parapetCenterOffset,
+      y: item.heightMetres - 0.12,
+      z: fz + oz * parapetCenterOffset,
+      w: item.width * 0.98,
+      h: 0.2,
+      d: parapetDepth,
+      ox,
+      oz,
+      color: item.bandColor,
+    });
+  }
+
+  shellsMesh.instanceMatrix.needsUpdate = true;
+  if (shellsMesh.instanceColor) shellsMesh.instanceColor.needsUpdate = true;
+  shellsMesh.computeBoundingBox();
+  shellsMesh.computeBoundingSphere();
+  infillGroup.add(shellsMesh);
+  disposables.push(shellGeometry, shellMaterial, shellsMesh);
+
+  let meshCount = 1;
+  if (bandInstances.length > 0) {
+    const bandGeometry = new THREE.BoxGeometry(1, 1, 1);
+    const bandMaterial = new THREE.MeshLambertMaterial();
+    const bandsMesh = new THREE.InstancedMesh(bandGeometry, bandMaterial, bandInstances.length);
+    bandsMesh.name = "infill-facade-bands:instanced";
+    bandsMesh.castShadow = false;
+    bandsMesh.receiveShadow = false;
+    bandsMesh.raycast = () => {};
+    bandsMesh.userData = {
+      nonPickable: true,
+      origin: infillPlan.origin,
+      estimated: true,
+    };
+
+    for (let index = 0; index < bandInstances.length; index += 1) {
+      const band = bandInstances[index]!;
+      vecX.set(band.oz * band.w, 0, -band.ox * band.w);
+      vecY.set(0, band.h, 0);
+      vecZ.set(band.ox * band.d, 0, band.oz * band.d);
+      matrix.makeBasis(vecX, vecY, vecZ);
+      matrix.setPosition(band.x, band.y, band.z);
+      bandsMesh.setMatrixAt(index, matrix);
+      bandsMesh.setColorAt(index, getColor(band.color));
+    }
+
+    bandsMesh.instanceMatrix.needsUpdate = true;
+    if (bandsMesh.instanceColor) bandsMesh.instanceColor.needsUpdate = true;
+    bandsMesh.computeBoundingBox();
+    bandsMesh.computeBoundingSphere();
+    infillGroup.add(bandsMesh);
+    disposables.push(bandGeometry, bandMaterial, bandsMesh);
+    meshCount += 1;
+  }
+
+  infillGroup.userData["meshCount"] = meshCount;
+  return infillGroup;
+}
+
 export function buildWorldMeshes(
   world: WorldData,
   materialFactory: MaterialFactory,
   labelLanguage?: "vi" | "en",
   massingPlan?: MassingPlan | null,
   facadePlan?: MassingFacadePlan | null,
+  infillPlan?: UrbanInfillPlan | null,
 ): WorldMeshBundle {
   const disposables: Disposable[] = [];
   const group = new THREE.Group();
@@ -1528,19 +2031,6 @@ export function buildWorldMeshes(
   });
 
   const roadMaterials = new Map<string, THREE.MeshStandardMaterial>();
-  const roadMaterialFactory: MaterialFactory = (color, roughness = 0.82, metalness = 0) => {
-    const key = `${color}:${roughness}:${metalness}`;
-    let material = roadMaterials.get(key);
-    if (!material) {
-      material = materialFactory(color, roughness, metalness).clone();
-      material.polygonOffset = true;
-      material.polygonOffsetFactor = -1;
-      material.polygonOffsetUnits = -1;
-      roadMaterials.set(key, material);
-      disposables.push(material);
-    }
-    return material;
-  };
   const asphaltGrainTexture =
     world.roads.length > 0 ? createAsphaltGrainTexture(disposables) : null;
   const roadSurfaceMaterial = (style: ReturnType<typeof resolveRoadSurfaceStyle>) => {
@@ -1663,8 +2153,35 @@ export function buildWorldMeshes(
     });
   }
 
+  const structureSidewalksByRoad = new Map<string, StructureSidewalkPiece[]>();
+  for (const piece of getCachedStructureSidewalks(world)) {
+    const list = structureSidewalksByRoad.get(piece.roadId);
+    if (list) list.push(piece);
+    else structureSidewalksByRoad.set(piece.roadId, [piece]);
+  }
+  let estimatedStructureSidewalkMaterial: THREE.Material | null = null;
+  const getEstimatedStructureSidewalkMaterial = () => {
+    estimatedStructureSidewalkMaterial ??= materialFactory("#aaa393", 0.95, 0);
+    return estimatedStructureSidewalkMaterial;
+  };
+  const estimatedStructureSidewalkGroup = new THREE.Group();
+  estimatedStructureSidewalkGroup.name = "estimated-structure-sidewalks";
+  estimatedStructureSidewalkGroup.userData = {
+    origin: "estimated_procedural",
+    estimated: true,
+    nonPickable: true,
+  };
   world.roads.forEach((road) => {
-    const mesh = addRoad(road, layers.roads, roadSurfaceMaterial, roadMaterialFactory, disposables);
+    const mesh = addRoad(
+      road,
+      layers.roads,
+      roadSurfaceMaterial,
+      materialFactory,
+      getEstimatedStructureSidewalkMaterial,
+      disposables,
+      estimatedStructureSidewalkGroup,
+      structureSidewalksByRoad.get(road.localId),
+    );
     if (mesh) roadMeshes.set(road, mesh);
   });
   addRoadJunctionCoverage(world.roads, roadMeshes);
@@ -1701,11 +2218,30 @@ export function buildWorldMeshes(
   addHomeLotTreatment(world, layers.buildings, materialFactory, disposables);
   mergeStaticLayer(layers.roads, disposables, pickProxies, mergedStaticMeshes);
   mergeStaticLayer(layers.buildings, disposables, pickProxies, mergedStaticMeshes);
+  if (estimatedStructureSidewalkGroup.children.length > 0) {
+    mergeNonPickableGroup(
+      estimatedStructureSidewalkGroup,
+      disposables,
+      "estimated-structure-sidewalks:mesh",
+    );
+    layers.roads.add(estimatedStructureSidewalkGroup);
+  }
   const streetTrimPlan = getStreetTrimPlan(world);
   const streetTrimBatch = createStreetTrimGroup(streetTrimPlan.quads, disposables);
   const estimatedStreetStylingGroup = streetTrimBatch.group;
   if (estimatedStreetStylingGroup) {
     layers.roads.add(estimatedStreetStylingGroup);
+  }
+  const raisedSidewalkPlan = getCachedRaisedSidewalks(world);
+  const raisedSidewalkBatches = createRaisedSidewalkMeshes(raisedSidewalkPlan, disposables);
+  if (raisedSidewalkBatches.sourceMesh) {
+    layers.roads.add(raisedSidewalkBatches.sourceMesh);
+  }
+  if (raisedSidewalkBatches.sourcePickProxyGroup) {
+    layers.roads.add(raisedSidewalkBatches.sourcePickProxyGroup);
+  }
+  if (raisedSidewalkBatches.estimatedMesh) {
+    layers.roads.add(raisedSidewalkBatches.estimatedMesh);
   }
   const activeStyleClasses = Object.entries(streetTrimPlan.styledRoadCounts)
     .filter(([, count]) => count > 0)
@@ -1716,6 +2252,11 @@ export function buildWorldMeshes(
     styledRoadCounts: streetTrimPlan.styledRoadCounts,
     countsByKind: streetTrimPlan.countsByKind,
     trimMeshCount: streetTrimBatch.mesh ? 1 : 0,
+    raisedSidewalkMeshCount:
+      (raisedSidewalkBatches.sourceMesh ? 1 : 0) + (raisedSidewalkBatches.estimatedMesh ? 1 : 0),
+    raisedSidewalkOrigin: raisedSidewalkPlan.origin,
+    raisedSidewalkRunCount: raisedSidewalkPlan.runs.length,
+    raisedSidewalkCountsByOrigin: raisedSidewalkPlan.countsByOrigin,
   };
   if (massingPlan && massingPlan.items.length > 0) {
     const canonicalById = new Map(world.buildings.map((building) => [building.localId, building]));
@@ -1777,6 +2318,15 @@ export function buildWorldMeshes(
       estimatedMassingGroup = null;
     }
   }
+  const estimatedUrbanInfillGroup = createUrbanInfillGroup(infillPlan, disposables);
+  if (estimatedUrbanInfillGroup) {
+    layers.buildings.add(estimatedUrbanInfillGroup);
+  }
+  layers.buildings.userData["urbanInfill"] = {
+    origin: infillPlan?.origin ?? "none",
+    itemCount: infillPlan?.items.length ?? 0,
+    meshCount: (estimatedUrbanInfillGroup?.userData["meshCount"] as number | undefined) ?? 0,
+  };
   rebuildLabels(currentLabelLanguage);
   addTrees(world, layers.trees, materialFactory, disposables);
   addProps(world, layers.props, materialFactory, disposables);
@@ -1790,7 +2340,13 @@ export function buildWorldMeshes(
   }
 
   group.traverse((object) => {
-    if (!(object instanceof THREE.Mesh) || object.userData["mergedStatic"]) return;
+    if (
+      !(object instanceof THREE.Mesh) ||
+      object.userData["mergedStatic"] ||
+      object.userData["pickProxyOnly"]
+    ) {
+      return;
+    }
     let owner: THREE.Object3D | null = object;
     while (owner && owner !== group && !owner.userData["featureId"]) owner = owner.parent;
     if (owner?.userData["featureId"]) confidenceOriginals.set(object, object.material);
@@ -1808,7 +2364,24 @@ export function buildWorldMeshes(
     if (estimatedStreetStylingGroup) {
       estimatedStreetStylingGroup.visible = !confidenceVisible;
     }
+    if (estimatedStructureSidewalkGroup.children.length > 0) {
+      estimatedStructureSidewalkGroup.visible = !confidenceVisible;
+    }
+    if (raisedSidewalkBatches.estimatedMesh) {
+      raisedSidewalkBatches.estimatedMesh.visible = !confidenceVisible;
+    }
+    if (raisedSidewalkBatches.sourceMesh) {
+      raisedSidewalkBatches.sourceMesh.visible = true;
+    }
+    raisedSidewalkBatches.sourcePickProxies.forEach((proxy) => {
+      const isSelectedProxy =
+        selectedFeatureId !== null && proxy.userData["featureId"] === selectedFeatureId;
+      proxy.layers.set(isSelectedProxy ? 0 : FEATURE_PICK_LAYER);
+    });
     focalStreetscape?.setInspecting(confidenceVisible);
+    if (estimatedUrbanInfillGroup) {
+      estimatedUrbanInfillGroup.visible = !confidenceVisible;
+    }
     if (estimatedMassingGroup) {
       // Geometry confidence inspects canonical heights only; hide procedural massing while active.
       estimatedMassingGroup.visible = !confidenceVisible;
@@ -1884,6 +2457,10 @@ export function buildWorldMeshes(
         streetTrimBatch.material.roughness = wet
           ? Math.max(0.38, streetTrimBatch.dryRoughness - 0.42)
           : streetTrimBatch.dryRoughness;
+      }
+      for (const material of raisedSidewalkBatches.materials) {
+        material.roughness = wet ? RAISED_SIDEWALK_WET_ROUGHNESS : RAISED_SIDEWALK_DRY_ROUGHNESS;
+        material.color.set(wet ? "#989b96" : "#ffffff");
       }
       updatePresentation();
     },
