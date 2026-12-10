@@ -7,3 +7,4 @@ package-lock.json
 bun.lock
 routeTree.gen.ts
 src/world/data/*.json
+pipeline/data/home-300m/
