@@ -24,19 +24,19 @@ const sha = (plan: SurroundingsPlan) =>
 /** Per-tier goldens; regenerating them is an explicit, reviewed act (docs/SURROUNDINGS_GOLDEN.md). */
 const GOLDEN: Record<DetailTier, { sha256: string; trees: number; props: number }> = {
   low: {
-    sha256: "97704fcbb6ad3e60c86a49ed65e1639fbeb9f951f14382e2c74648e1bf748ed3",
+    sha256: "5ed4c1dc0e12d4d4b6d06f93bdf6bbd1052c049867bccbc11a3b5a338b6123ce",
     trees: 150,
     props: 80,
   },
   mid: {
-    sha256: "0470e95578570fc113a7b33a0bb53a923a38e9fedb0bc3f712d209cee2b3f938",
-    trees: 271,
+    sha256: "d8e51c1dba6c0e990287ce00a3f30d81bd661086d5df83c82c3a40cd828be12f",
+    trees: 240,
     props: 200,
   },
   high: {
-    sha256: "6d826d53dbf451e231ef07e339a560419e9a56f500a589ee697444f7789410a1",
-    trees: 271,
-    props: 369,
+    sha256: "807186274079c103bc3819f9880f5d31d80ba6e3edd6bc8cb3e02d9244aebb33",
+    trees: 240,
+    props: 333,
   },
 };
 
@@ -308,6 +308,7 @@ describe("no external network access from runtime code (Aegis condition 3)", () 
     "world/enrichment/parse.ts",
     "world/enrichment/planSurroundings.ts",
     "world/enrichment/planMassing.ts",
+    "world/enrichment/planUrbanInfill.ts",
     "world/enrichment/homeEnrichment.ts",
     "world/enrichment/defaults.ts",
     "engine/world/surroundingsMeshes.ts",
