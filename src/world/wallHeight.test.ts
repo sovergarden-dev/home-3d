@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { renderedBuildingElementTopElevation } from "./geometry";
+import type { SurfaceGeometry } from "./schema";
 import { assessWallHeight } from "./wallHeight";
 
 describe("assessWallHeight", () => {
@@ -64,5 +66,110 @@ describe("assessWallHeight", () => {
       status: "synthetic",
       renderedHeight: 10,
     });
+  });
+
+  it("renders inferred wall height derived with inferred roof evidence while keeping bare class priors unknown", () => {
+    expect(
+      assessWallHeight(
+        {
+          wallHeight: 7.2,
+          roofHeight: 2.8,
+          attributes: {
+            wallHeight: { source: "osm", quality: "inferred" },
+            roofHeight: { source: "osm", quality: "inferred" },
+          },
+        },
+        false,
+      ),
+    ).toEqual({ status: "inferred", renderedHeight: 7.2 });
+
+    expect(
+      assessWallHeight(
+        {
+          wallHeight: 7.2,
+          attributes: { wallHeight: { source: "osm", quality: "inferred" } },
+        },
+        false,
+      ),
+    ).toEqual({ status: "unknown", renderedHeight: 0 });
+  });
+
+  it("renders inferred wall height derived from inherited baseElevation provenance while rejecting unknown provenance", () => {
+    expect(
+      assessWallHeight(
+        {
+          wallHeight: 13.6,
+          attributes: {
+            wallHeight: { source: "osm", quality: "inferred" },
+            baseElevation: { source: "osm", quality: "inferred" },
+          },
+        },
+        false,
+      ),
+    ).toEqual({ status: "inferred", renderedHeight: 13.6 });
+
+    expect(
+      assessWallHeight(
+        {
+          wallHeight: 13.6,
+          attributes: {
+            wallHeight: { source: "osm", quality: "inferred" },
+            baseElevation: { source: "osm", quality: "unknown" },
+          },
+        },
+        false,
+      ),
+    ).toEqual({ status: "unknown", renderedHeight: 0 });
+  });
+
+  it("matches assessWallHeight in renderedBuildingElementTopElevation for bare inferred vs supported heights", () => {
+    const geometry: SurfaceGeometry = {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [6, 0],
+          [6, 6],
+          [0, 6],
+          [0, 0],
+        ],
+      ],
+    };
+    expect(
+      renderedBuildingElementTopElevation(
+        {
+          geometry,
+          wallHeight: 7.2,
+          attributes: { wallHeight: { source: "osm", quality: "inferred" } },
+        },
+        0,
+      ),
+    ).toEqual({ baseY: 0, topY: Infinity, heightKnown: false });
+
+    expect(
+      renderedBuildingElementTopElevation(
+        {
+          geometry,
+          wallHeight: 7.2,
+          levels: 2,
+          attributes: { wallHeight: { source: "osm", quality: "inferred" } },
+        },
+        0,
+      ),
+    ).toEqual({ baseY: 0, topY: 7.2, heightKnown: true });
+
+    expect(
+      renderedBuildingElementTopElevation(
+        {
+          geometry,
+          wallHeight: 7.2,
+          attributes: { wallHeight: { source: "osm", quality: "inferred" } },
+        },
+        0,
+        Infinity,
+        undefined,
+        true,
+      ),
+    ).toEqual({ baseY: 0, topY: 7.2, heightKnown: true });
   });
 });
