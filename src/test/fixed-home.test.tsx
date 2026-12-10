@@ -32,6 +32,8 @@ import {
   HANDCRAFTED_FOCAL_BUILDING_IDS,
 } from "@/engine/world/focalStreetscape";
 import { createLifeSimulation, resolveTrafficSignalPhase } from "@/engine/life/simulation";
+import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
+import { planMassing } from "@/world/enrichment/planMassing";
 import {
   FOCAL_BUILDING_SUBTITLES,
   resolveBuildingDisplayName,
@@ -153,7 +155,7 @@ describe("fixed home experience", () => {
     const packageSha256 = createHash("sha256").update(packageText).digest("hex");
     expect(packageSha256).toBe(HOME_GEOREFERENCE.packageSha256);
     expect(HOME_GEOREFERENCE.schemaVersion).toBe("1.0");
-    expect(HOME_GEOREFERENCE.origin).toEqual({ latitude: 10.752187, longitude: 106.659106 });
+    expect(HOME_GEOREFERENCE.origin).toEqual(homeGeoreferenceDocument.origin);
 
     expect(Object.isFrozen(HOME_NEIGHBORHOOD)).toBe(true);
     expect(Object.isFrozen(HOME_NEIGHBORHOOD.manifest)).toBe(true);
@@ -163,7 +165,7 @@ describe("fixed home experience", () => {
     expect(HOME_NEIGHBORHOOD.manifest.verificationStatus).toBe("REAL_WORLD_NOT_VERIFIED");
     expect(HOME_NEIGHBORHOOD.manifest.isSynthetic).toBe(false);
     expect(HOME_NEIGHBORHOOD.manifest.datasetRevision).toBe(
-      "h6-osm-overture-focal-180m-2026-11-28",
+      "h6-osm-overture-focal-300m-2026-12-02",
     );
     expect(HOME_NEIGHBORHOOD.manifest.sources?.map((source) => source.namespace)).toEqual([
       "osm-300m-primary",
@@ -172,7 +174,7 @@ describe("fixed home experience", () => {
       "owner-focal-block-2026-11",
     ]);
     expect(HOME_NEIGHBORHOOD.roads).toHaveLength(138);
-    expect(HOME_NEIGHBORHOOD.buildings).toHaveLength(339);
+    expect(HOME_NEIGHBORHOOD.buildings).toHaveLength(742);
     expect(HOME_NEIGHBORHOOD.lots).toHaveLength(0);
     expect(
       HOME_NEIGHBORHOOD.buildings.every((building) =>
@@ -334,8 +336,28 @@ describe("fixed home experience", () => {
     for (const paragraph of enDict.aboutBody) {
       expect(paragraph).not.toMatch(/street calls/i);
     }
+    expect(viDict.aboutBody.join(" ")).toMatch(/300 m/);
+    expect(viDict.aboutBody.join(" ")).toMatch(/công trình đã lập bản đồ/);
+    expect(viDict.aboutBody.join(" ")).toMatch(/không chọn được/);
+    expect(viDict.aboutBody.join(" ")).toMatch(/estimated_infill|lấp nền ước lượng/i);
     expect(viDict.aboutBody.join(" ")).toMatch(/Tết.*Trung Thu.*2K/);
+    expect(viDict.sceneControls).toContain(
+      "tâm tại ngôi nhà gần ngã tư Châu Văn Liêm × Trần Hưng Đạo",
+    );
+    expect(viDict.aboutBody[0]).toContain(
+      "tâm tại ngôi nhà gần ngã tư Châu Văn Liêm × Trần Hưng Đạo",
+    );
+    expect(enDict.aboutBody.join(" ")).toMatch(/300 m/);
+    expect(enDict.aboutBody.join(" ")).toMatch(/mapped building/);
+    expect(enDict.aboutBody.join(" ")).toMatch(/non-selectable/);
+    expect(enDict.aboutBody.join(" ")).toMatch(/estimated_infill|estimated background infill/i);
     expect(enDict.aboutBody.join(" ")).toMatch(/Tet.*Mid-Autumn.*2K/);
+    expect(enDict.sceneControls).toContain(
+      "centered on the house near the Chau Van Liem & Tran Hung Dao intersection",
+    );
+    expect(enDict.aboutBody[0]).toContain(
+      "centered on the house near the Chau Van Liem & Tran Hung Dao intersection",
+    );
     expect(viDict.aboutShortcuts.length).toBeGreaterThanOrEqual(4);
     expect(enDict.aboutShortcuts.length).toBe(viDict.aboutShortcuts.length);
   });
@@ -568,22 +590,37 @@ describe("private-world default and reset camera frame", () => {
     expect(resolveTrafficSignalPhase(12)).toEqual({ phaseIndex: 2, ns: "red", ew: "green" });
     expect(resolveTrafficSignalPhase(22)).toEqual({ phaseIndex: 3, ns: "red", ew: "yellow" });
 
-    const sim = createLifeSimulation(HOME_NEIGHBORHOOD, 90421, {
-      motorbikeToCarRatio: 6,
-      pedestriansPer100m: 3.5,
-      coreFocusRadius: 200,
-      signalIntersection: { centerX: -17, centerZ: 19, innerRadius: 14 },
-    });
-    for (let s = 0; s < 120; s++) sim.update(0.25, { tier: "mid", hour: 15.5, weather: "sunny" });
-    const snapshot = new Map(sim.agents.map((a) => [a.id, [a.x, a.z] as const]));
-    for (let s = 0; s < 120; s++) sim.update(0.25, { tier: "mid", hour: 15.5, weather: "sunny" });
+    const sim = createLifeSimulation(
+      HOME_NEIGHBORHOOD,
+      90421,
+      {
+        motorbikeToCarRatio: 6,
+        pedestriansPer100m: 3.5,
+        coreFocusRadius: 200,
+        signalIntersection: { centerX: -17, centerZ: 19, innerRadius: 14 },
+      },
+      planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!),
+    );
+    const stationaryAnchor = new Map<number, { x: number; z: number; sinceStep: number }>();
+    const stalledIds = new Set<number>();
+    for (let s = 0; s < 240; s++) {
+      sim.update(0.25, { tier: "mid", hour: 15.5, weather: "sunny" });
+      for (const a of sim.agents) {
+        if (!a.active || a.kind === "vendor") {
+          stationaryAnchor.delete(a.id);
+          continue;
+        }
+        const cur = stationaryAnchor.get(a.id);
+        if (!cur || Math.hypot(a.x - cur.x, a.z - cur.z) >= 0.1) {
+          stationaryAnchor.set(a.id, { x: a.x, z: a.z, sinceStep: s });
+        } else if (s - cur.sinceStep >= 120) {
+          stalledIds.add(a.id);
+        }
+      }
+    }
     const active = sim.agents.filter((a) => a.active);
-    const stalled = active.filter((a) => {
-      const prev = snapshot.get(a.id)!;
-      return a.kind !== "vendor" && Math.hypot(a.x - prev[0], a.z - prev[1]) < 0.1;
-    });
     expect(active.filter((a) => Math.hypot(a.x, a.z) <= 220).length).toBeGreaterThanOrEqual(100);
-    expect(stalled).toHaveLength(0);
+    expect([...stalledIds]).toHaveLength(0);
     sim.dispose();
   }, 20_000);
 
