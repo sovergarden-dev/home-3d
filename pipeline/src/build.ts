@@ -1,13 +1,14 @@
 import { applyWorldOverrides } from "../../src/world/overrides";
 import {
   WORLD_OVERRIDE_IDENTITY_SCHEME,
+  type Building,
   type WorldData,
   type WorldOverrideDocument,
   type WorldPackage,
 } from "../../src/world/schema";
 import { validateWorld } from "../../src/world/validate";
 import type { PipelineConfig } from "./config";
-import { conflateWorlds, type ConflationRule } from "./conflate";
+import { conflateWorlds, conflationPairKey, type ConflationRule } from "./conflate";
 import type { GeoJsonFeatureCollection } from "./normalize";
 import { normalizeGeoJsonSourceWithAliases } from "./normalize";
 import { createWorldBuildReport, type WorldBuildReport } from "./report";
@@ -17,6 +18,9 @@ export interface BuildWorldPackageOptions {
   conflationRules?: ConflationRule[] | undefined;
   secondarySources?: { source: GeoJsonFeatureCollection; config: PipelineConfig }[] | undefined;
   confirmedEmptyLots?: WorldData["lots"] | undefined;
+  autoResolveReciprocalConflation?: boolean | undefined;
+  failOnUnresolvedConflation?: boolean | undefined;
+  canKeepBoth?: ((primary: Building, duplicate: Building) => boolean) | undefined;
 }
 
 export interface BuildWorldPackageResult {
@@ -144,13 +148,21 @@ export function buildWorldPackage(
   let world = structuredClone(sourceWorlds[0]!) as WorldData;
   let conflationReport: WorldBuildReport["conflation"];
 
-  if (sourceWorlds.length > 1) {
+  if (
+    sourceWorlds.length > 1 ||
+    options?.autoResolveReciprocalConflation ||
+    options?.failOnUnresolvedConflation ||
+    (options?.conflationRules?.length ?? 0) > 0
+  ) {
     const rules = (options?.conflationRules ?? []).map((rule) => ({
       ...rule,
       primaryBuildingId: resolveId(rule.primaryBuildingId),
       duplicateBuildingId: resolveId(rule.duplicateBuildingId),
     }));
-    const conflated = conflateWorlds(sourceWorlds, rules);
+    const conflated = conflateWorlds(sourceWorlds, rules, {
+      autoResolveReciprocal: options?.autoResolveReciprocalConflation ?? false,
+      canKeepBoth: options?.canKeepBoth ?? (() => false),
+    });
     world = conflated.world;
     conflationReport = {
       resolved: conflated.report.resolved,
@@ -180,8 +192,30 @@ export function buildWorldPackage(
       throw new Error(`PIPELINE_OVERRIDE_FAILED:${overrideResult.issues[0]}`);
     }
     world = overrideResult.world;
+    if (conflationReport && migratedOverrides.overrides.some(({ patch }) =>
+      patch.operation.includes("building"),
+    )) {
+      // Overrides act on survivors: audit their effective volumes, without applying more suppressions.
+      const byId = new Map(world.buildings.map((building) => [building.localId, building]));
+      const survivingSources = sourceWorlds.map((source) => ({
+        ...source,
+        buildings: source.buildings.flatMap(({ localId }) => byId.get(localId) ?? []),
+      }));
+      const keepBoth = conflationReport.resolved.filter((rule) => rule.action === "keep-both");
+      const { unresolved } = conflateWorlds(survivingSources, keepBoth, {
+        canKeepBoth: options?.canKeepBoth ?? (() => false),
+      }).report;
+      const conflicts = new Map([...conflationReport.unresolved, ...unresolved].map((entry) => [
+        conflationPairKey(...entry.buildingIds), entry,
+      ]));
+      conflationReport.unresolved = [...conflicts.values()];
+      conflationReport.passesQualityGate = conflicts.size === 0;
+    }
   }
 
+  if (options?.failOnUnresolvedConflation && conflationReport && !conflationReport.passesQualityGate) {
+    throw new Error("PIPELINE_CONFLATION_UNRESOLVED");
+  }
   const validation = validateWorld(world);
   const report = createWorldBuildReport(world);
   if (conflationReport) report.conflation = conflationReport;
