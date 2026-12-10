@@ -23,7 +23,7 @@ export interface PipelineConfig {
   overridesPath?: string | undefined;
   confirmedEmptyLotsPath?: string | undefined;
   source: {
-    kind: "osm" | "overture" | "survey" | "synthetic";
+    kind: "osm" | "overture" | "open_buildings" | "survey" | "synthetic";
     namespace?: string;
     revision: string;
     licence: string;
@@ -116,7 +116,13 @@ function parseInput(value: unknown): PipelineConfig["input"] {
 function parseSource(value: unknown, requireNamespace = false): PipelineConfig["source"] {
   if (!isRecord(value)) throw new Error("PIPELINE_CONFIG_SOURCE_REQUIRED");
   const kind = value["kind"];
-  if (kind !== "osm" && kind !== "overture" && kind !== "survey" && kind !== "synthetic") {
+  if (
+    kind !== "osm" &&
+    kind !== "overture" &&
+    kind !== "open_buildings" &&
+    kind !== "survey" &&
+    kind !== "synthetic"
+  ) {
     throw new Error("PIPELINE_CONFIG_SOURCE_KIND_INVALID");
   }
   const observedAt = value["observedAt"];
