@@ -9,8 +9,10 @@ export interface WallHeightAssessment {
 
 type HeightFeature = {
   wallHeight: number;
-  levels?: number;
-  attributes?: Record<string, Provenance>;
+  levels?: number | undefined;
+  roofHeight?: number | undefined;
+  baseElevation?: number | undefined;
+  attributes?: Record<string, Provenance> | undefined;
 };
 
 /**
@@ -31,6 +33,11 @@ export function assessWallHeight(
   if (
     evidence?.quality === "inferred" &&
     (feature.levels !== undefined ||
+      (feature.roofHeight !== undefined &&
+        feature.attributes?.["roofHeight"] !== undefined &&
+        feature.attributes["roofHeight"].quality !== "unknown") ||
+      (feature.attributes?.["baseElevation"] !== undefined &&
+        feature.attributes["baseElevation"].quality !== "unknown") ||
       evidence.source === "manual_override" ||
       evidence.source === "open_buildings")
   ) {
