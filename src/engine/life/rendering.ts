@@ -5,6 +5,7 @@ import type { LifeSettings, LifeSimulation, LifeTier } from "./simulation";
 
 export interface LifeRenderer {
   readonly group: THREE.Group;
+  readonly renderedInstanceCount: number;
   update(dt: number, settings?: LifeSettings): void;
   setVisible(visible: boolean): void;
   setDiorama(enabled: boolean): void;
@@ -485,6 +486,7 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
     group.visible = false;
     return {
       group,
+      renderedInstanceCount: 0,
       update(dt, settings = {}) {
         if (!disposed) sim.update(dt, settings);
       },
@@ -540,6 +542,9 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
 
   let visible = true;
   let disposed = false;
+  let renderedInstances = 0;
+  let buffersDirty = true;
+  let lastHour = 12;
 
   const pushLamp = (
     lampCount: number,
@@ -569,13 +574,13 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
     return lampCount + 1;
   };
 
-  const updateMatrices = (settings: LifeSettings) => {
-    const hour = Number.isFinite(settings.hour ?? NaN) ? settings.hour! : 12;
+  const updateMatrices = (hour: number) => {
     const night = hour < 6 || hour >= 17.5;
     const headColor = night ? nightHeadlamp : dayHeadlamp;
     const tailColor = night ? nightTaillamp : dayTaillamp;
     const limit = capFor(sim.diagnostics.tier);
     let lampCount = 0;
+    let totalInstances = 0;
 
     for (const kind of LIFE_KINDS) {
       const pair = meshes.get(kind)!;
@@ -636,6 +641,7 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
 
       pair.variant.count = count;
       pair.fixed.count = count;
+      totalInstances += count;
       if (count > 0) {
         pair.variant.instanceMatrix.needsUpdate = true;
         pair.fixed.instanceMatrix.needsUpdate = true;
@@ -643,6 +649,7 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
       }
     }
 
+    renderedInstances = totalInstances;
     lamps.count = lampCount;
     if (lampCount > 0) {
       lamps.instanceMatrix.needsUpdate = true;
@@ -652,21 +659,36 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
 
   return {
     group,
+    get renderedInstanceCount() {
+      return !disposed && group.visible ? renderedInstances : 0;
+    },
     update(dt, settings = {}) {
       if (disposed) return;
+      lastHour = Number.isFinite(settings.hour) ? settings.hour! : 12;
       sim.update(dt, settings);
       const show = visible && settings.visible !== false;
       group.visible = show;
-      if (show) updateMatrices(settings);
+      if (show) {
+        updateMatrices(lastHour);
+        buffersDirty = false;
+      } else {
+        buffersDirty = true;
+      }
     },
     setVisible(next) {
+      if (disposed) return;
       visible = next;
       group.visible = next;
+      if (next && buffersDirty) {
+        updateMatrices(lastHour);
+        buffersDirty = false;
+      }
     },
     setDiorama() {},
     dispose() {
       if (disposed) return;
       disposed = true;
+      renderedInstances = 0;
       for (const pair of meshes.values()) {
         pair.variant.dispose();
         pair.fixed.dispose();
