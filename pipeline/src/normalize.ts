@@ -1,11 +1,16 @@
 import { geodeticToEnu, type GeodeticPoint } from "../../src/geo/enu";
-import { surfaceContains, validateSurfaceGeometry } from "../../src/world/geometry";
+import {
+  implicitPitchedRoofHeight,
+  surfaceContains,
+  validateSurfaceGeometry,
+} from "../../src/world/geometry";
 import {
   WORLD_SCHEMA_VERSION,
   type Building,
   type MultiPolygonGeometry,
   type PolygonGeometry,
   type Position2,
+  type Provenance,
   type RoadClass,
   type RoofType,
   type WorldSourceMetadata,
@@ -16,6 +21,9 @@ import { canonicalGeometryFingerprint, legacyLocalId, sha256, stableLocalId } fr
 export interface GeoJsonFeature {
   type: "Feature";
   id?: string | number;
+  aliasIds?: readonly string[];
+  /** GeoJSON winding reversed the original closed OSM way. */
+  osmWayReversed?: true;
   properties?: Record<string, unknown> | null;
   geometry:
     | { type: "Point"; coordinates: number[] }
@@ -35,7 +43,7 @@ export interface NormalizeSourceOptions {
   origin: GeodeticPoint;
   datasetRevision: string;
   source: {
-    kind: "osm" | "overture" | "survey" | "synthetic";
+    kind: "osm" | "overture" | "open_buildings" | "survey" | "synthetic";
     namespace?: string;
     revision: string;
     licence: string;
@@ -53,7 +61,7 @@ function sourceQuality(kind: NormalizeSourceOptions["source"]["kind"]) {
   return "source_only" as const;
 }
 
-function provenance(options: NormalizeSourceOptions) {
+function provenance(options: NormalizeSourceOptions): Provenance {
   return {
     source: options.source.kind,
     quality: sourceQuality(options.source.kind),
@@ -64,11 +72,11 @@ function provenance(options: NormalizeSourceOptions) {
   };
 }
 
-function unknownPropertyProvenance(options: NormalizeSourceOptions) {
+function unknownPropertyProvenance(options: NormalizeSourceOptions): Provenance {
   return { ...provenance(options), quality: "unknown" as const };
 }
 
-function inferredPropertyProvenance(options: NormalizeSourceOptions) {
+function inferredPropertyProvenance(options: NormalizeSourceOptions): Provenance {
   return { ...provenance(options), quality: "inferred" as const };
 }
 
@@ -87,6 +95,70 @@ function polygonCoordinates(coordinates: number[][][], origin: GeodeticPoint) {
   return coordinates.map((ring) => ring.map((coordinate) => coordinateToEnu(coordinate, origin)));
 }
 
+const LENGTH_UNIT_TO_METRES: Readonly<Record<string, number>> = {
+  m: 1,
+  meter: 1,
+  meters: 1,
+  metre: 1,
+  metres: 1,
+  cm: 0.01,
+  centimeter: 0.01,
+  centimeters: 0.01,
+  centimetre: 0.01,
+  centimetres: 0.01,
+  mm: 0.001,
+  millimeter: 0.001,
+  millimeters: 0.001,
+  millimetre: 0.001,
+  millimetres: 0.001,
+  km: 1000,
+  kilometer: 1000,
+  kilometers: 1000,
+  kilometre: 1000,
+  kilometres: 1000,
+  ft: 0.3048,
+  foot: 0.3048,
+  feet: 0.3048,
+  in: 0.0254,
+  inch: 0.0254,
+  inches: 0.0254,
+  yd: 0.9144,
+  yard: 0.9144,
+  yards: 0.9144,
+};
+
+const roundLengthMetres = (value: number): number | null => {
+  if (!Number.isFinite(value)) return null;
+  const rounded = Math.round(value * 1e6) / 1e6;
+  return rounded === 0 ? 0 : rounded;
+};
+
+export function parseOsmLengthMetres(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const compound = trimmed.match(
+    /^([+-]?)(\d+)\s*(?:'|′|ft|foot|feet)\s*(\d+(?:\.\d+)?|\.\d+)\s*(?:"|''|″|in|inch|inches)$/i,
+  );
+  if (compound) {
+    const sign = compound[1] === "-" ? -1 : 1;
+    const feet = Number(compound[2]);
+    const inches = Number(compound[3]);
+    return roundLengthMetres(sign * (feet * 0.3048 + inches * 0.0254));
+  }
+  const primed = trimmed.match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*('|′|"|''|″)$/);
+  if (primed) {
+    const value = Number(primed[1]);
+    const unit = primed[2] === "'" || primed[2] === "′" ? 0.3048 : 0.0254;
+    return roundLengthMetres(value * unit);
+  }
+  const suffixed = trimmed.match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*([a-z]+))?$/i);
+  if (!suffixed) return null;
+  const value = Number(suffixed[1]);
+  const unitFactor = suffixed[2] ? LENGTH_UNIT_TO_METRES[suffixed[2].toLowerCase()] : 1;
+  if (unitFactor === undefined) return null;
+  return roundLengthMetres(value * unitFactor);
+}
+
 function numberProperty(properties: Record<string, unknown>, ...names: string[]) {
   for (const name of names) {
     const raw = properties[name];
@@ -94,6 +166,18 @@ function numberProperty(properties: Record<string, unknown>, ...names: string[])
     if (typeof raw === "string") {
       const parsed = Number.parseFloat(raw.replace(/[^0-9.+-]/g, ""));
       if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return undefined;
+}
+
+function lengthProperty(properties: Record<string, unknown>, ...names: string[]) {
+  for (const name of names) {
+    const raw = properties[name];
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+    if (typeof raw === "string") {
+      const parsed = parseOsmLengthMetres(raw);
+      if (parsed !== null) return parsed;
     }
   }
   return undefined;
@@ -154,6 +238,154 @@ export function normalizeGeoJsonSource(
   options: NormalizeSourceOptions,
 ): WorldData {
   return normalizeGeoJsonSourceWithAliases(input, options).world;
+}
+
+const LEVEL_HEIGHT_METRES = 3.2;
+const VERTICAL_EPSILON_METRES = 1e-9;
+
+function resolveVerticalMassing(
+  properties: Record<string, unknown>,
+  geometry: PolygonGeometry | MultiPolygonGeometry,
+  resolvedRoofType: RoofType,
+  source: Provenance,
+  options: NormalizeSourceOptions,
+) {
+  const levels = numberProperty(properties, "building:levels", "levels");
+  const explicitHeight = lengthProperty(properties, "height", "building:height");
+  const explicitRoofHeightRaw = lengthProperty(properties, "roof:height", "roofHeight");
+  const explicitMinHeight = lengthProperty(properties, "min_height", "building:min_height");
+  const minLevel = numberProperty(properties, "building:min_level", "min_level");
+  if (
+    (explicitMinHeight !== undefined && explicitMinHeight < 0) ||
+    (minLevel !== undefined && minLevel < 0) ||
+    (explicitRoofHeightRaw !== undefined && explicitRoofHeightRaw < 0) ||
+    (levels !== undefined && levels < 0)
+  ) {
+    throw new Error("GEOJSON_VERTICAL_RANGE_INVALID");
+  }
+  const explicitRoofHeight = explicitRoofHeightRaw;
+  const inferredMinHeight =
+    explicitMinHeight === undefined && minLevel !== undefined
+      ? minLevel * LEVEL_HEIGHT_METRES
+      : undefined;
+  const ownBaseElevation = explicitMinHeight !== undefined ? explicitMinHeight : inferredMinHeight;
+  const baseElevationProvenance =
+    explicitMinHeight !== undefined
+      ? source
+      : inferredMinHeight !== undefined
+        ? inferredPropertyProvenance(options)
+        : undefined;
+  const effectiveBaseElevation = ownBaseElevation;
+  const effectiveBaseIsInferred = inferredMinHeight !== undefined;
+  const isPitched =
+    resolvedRoofType === "gabled" ||
+    resolvedRoofType === "hipped" ||
+    resolvedRoofType === "corrugated";
+  const defaultRoof = isPitched ? implicitPitchedRoofHeight(geometry) : 0;
+  const rendersPitchedPrism = isPitched && defaultRoof > 0;
+  let wallHeight = 0;
+  let roofHeight: number | undefined;
+  let roofHeightProvenance: Provenance | undefined;
+  let wallHeightProvenance: Provenance;
+
+  if (explicitHeight !== undefined) {
+    if (
+      explicitHeight <= 0 ||
+      (effectiveBaseElevation !== undefined && explicitHeight <= effectiveBaseElevation)
+    ) {
+      throw new Error("GEOJSON_VERTICAL_RANGE_INVALID");
+    }
+    const totalSpan =
+      effectiveBaseElevation !== undefined
+        ? explicitHeight - effectiveBaseElevation
+        : explicitHeight;
+    if (
+      explicitRoofHeight !== undefined &&
+      explicitRoofHeight > totalSpan + VERTICAL_EPSILON_METRES
+    ) {
+      throw new Error("GEOJSON_VERTICAL_RANGE_INVALID");
+    }
+    if (rendersPitchedPrism && explicitRoofHeight !== undefined) {
+      roofHeight = explicitRoofHeight;
+      wallHeight = totalSpan - roofHeight <= VERTICAL_EPSILON_METRES ? 0 : totalSpan - roofHeight;
+      roofHeightProvenance = source;
+      wallHeightProvenance = effectiveBaseIsInferred ? inferredPropertyProvenance(options) : source;
+    } else if (rendersPitchedPrism) {
+      roofHeight = Math.min(defaultRoof, totalSpan * 0.5);
+      wallHeight = Math.max(0, totalSpan - roofHeight);
+      roofHeightProvenance = inferredPropertyProvenance(options);
+      wallHeightProvenance = inferredPropertyProvenance(options);
+    } else {
+      wallHeight = totalSpan;
+      wallHeightProvenance = effectiveBaseIsInferred ? inferredPropertyProvenance(options) : source;
+    }
+  } else {
+    const rawHeight = levels === undefined ? 0 : levels * LEVEL_HEIGHT_METRES;
+    const hasPositiveRoofHeight = explicitRoofHeight !== undefined && explicitRoofHeight > 0;
+    const isRoofOnlyPart =
+      typeof properties["building:part"] === "string" &&
+      properties["building:part"].trim().toLowerCase() === "roof";
+    if (levels !== undefined) {
+      if (
+        minLevel !== undefined &&
+        (levels < minLevel || (levels <= minLevel && !hasPositiveRoofHeight))
+      ) {
+        throw new Error("GEOJSON_VERTICAL_RANGE_INVALID");
+      }
+      const rawSpan =
+        effectiveBaseElevation !== undefined ? rawHeight - effectiveBaseElevation : rawHeight;
+      if (
+        explicitMinHeight !== undefined &&
+        levels > 0 &&
+        rawSpan <= VERTICAL_EPSILON_METRES &&
+        !(minLevel !== undefined && levels === minLevel && hasPositiveRoofHeight)
+      ) {
+        // Storeys use an estimated height per floor, so leave wallHeight unknown when explicit min_height meets or exceeds levels * 3.2 m.
+        wallHeight = 0;
+        wallHeightProvenance = unknownPropertyProvenance(options);
+      } else if (
+        rawSpan < -VERTICAL_EPSILON_METRES ||
+        (rawSpan <= VERTICAL_EPSILON_METRES && !hasPositiveRoofHeight)
+      ) {
+        throw new Error("GEOJSON_VERTICAL_RANGE_INVALID");
+      } else if (rawSpan <= VERTICAL_EPSILON_METRES) {
+        if (rendersPitchedPrism) {
+          wallHeight = 0;
+          wallHeightProvenance = inferredPropertyProvenance(options);
+        } else {
+          wallHeight = explicitRoofHeight!;
+          wallHeightProvenance = effectiveBaseIsInferred
+            ? inferredPropertyProvenance(options)
+            : source;
+        }
+      } else {
+        wallHeight =
+          !rendersPitchedPrism && hasPositiveRoofHeight ? rawSpan + explicitRoofHeight! : rawSpan;
+        wallHeightProvenance = inferredPropertyProvenance(options);
+      }
+    } else if (isRoofOnlyPart && hasPositiveRoofHeight) {
+      wallHeight = rendersPitchedPrism ? 0 : explicitRoofHeight!;
+      wallHeightProvenance = source;
+    } else {
+      wallHeight = 0;
+      wallHeightProvenance = unknownPropertyProvenance(options);
+    }
+    if (explicitRoofHeight !== undefined && rendersPitchedPrism) {
+      roofHeight = explicitRoofHeight;
+      roofHeightProvenance = source;
+    }
+  }
+
+  return {
+    levels,
+    explicitHeight,
+    baseElevation: ownBaseElevation,
+    baseElevationProvenance,
+    wallHeight,
+    wallHeightProvenance,
+    roofHeight,
+    roofHeightProvenance,
+  };
 }
 
 export function normalizeGeoJsonSourceWithAliases(
@@ -221,6 +453,7 @@ export function normalizeGeoJsonSourceWithAliases(
   }> = [];
 
   const buildingByRef = new Map<string, Building>();
+  const buildingByAlias = new Map<string, Set<Building>>();
 
   input.features.forEach((feature) => {
     if (!feature.geometry) throw new Error("GEOJSON_GEOMETRY_REQUIRED");
@@ -238,6 +471,10 @@ export function normalizeGeoJsonSourceWithAliases(
                 polygonCoordinates(polygon, options.origin),
               ),
             };
+      if (options.source.kind === "osm" && feature.osmWayReversed === true && geometry.type === "Polygon") {
+        // ENU packages preserve the source way order independently of GeoJSON winding.
+        geometry.coordinates[0]?.reverse();
+      }
       if (validateSurfaceGeometry(geometry).length > 0) {
         throw new Error("GEOJSON_GEOMETRY_INVALID");
       }
@@ -285,25 +522,28 @@ export function normalizeGeoJsonSourceWithAliases(
         return;
       }
 
-      const levels = numberProperty(properties, "building:levels", "levels");
-      const explicitHeight = numberProperty(properties, "height", "building:height");
+      const resolvedRoof = roofType(properties);
+      const massing = resolveVerticalMassing(properties, geometry, resolvedRoof, source, options);
 
       const building: Building = {
         localId: localIdFor("building", feature),
         geometry,
         footprintKind: "footprint",
-        wallHeight: explicitHeight ?? (levels === undefined ? 0 : levels * 3.2),
-        ...(levels === undefined ? {} : { levels }),
-        roofType: roofType(properties),
+        ...(massing.baseElevation === undefined ? {} : { baseElevation: massing.baseElevation }),
+        wallHeight: massing.wallHeight,
+        ...(massing.roofHeight === undefined ? {} : { roofHeight: massing.roofHeight }),
+        ...(massing.levels === undefined ? {} : { levels: massing.levels }),
+        roofType: resolvedRoof,
         provenance: source,
         attributes: {
-          wallHeight:
-            explicitHeight !== undefined
-              ? source
-              : levels === undefined
-                ? unknownPropertyProvenance(options)
-                : inferredPropertyProvenance(options),
-          levels: levels === undefined ? unknownPropertyProvenance(options) : source,
+          ...(massing.baseElevationProvenance === undefined
+            ? {}
+            : { baseElevation: massing.baseElevationProvenance }),
+          wallHeight: massing.wallHeightProvenance,
+          ...(massing.roofHeightProvenance === undefined
+            ? {}
+            : { roofHeight: massing.roofHeightProvenance }),
+          levels: massing.levels === undefined ? unknownPropertyProvenance(options) : source,
           roofType:
             properties["roof:shape"] || properties["roof"]
               ? source
@@ -315,6 +555,18 @@ export function normalizeGeoJsonSourceWithAliases(
       buildingByRef.set(building.localId, building);
       if (feature.id !== undefined && feature.id !== null) {
         buildingByRef.set(String(feature.id).trim(), building);
+      }
+      if (Array.isArray(feature.aliasIds)) {
+        for (const rawAlias of feature.aliasIds) {
+          const alias = String(rawAlias).trim();
+          if (!alias) continue;
+          let bucket = buildingByAlias.get(alias);
+          if (!bucket) {
+            bucket = new Set<Building>();
+            buildingByAlias.set(alias, bucket);
+          }
+          bucket.add(building);
+        }
       }
       return;
     }
@@ -337,11 +589,11 @@ export function normalizeGeoJsonSourceWithAliases(
               canonicalGeometryFingerprint({ type: "LineString", coordinates: line }),
             ).slice(0, 12)}`
           : undefined;
-      const explicitWidth = numberProperty(properties, "width");
+      const explicitWidth = lengthProperty(properties, "width");
       const hasWidth = explicitWidth !== undefined && explicitWidth > 0;
       const rClass = roadClass(properties);
       const carriagewayWidth = hasWidth ? explicitWidth : defaultRoadWidth(rClass);
-      const sidewalk = numberProperty(properties, "sidewalk:width");
+      const sidewalk = lengthProperty(properties, "sidewalk:width");
       const layerRaw = numberProperty(properties, "layer");
       const isBridge =
         properties["bridge"] === true ||
@@ -356,7 +608,7 @@ export function normalizeGeoJsonSourceWithAliases(
       const bridgeVal = isBridge ? 1 : 0;
       const tunnelVal = isTunnel ? -1 : 0;
       const elevationLayer = Math.round(layerRaw ?? (bridgeVal || tunnelVal || 0));
-      const explicitElevation = numberProperty(properties, "elevation", "ele");
+      const explicitElevation = lengthProperty(properties, "elevation", "ele");
 
       world.roads.push({
         localId: localIdFor("road", feature, lineSuffix, componentSuffix),
@@ -402,6 +654,13 @@ export function normalizeGeoJsonSourceWithAliases(
     if (parentId !== undefined && parentId !== null && String(parentId).trim()) {
       const exactParentId = String(parentId).trim();
       parentBuilding = buildingByRef.get(exactParentId);
+      if (!parentBuilding) {
+        const aliasMatches = buildingByAlias.get(exactParentId);
+        if (aliasMatches && aliasMatches.size > 1) {
+          throw new Error("GEOJSON_PART_PARENT_AMBIGUOUS");
+        }
+        parentBuilding = aliasMatches ? [...aliasMatches][0] : undefined;
+      }
       if (!parentBuilding) throw new Error("GEOJSON_PART_PARENT_NOT_FOUND");
     } else {
       const containingParents = world.buildings.filter((candidate) =>
@@ -412,23 +671,32 @@ export function normalizeGeoJsonSourceWithAliases(
       if (!parentBuilding) throw new Error("GEOJSON_PART_PARENT_UNRESOLVED");
     }
 
-    const explicitHeight = numberProperty(properties, "height", "building:height");
-    const levels = numberProperty(properties, "building:levels", "levels");
+    // OSM parts without their own min_height/min_level default to ground (0); emit explicit 0 when parent is raised so shared fallback logic stays grounded.
+    const resolvedRoof = roofType(properties);
+    const massing = resolveVerticalMassing(properties, geometry, resolvedRoof, source, options);
+    const partBaseElevation =
+      massing.baseElevation ??
+      (parentBuilding.baseElevation !== undefined && parentBuilding.baseElevation > 0
+        ? 0
+        : undefined);
     const partItem = {
       localId: localIdFor("part", feature),
       geometry,
-      wallHeight: explicitHeight ?? (levels === undefined ? 0 : levels * 3.2),
-      ...(levels === undefined ? {} : { levels }),
-      roofType: roofType(properties),
+      ...(partBaseElevation === undefined ? {} : { baseElevation: partBaseElevation }),
+      wallHeight: massing.wallHeight,
+      ...(massing.roofHeight === undefined ? {} : { roofHeight: massing.roofHeight }),
+      ...(massing.levels === undefined ? {} : { levels: massing.levels }),
+      roofType: resolvedRoof,
       provenance: source,
       attributes: {
-        wallHeight:
-          explicitHeight !== undefined
-            ? source
-            : levels === undefined
-              ? unknownPropertyProvenance(options)
-              : inferredPropertyProvenance(options),
-        levels: levels === undefined ? unknownPropertyProvenance(options) : source,
+        ...(massing.baseElevationProvenance === undefined
+          ? {}
+          : { baseElevation: massing.baseElevationProvenance }),
+        wallHeight: massing.wallHeightProvenance,
+        ...(massing.roofHeightProvenance === undefined
+          ? {}
+          : { roofHeight: massing.roofHeightProvenance }),
+        levels: massing.levels === undefined ? unknownPropertyProvenance(options) : source,
         roofType:
           properties["roof:shape"] || properties["roof"]
             ? source
