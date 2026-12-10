@@ -11,7 +11,10 @@
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
     "noImplicitReturns": true,
-    "noPropertyAccessFromIndexSignature": true
+    "noPropertyAccessFromIndexSignature": true,
+    "paths": {
+      "@/*": ["../src/*"]
+    }
   },
   "include": ["src/**/*.ts", "../src/geo/enu.ts", "../src/world/**/*.ts"],
   "exclude": ["src/**/*.test.ts"]
