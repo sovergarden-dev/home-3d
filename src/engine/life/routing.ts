@@ -1,5 +1,28 @@
 import { LIFE_DIMENSIONS, type LifeKind } from "./dimensions";
-import type { LifeEdge, LifeGraph } from "./graph";
+import type { LifeEdge, LifeGraph, LifeNode } from "./graph";
+import {
+  getCachedRaisedSidewalkElevationIndex,
+  getCachedRaisedSidewalks,
+  getCachedRoadSurfaceIndex,
+  getCachedStructureSidewalks,
+  isElevatedFootprintStepSupported,
+  ROAD_AGENT_LIFT_METRES,
+  isRaisedRoadDeck,
+  MAX_SUPPORT_SURFACE_STEP_METRES,
+  resolveRoadStructure,
+  resolveSidewalkWidths,
+  roadDisplayElevation,
+  roadSurfaceRenderElevation,
+  sampleRoadSurfaceElevation,
+  sampleWalkerSupportSurface,
+  segmentIntervalsInPolygon,
+  WORLD_GROUND_SURFACE_Y,
+  type RaisedSidewalkElevationIndex,
+  type RaisedSidewalkRun,
+  type RoadSurfaceIndex,
+  type StructureSidewalkPiece,
+} from "@/engine/world/streetStyling";
+import type { RoadSegment, WorldData } from "@/world/schema";
 
 export interface CurvePiece {
   readonly kind: 0 | 1; // 0 = line, 1 = quadratic Bezier
@@ -48,6 +71,17 @@ export interface DirectedLane {
   readonly isPerimeterEntry: boolean;
 }
 
+export function laneReverseYieldMinS(
+  lane: Pick<DirectedLane, "length" | "trimStart" | "fromNode">,
+  physicalDeg: ArrayLike<number>,
+  halfLength: number,
+): number {
+  if ((physicalDeg[lane.fromNode] ?? 0) <= 1) {
+    return Math.max(0.2, lane.trimStart, halfLength + 0.35);
+  }
+  return lane.length < 16 ? 0.2 : Math.max(0.2, lane.trimStart);
+}
+
 export interface TransitionLink {
   readonly fromDId: number;
   readonly toDId: number;
@@ -82,6 +116,8 @@ export interface RoutingNetwork {
     readonly pieces: readonly CurvePiece[];
     readonly length: number;
     readonly minVCap: number;
+    readonly fromEdgeId: number;
+    readonly toEdgeId: number;
     readonly endX: number;
     readonly endZ: number;
     readonly endAngle: number;
@@ -91,11 +127,160 @@ export interface RoutingNetwork {
     readonly maxX: number;
     readonly minZ: number;
     readonly maxZ: number;
+    readonly y0: number;
+    readonly y1: number;
+    readonly minY: number;
+    readonly maxY: number;
   }[];
   forKind(kind: LifeKind): KindRouting;
 }
 
-export type SafePoseFn = (x: number, z: number, angle: number, kind: LifeKind) => boolean;
+export type SafePoseFn = (
+  x: number,
+  z: number,
+  angle: number,
+  kind: LifeKind,
+  deckY?: number,
+  footY?: number,
+) => boolean;
+
+export type ConnectorFilterFn = (info: {
+  kind: LifeKind;
+  fromEdgeId: number;
+  toEdgeId: number;
+  toNode: number;
+  toNodeDeg: number;
+  pieces: readonly CurvePiece[];
+  length: number;
+  minVCap: number;
+  toLaneFromNode: number;
+  toLaneToNode: number;
+  toLanePieces: readonly CurvePiece[];
+  entryS: number;
+}) => boolean;
+
+export type ConnectorEntrySResolverFn = (info: {
+  kind: LifeKind;
+  fromDId: number;
+  toDId: number;
+  fromNode: number;
+  toNode: number;
+  toLaneLength: number;
+  toStopLineS: number;
+  defaultEntryS: number;
+}) => number;
+
+export interface SignalIntersectionConfig {
+  readonly centerX: number;
+  readonly centerZ: number;
+  readonly innerRadius: number;
+  readonly elevationLayer?: number;
+  readonly structure?: RoadSegment["structure"];
+}
+
+export const HOME_SIGNAL_INTERSECTION: SignalIntersectionConfig = {
+  centerX: -17,
+  centerZ: 19,
+  innerRadius: 14,
+  elevationLayer: 0,
+  structure: "surface",
+};
+
+export function isNodeInSignalIntersection(
+  node: LifeNode,
+  signalIntersection: SignalIntersectionConfig,
+): boolean {
+  const targetLayer = signalIntersection.elevationLayer ?? 0;
+  const targetStructure = signalIntersection.structure ?? "surface";
+  return (
+    (node.elevationLayer ?? 0) === targetLayer &&
+    (node.structure ?? "surface") === targetStructure &&
+    Math.hypot(node.x - signalIntersection.centerX, node.z - signalIntersection.centerZ) <=
+      signalIntersection.innerRadius
+  );
+}
+
+export function terminalApproachAxis(graph: LifeGraph, edge: LifeEdge, dir: 1 | -1): 1 | 2 {
+  const nVerts = Math.floor(edge.points.length / 2);
+  if (dir > 0) {
+    for (let i = nVerts - 1; i >= 1; i--) {
+      const dx = edge.points[i * 2]! - edge.points[(i - 1) * 2]!;
+      const dz = edge.points[i * 2 + 1]! - edge.points[(i - 1) * 2 + 1]!;
+      if (Math.hypot(dx, dz) > 1e-4) {
+        return Math.abs(dz) >= Math.abs(dx) ? 1 : 2;
+      }
+    }
+  } else {
+    for (let i = 0; i <= nVerts - 2; i++) {
+      const dx = edge.points[i * 2]! - edge.points[(i + 1) * 2]!;
+      const dz = edge.points[i * 2 + 1]! - edge.points[(i + 1) * 2 + 1]!;
+      if (Math.hypot(dx, dz) > 1e-4) {
+        return Math.abs(dz) >= Math.abs(dx) ? 1 : 2;
+      }
+    }
+  }
+  const fromNode = graph.nodes[edge.from]!;
+  const toNode = graph.nodes[edge.to]!;
+  return Math.abs(toNode.z - fromNode.z) >= Math.abs(toNode.x - fromNode.x) ? 1 : 2;
+}
+
+export function computeSignalApproachState(
+  graph: LifeGraph,
+  signalIntersection?: SignalIntersectionConfig,
+): {
+  graphPhysicalDeg: Int32Array;
+  signalNode: Uint8Array;
+  signalAxis: Uint8Array;
+} {
+  const graphPhysicalDeg = new Int32Array(graph.nodes.length);
+  for (const e of graph.edges) {
+    if (e.from !== e.to) {
+      graphPhysicalDeg[e.from]!++;
+      graphPhysicalDeg[e.to]!++;
+    }
+  }
+  const signalNode = new Uint8Array(graph.nodes.length);
+  const signalAxis = new Uint8Array(graph.edges.length * 2); // 0 = none, 1 = ns, 2 = ew
+  if (!signalIntersection) {
+    return { graphPhysicalDeg, signalNode, signalAxis };
+  }
+  for (const node of graph.nodes) {
+    if (graphPhysicalDeg[node.id]! >= 3 && isNodeInSignalIntersection(node, signalIntersection)) {
+      signalNode[node.id] = 1;
+    }
+  }
+  for (const edge of graph.edges) {
+    if (edge.direction !== "reverse" && signalNode[edge.to]) {
+      signalAxis[edge.id * 2] = terminalApproachAxis(graph, edge, 1);
+    }
+    if (edge.direction !== "forward" && signalNode[edge.from]) {
+      signalAxis[edge.id * 2 + 1] = terminalApproachAxis(graph, edge, -1);
+    }
+  }
+  return { graphPhysicalDeg, signalNode, signalAxis };
+}
+
+export function createSignalConnectorEntrySResolver(
+  graph: LifeGraph,
+  signalIntersection?: SignalIntersectionConfig,
+  precomputed?: { signalNode: Uint8Array; signalAxis: Uint8Array },
+): ConnectorEntrySResolverFn | undefined {
+  if (!signalIntersection) return undefined;
+  const { signalNode, signalAxis } =
+    precomputed ?? computeSignalApproachState(graph, signalIntersection);
+  return ({ kind, fromDId, toDId, fromNode, toNode, toStopLineS, defaultEntryS }) => {
+    if (isWalkerKind(kind) || !signalNode[fromNode] || !signalNode[toNode]) {
+      return defaultEntryS;
+    }
+    const fromAx = signalAxis[fromDId]!;
+    const nextAx = signalAxis[toDId]!;
+    if (fromAx === 0 || nextAx === 0) return defaultEntryS;
+    return Math.min(
+      defaultEntryS,
+      Math.max(0.1, toStopLineS - LIFE_DIMENSIONS[kind].halfLength - 0.25),
+    );
+  };
+}
 
 const ARC_STEPS = 16;
 const OMEGA_MAX_RAD = (120 * Math.PI) / 180;
@@ -106,6 +291,67 @@ export const isWalkerKind = (kind: LifeKind) =>
   kind === "dog" ||
   kind === "cat" ||
   kind === "chicken";
+
+export function resolveWalkerSurfaceElevation(
+  x: number,
+  z: number,
+  expectedRoadY: number,
+  expectedLayer: number,
+  unequalConn: boolean,
+  sidewalkIndex: RaisedSidewalkElevationIndex | null,
+  roadSurfaceIndex: RoadSurfaceIndex | null,
+  groundSurfaceY = WORLD_GROUND_SURFACE_Y,
+  includeEstimatedSidewalks = true,
+): { deckY: number; agentY: number } {
+  const surface = sampleWalkerSupportSurface(
+    sidewalkIndex,
+    roadSurfaceIndex,
+    x,
+    z,
+    expectedRoadY,
+    expectedLayer,
+    includeEstimatedSidewalks,
+  );
+  if (surface) {
+    return {
+      deckY: surface.deckY,
+      agentY: surface.agentY,
+    };
+  }
+  if ((unequalConn || !roadSurfaceIndex) && isRaisedRoadDeck(expectedLayer, expectedRoadY)) {
+    return { deckY: expectedRoadY, agentY: expectedRoadY + ROAD_AGENT_LIFT_METRES };
+  }
+  return { deckY: groundSurfaceY, agentY: groundSurfaceY + ROAD_AGENT_LIFT_METRES };
+}
+
+// Follows the resolved surface height across consecutive chain cuts. Each cut is validated
+// against its own expected deck, so without this an agent could be handed between overlapping
+// surfaces of different heights exactly where the expected deck changes.
+export function createSupportSeamTracker(
+  sampleSurfaceY: (x: number, z: number, expectedRoadY: number, expectedLayer: number) => number,
+): (
+  startX: number,
+  startZ: number,
+  endX: number,
+  endZ: number,
+  expectedRoadY: number,
+  expectedLayer: number,
+  raised: boolean,
+) => boolean {
+  let hasPrev = false;
+  let prevY = 0;
+  let prevRaised = false;
+  return (startX, startZ, endX, endZ, expectedRoadY, expectedLayer, raised) => {
+    if (hasPrev && (raised || prevRaised)) {
+      const startY = sampleSurfaceY(startX, startZ, expectedRoadY, expectedLayer);
+      if (Math.abs(startY - prevY) > MAX_SUPPORT_SURFACE_STEP_METRES) return false;
+    }
+    prevY = sampleSurfaceY(endX, endZ, expectedRoadY, expectedLayer);
+    prevRaised = raised;
+    hasPrev = true;
+    return true;
+  };
+}
 
 const classWeight = (roadClass: LifeEdge["roadClass"]): number =>
   roadClass === "primary"
@@ -349,13 +595,19 @@ const buildConnectorPieces = (
     }
   }
 
+  const hasCornerRays = Math.abs(den) > 1e-3 && dotT > -0.85;
+  const cornerA = hasCornerRays ? (dx * t1z - dz * t1x) / den : 0;
+  const cornerB = hasCornerRays ? (t0x * dz - t0z * dx) / den : 0;
+  const clampCorner = cornerA > 0 && cornerB > 0;
   const scales = [0.35, 0.25, 0.45, 0.15];
   for (const sc of scales) {
     const h = Math.max(0.2, Math.min(4.0, chord * sc));
-    const c0x = p0x + h * t0x;
-    const c0z = p0z + h * t0z;
-    const c1x = p1x - h * t1x;
-    const c1z = p1z - h * t1z;
+    const h0 = clampCorner ? Math.min(h, Math.max(0.35, cornerA)) : h;
+    const h1 = clampCorner ? Math.min(h, Math.max(0.35, cornerB)) : h;
+    const c0x = p0x + h0 * t0x;
+    const c0z = p0z + h0 * t0z;
+    const c1x = p1x - h1 * t1x;
+    const c1z = p1z - h1 * t1z;
     const mx = 0.5 * (c0x + c1x);
     const mz = 0.5 * (c0z + c1z);
     const q1 = buildQuadPiece(p0x, p0z, c0x, c0z, mx, mz, 0, aLat, baseSpeed);
@@ -543,59 +795,69 @@ const baseSpeedFor = (kind: LifeKind): number =>
             ? 6
             : 7;
 
+const sidewalkDeckWidthFor = (
+  edge: LifeEdge,
+  dir: 1 | -1,
+  road?: RoadSegment,
+  emittedWidth?: number | null,
+  includeEstimatedSidewalks = true,
+): number => {
+  if (emittedWidth !== undefined && emittedWidth !== null) {
+    return emittedWidth;
+  }
+  if (road) {
+    const res = resolveSidewalkWidths(road);
+    if (!includeEstimatedSidewalks && res.origin === "estimated_procedural") {
+      return 0;
+    }
+    return dir > 0 ? res.leftMax : res.rightMax;
+  }
+  if (!edge.inferredSidewalk) return Math.max(0, edge.sidewalkWidth);
+  return 0;
+};
+
+const walkerKerbOffset = (
+  edge: LifeEdge,
+  dir: 1 | -1,
+  road?: RoadSegment,
+  emittedWidth?: number | null,
+  halfWidth = LIFE_DIMENSIONS.pedestrian.halfWidth,
+  includeEstimatedSidewalks = true,
+): number => {
+  const deckW = sidewalkDeckWidthFor(edge, dir, road, emittedWidth, includeEstimatedSidewalks);
+  if (deckW > 0) {
+    if (deckW + 1e-6 < halfWidth * 2) return deckW * 0.5;
+    return Math.max(halfWidth, Math.min(Math.max(1.25, deckW * 0.65), deckW - halfWidth));
+  }
+  const fallbackSidewalkWidth =
+    road &&
+    !includeEstimatedSidewalks &&
+    resolveSidewalkWidths(road).origin === "estimated_procedural"
+      ? 0
+      : edge.sidewalkWidth;
+  return Math.max(1.25, fallbackSidewalkWidth * 0.65);
+};
+
 export function buildRoutingNetwork(
   graph: LifeGraph,
   safePose: SafePoseFn,
   coreRadius: number | null,
+  world?: WorldData,
+  allowConnector?: ConnectorFilterFn,
+  resolveConnectorEntryS?: ConnectorEntrySResolverFn,
+  includeEstimatedSidewalks = true,
 ): RoutingNetwork {
-  const nNodes = graph.nodes.length;
-  const dCount = graph.edges.length * 2;
-  const physicalDeg = new Int32Array(nNodes);
-  for (const e of graph.edges) {
-    if (e.from !== e.to) {
-      physicalDeg[e.from]!++;
-      physicalDeg[e.to]!++;
-    }
-  }
-
-  let sumX = 0;
-  let sumZ = 0;
-  for (const node of graph.nodes) {
-    sumX += node.x;
-    sumZ += node.z;
-  }
-  const centerX = nNodes > 0 ? sumX / nNodes : 0;
-  const centerZ = nNodes > 0 ? sumZ / nNodes : 0;
-  let maxR = 0;
-  for (const node of graph.nodes) {
-    const r = Math.hypot(node.x - centerX, node.z - centerZ);
-    if (r > maxR) maxR = r;
-  }
-
-  const edgeConflictHalf = new Float32Array(nNodes);
-  for (const e of graph.edges) {
-    const walkHalf = e.width * 0.5 + Math.max(1.25, e.sidewalkWidth * 0.65) + 1.4;
-    if (walkHalf > edgeConflictHalf[e.from]!) edgeConflictHalf[e.from] = walkHalf;
-    if (walkHalf > edgeConflictHalf[e.to]!) edgeConflictHalf[e.to] = walkHalf;
-  }
-
-  const connectors: {
-    pieces: CurvePiece[];
-    length: number;
-    minVCap: number;
-    endX: number;
-    endZ: number;
-    endAngle: number;
-    pts: Float32Array;
-    tans: Float32Array;
-    minX: number;
-    maxX: number;
-    minZ: number;
-    maxZ: number;
-  }[] = [];
-  const cache = new Map<LifeKind, KindRouting>();
-  const pose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
-
+  const roadById = new Map((world?.roads ?? []).map((road) => [road.localId, road]));
+  const runsByRoadSide = new Map<string, RaisedSidewalkRun[]>();
+  const structurePiecesByRoadSide = new Map<string, StructureSidewalkPiece[]>();
+  const structureSpansCache = new Map<
+    string,
+    { common: Array<[number, number]>; fallback: Array<[number, number]>; maxOuter: number }
+  >();
+  let walkerIndexesReady = false;
+  let sidewalkIndex: ReturnType<typeof getCachedRaisedSidewalkElevationIndex> | null = null;
+  let roadSurfaceIndex: ReturnType<typeof getCachedRoadSurfaceIndex> | null = null;
+  let edgeConflictHalf: Float32Array | null = null;
   const edgeBounds = graph.edges.map((edge) => {
     let minX = Infinity;
     let maxX = -Infinity;
@@ -613,8 +875,455 @@ export function buildRoutingNetwork(
     return { minX: minX - pad, maxX: maxX + pad, minZ: minZ - pad, maxZ: maxZ + pad };
   });
 
+  const clipLinearInterval = (
+    v0: number,
+    v1: number,
+    a: number,
+    b: number,
+    lo: number,
+    hi: number,
+  ): [number, number] | null => {
+    const d = b - a;
+    if (Math.abs(d) <= 1e-9) return a >= lo && a <= hi ? [v0, v1] : null;
+    const u1 = (lo - a) / d;
+    const u2 = (hi - a) / d;
+    const vLo = Math.max(v0, Math.min(u1, u2));
+    const vHi = Math.min(v1, Math.max(u1, u2));
+    return vLo <= vHi ? [vLo, vHi] : null;
+  };
+
+  const intersectLateralIntervals = (
+    a: ReadonlyArray<readonly [number, number]>,
+    b: ReadonlyArray<readonly [number, number]>,
+  ): Array<[number, number]> => {
+    const out: Array<[number, number]> = [];
+    for (const [aLo, aHi] of a) {
+      for (const [bLo, bHi] of b) {
+        const lo = Math.max(aLo, bLo);
+        const hi = Math.min(aHi, bHi);
+        if (hi - lo > 1e-4) out.push([lo, hi]);
+      }
+    }
+    return out;
+  };
+
+  const emittedStructureSidewalkSpans = (
+    edge: LifeEdge,
+    dir: 1 | -1,
+  ): {
+    common: Array<[number, number]>;
+    fallback: Array<[number, number]>;
+    maxOuter: number;
+  } => {
+    const cacheKey = `${edge.id}:${dir}`;
+    const cached = structureSpansCache.get(cacheKey);
+    if (cached) return cached;
+    const empty = {
+      common: [] as Array<[number, number]>,
+      fallback: [] as Array<[number, number]>,
+      maxOuter: 0,
+    };
+    const road = roadById.get(edge.roadId);
+    const pieces = structurePiecesByRoadSide.get(`${edge.roadId}:${dir}`);
+    if (!road || !pieces || pieces.length === 0) {
+      structureSpansCache.set(cacheKey, empty);
+      return empty;
+    }
+    const res = resolveSidewalkWidths(road);
+    if (!includeEstimatedSidewalks && res.origin === "estimated_procedural") {
+      structureSpansCache.set(cacheKey, empty);
+      return empty;
+    }
+    const maxSpan = dir > 0 ? res.leftMax : res.rightMax;
+    if (maxSpan <= 1e-6) {
+      structureSpansCache.set(cacheKey, empty);
+      return empty;
+    }
+    const half = (road.carriagewayWidth ?? edge.width) * 0.5;
+    const nPts = edge.points.length / 2;
+    let common: Array<[number, number]> | null = null;
+    const fallbackCoverage = new Map<string, { lo: number; hi: number; len: number }>();
+    let maxOuter = 0;
+
+    for (let k = 0; k < nPts - 1; k += 1) {
+      const px = edge.points[k * 2]!;
+      const pz = edge.points[k * 2 + 1]!;
+      const qx = edge.points[(k + 1) * 2]!;
+      const qz = edge.points[(k + 1) * 2 + 1]!;
+      const edx = qx - px;
+      const edz = qz - pz;
+      const eLen = Math.hypot(edx, edz);
+      if (eLen <= 1e-6) continue;
+      const ux = edx / eLen;
+      const uz = edz / eLen;
+      const nx = -uz * dir;
+      const nz = ux * dir;
+      const segMinX = Math.min(px, qx) - half - maxSpan - 0.5;
+      const segMaxX = Math.max(px, qx) + half + maxSpan + 0.5;
+      const segMinZ = Math.min(pz, qz) - half - maxSpan - 0.5;
+      const segMaxZ = Math.max(pz, qz) + half + maxSpan + 0.5;
+      const candPieces = pieces.filter(
+        (piece) =>
+          !(
+            piece.bounds.maxX < segMinX ||
+            piece.bounds.minX > segMaxX ||
+            piece.bounds.maxZ < segMinZ ||
+            piece.bounds.minZ > segMaxZ
+          ),
+      );
+      if (candPieces.length === 0) continue;
+
+      const rawTs: number[] = [0, eLen];
+      const stepCount = Math.max(1, Math.ceil(eLen / Math.min(2.0, eLen / 4)));
+      for (let s = 1; s < stepCount; s += 1) {
+        rawTs.push((eLen * s) / stepCount);
+      }
+      for (const piece of candPieces) {
+        const ring = piece.polygon.coordinates[0] ?? [];
+        for (const [vx, vz] of ring) {
+          const tProj = (vx - px) * ux + (vz - pz) * uz;
+          if (tProj > 1e-5 && tProj < eLen - 1e-5) rawTs.push(tProj);
+        }
+      }
+      rawTs.sort((a, b) => a - b);
+      const ts: number[] = [];
+      for (const t of rawTs) {
+        if (ts.length === 0 || t - ts[ts.length - 1]! > 1e-4) ts.push(t);
+      }
+
+      for (let i = 0; i < ts.length - 1; i += 1) {
+        const t0 = ts[i]!;
+        const t1 = ts[i + 1]!;
+        if (t1 - t0 <= 1e-4) continue;
+        const tMid = (t0 + t1) * 0.5;
+        const cx = px + ux * tMid;
+        const cz = pz + uz * tMid;
+        const probeA: [number, number] = [cx + nx * half, cz + nz * half];
+        const probeB: [number, number] = [cx + nx * (half + maxSpan), cz + nz * (half + maxSpan)];
+        const rawIntervals: Array<[number, number]> = [];
+        for (const piece of candPieces) {
+          for (const [u0, u1] of segmentIntervalsInPolygon(probeA, probeB, piece.polygon)) {
+            if (u1 - u0 > 1e-6) rawIntervals.push([u0 * maxSpan, u1 * maxSpan]);
+          }
+        }
+        if (rawIntervals.length === 0) continue;
+        rawIntervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+        const merged: Array<[number, number]> = [];
+        for (const [lo, hi] of rawIntervals) {
+          const prev = merged[merged.length - 1];
+          if (prev && lo <= prev[1] + 1e-4) {
+            if (hi > prev[1]) prev[1] = hi;
+          } else {
+            merged.push([lo, hi]);
+          }
+        }
+        common = common === null ? merged : intersectLateralIntervals(common, merged);
+        for (const [lo, hi] of merged) {
+          if (hi > maxOuter) maxOuter = hi;
+          const spanKey = `${lo.toFixed(3)}:${hi.toFixed(3)}`;
+          const entry = fallbackCoverage.get(spanKey);
+          if (entry) entry.len += t1 - t0;
+          else fallbackCoverage.set(spanKey, { lo, hi, len: t1 - t0 });
+        }
+      }
+    }
+
+    const fallback = [...fallbackCoverage.values()]
+      .sort((a, b) => b.len - a.len || b.hi - b.lo - (a.hi - a.lo))
+      .map(({ lo, hi }): [number, number] => [lo, hi]);
+    const result = { common: common ?? [], fallback, maxOuter };
+    structureSpansCache.set(cacheKey, result);
+    return result;
+  };
+
+  const structureKerbCandidates = (
+    spans: {
+      common: ReadonlyArray<readonly [number, number]>;
+      fallback: ReadonlyArray<readonly [number, number]>;
+    },
+    halfWidth: number,
+  ): number[] => {
+    const ordered: number[] = [];
+    const pushUnique = (val: number) => {
+      if (!Number.isFinite(val)) return;
+      if (!ordered.some((existing) => Math.abs(existing - val) < 1e-4)) ordered.push(val);
+    };
+    for (const [lo, hi] of [...spans.common, ...spans.fallback]) {
+      if (hi - lo + 1e-6 < halfWidth * 2) continue;
+      const minOff = lo + halfWidth;
+      const maxOff = Math.max(minOff, hi - halfWidth);
+      const mid = (lo + hi) * 0.5;
+      const pref = Math.max(minOff, Math.min(maxOff, Math.max(1.25, hi * 0.65)));
+      if (lo > 1e-4) {
+        pushUnique(mid);
+        pushUnique(pref);
+        pushUnique(maxOff);
+        pushUnique(minOff);
+      } else {
+        pushUnique(pref);
+        pushUnique(mid);
+        pushUnique(maxOff);
+        pushUnique(minOff);
+      }
+    }
+    return ordered;
+  };
+
+  const emittedSidewalkDeckWidth = (edge: LifeEdge, dir: 1 | -1): number | null => {
+    if (!world) return null;
+    const road = roadById.get(edge.roadId);
+    if (road && resolveRoadStructure(road) !== "surface") {
+      const spans = emittedStructureSidewalkSpans(edge, dir);
+      const active = spans.common.length > 0 ? spans.common : spans.fallback;
+      let maxWidth = 0;
+      for (const [lo, hi] of active) {
+        const w = hi - lo;
+        if (w > maxWidth) maxWidth = w;
+      }
+      return maxWidth;
+    }
+    const runs = runsByRoadSide.get(`${edge.roadId}:${dir}`);
+    if (!runs || runs.length === 0) return 0;
+    const eb = edgeBounds[edge.id]!;
+    const nPts = edge.points.length / 2;
+    let minWidth = Infinity;
+    const half = (road?.carriagewayWidth ?? edge.width) * 0.5;
+    const minLat = half - 0.6;
+    const maxLat = half + 0.6;
+    const minOverlap = Math.min(0.02, edge.length * 0.25);
+
+    for (const run of runs) {
+      const pad = run.width + 0.5;
+      if (
+        run.bounds.maxX < eb.minX - pad ||
+        run.bounds.minX > eb.maxX + pad ||
+        run.bounds.maxZ < eb.minZ - pad ||
+        run.bounds.minZ > eb.maxZ + pad
+      ) {
+        continue;
+      }
+      let coveredLength = 0;
+      for (let k = 0; k < nPts - 1 && coveredLength <= minOverlap; k++) {
+        const px = edge.points[k * 2]!;
+        const pz = edge.points[k * 2 + 1]!;
+        const qx = edge.points[(k + 1) * 2]!;
+        const qz = edge.points[(k + 1) * 2 + 1]!;
+        const edx = qx - px;
+        const edz = qz - pz;
+        const eLen = Math.hypot(edx, edz);
+        if (eLen <= 1e-6) continue;
+        const ux = edx / eLen;
+        const uz = edz / eLen;
+        const nx = -uz * dir;
+        const nz = ux * dir;
+        for (let i = 0; i < run.points.length - 1; i++) {
+          const a = run.points[i]!.inner;
+          const b = run.points[i + 1]!.inner;
+          const rdx = b[0] - a[0];
+          const rdz = b[1] - a[1];
+          const rLen = Math.hypot(rdx, rdz);
+          if (rLen <= 1e-6 || (rdx * ux + rdz * uz) / rLen < 0.7) continue;
+          const tA = (a[0] - px) * ux + (a[1] - pz) * uz;
+          const tB = (b[0] - px) * ux + (b[1] - pz) * uz;
+          const latA = (a[0] - px) * nx + (a[1] - pz) * nz;
+          const latB = (b[0] - px) * nx + (b[1] - pz) * nz;
+          const latRange = clipLinearInterval(0, 1, latA, latB, minLat, maxLat);
+          if (!latRange) continue;
+          const longRange = clipLinearInterval(latRange[0], latRange[1], tA, tB, 0, eLen);
+          if (!longRange) continue;
+          coveredLength += (longRange[1] - longRange[0]) * Math.abs(tB - tA);
+          if (coveredLength > minOverlap) break;
+        }
+      }
+      if (coveredLength > minOverlap && run.width < minWidth) {
+        minWidth = run.width;
+      }
+    }
+    return minWidth < Infinity ? minWidth : 0;
+  };
+
+  const nNodes = graph.nodes.length;
+  const dCount = graph.edges.length * 2;
+  const physicalDeg = new Int32Array(nNodes);
+  const incidentEdges: LifeEdge[][] = Array.from({ length: nNodes }, () => []);
+  for (const e of graph.edges) {
+    if (e.from !== e.to) {
+      physicalDeg[e.from]!++;
+      physicalDeg[e.to]!++;
+      incidentEdges[e.from]!.push(e);
+      incidentEdges[e.to]!.push(e);
+    }
+  }
+
+  const outgoingUnitAtNode = (e: LifeEdge, nodeId: number): [number, number] | null => {
+    const nPts = e.points.length / 2;
+    if (e.from === nodeId) {
+      for (let k = 0; k < nPts - 1; k++) {
+        const dx = e.points[(k + 1) * 2]! - e.points[k * 2]!;
+        const dz = e.points[(k + 1) * 2 + 1]! - e.points[k * 2 + 1]!;
+        const len = Math.hypot(dx, dz);
+        if (len > 1e-5) return [dx / len, dz / len];
+      }
+      return null;
+    }
+    if (e.to === nodeId) {
+      for (let k = nPts - 1; k >= 1; k--) {
+        const dx = e.points[(k - 1) * 2]! - e.points[k * 2]!;
+        const dz = e.points[(k - 1) * 2 + 1]! - e.points[k * 2 + 1]!;
+        const len = Math.hypot(dx, dz);
+        if (len > 1e-5) return [dx / len, dz / len];
+      }
+    }
+    return null;
+  };
+
+  const raisedDeg2CornerClearance = (
+    nodeId: number,
+    edge: LifeEdge,
+    atStart: boolean,
+    candLen: number,
+    offsetVal: number,
+    halfLength: number,
+    halfWidth: number,
+  ): number => {
+    if (physicalDeg[nodeId] !== 2) return 0;
+    const other = incidentEdges[nodeId]!.find((cand) => cand.id !== edge.id);
+    if (!other || other.width <= 0) return 0;
+    const u1 = outgoingUnitAtNode(edge, nodeId);
+    const u2 = outgoingUnitAtNode(other, nodeId);
+    if (!u1 || !u2) return 0;
+    const c = u1[0] * -u2[1] + u1[1] * u2[0];
+    if (Math.abs(c) <= 1e-3) return 0;
+    const d = u1[0] * u2[0] + u1[1] * u2[1];
+    const latX = atStart ? -u1[1] * offsetVal : u1[1] * offsetVal;
+    const latZ = atStart ? u1[0] * offsetVal : -u1[0] * offsetVal;
+    const lN = latX * -u2[1] + latZ * u2[0];
+    const lU = latX * u2[0] + latZ * u2[1];
+    const hwEff = other.width * 0.5 + Math.abs(c) * halfLength + Math.abs(d) * halfWidth + 0.05;
+    const tPad = Math.abs(d) * halfLength + Math.abs(c) * halfWidth + 0.05;
+    const maxClear = candLen * 0.45;
+    if (maxClear <= 1e-5) return 0;
+    const wRange = clipLinearInterval(0, 1, lN, maxClear * c + lN, -hwEff, hwEff);
+    if (!wRange) return 0;
+    const tRange = clipLinearInterval(
+      wRange[0],
+      wRange[1],
+      lU,
+      maxClear * d + lU,
+      -tPad,
+      other.length,
+    );
+    if (!tRange) return 0;
+    return tRange[1] * maxClear;
+  };
+
+  let sumX = 0;
+  let sumZ = 0;
+  for (const node of graph.nodes) {
+    sumX += node.x;
+    sumZ += node.z;
+  }
+  const centerX = nNodes > 0 ? sumX / nNodes : 0;
+  const centerZ = nNodes > 0 ? sumZ / nNodes : 0;
+  let maxR = 0;
+  for (const node of graph.nodes) {
+    const r = Math.hypot(node.x - centerX, node.z - centerZ);
+    if (r > maxR) maxR = r;
+  }
+
+  const vehicleConflictHalf = new Float32Array(nNodes);
+  for (const e of graph.edges) {
+    const vehicleHalf = e.width * 0.5 + walkerKerbOffset(e, 1, undefined, null) + 1.4;
+    if (vehicleHalf > vehicleConflictHalf[e.from]!) vehicleConflictHalf[e.from] = vehicleHalf;
+    if (vehicleHalf > vehicleConflictHalf[e.to]!) vehicleConflictHalf[e.to] = vehicleHalf;
+  }
+
+  const ensureRoadSurfaceIndex = (): RoadSurfaceIndex | null => {
+    if (!roadSurfaceIndex && world) {
+      roadSurfaceIndex = getCachedRoadSurfaceIndex(world);
+    }
+    return roadSurfaceIndex;
+  };
+
+  const ensureWalkerIndexes = (): Float32Array => {
+    if (walkerIndexesReady) return edgeConflictHalf!;
+    walkerIndexesReady = true;
+    if (world) {
+      sidewalkIndex = getCachedRaisedSidewalkElevationIndex(world);
+      ensureRoadSurfaceIndex();
+      for (const run of getCachedRaisedSidewalks(world).runs) {
+        if (!includeEstimatedSidewalks && run.origin === "estimated_procedural") continue;
+        const key = `${run.roadId}:${run.side}`;
+        const bucket = runsByRoadSide.get(key);
+        if (bucket) bucket.push(run);
+        else runsByRoadSide.set(key, [run]);
+      }
+      for (const piece of getCachedStructureSidewalks(world)) {
+        if (!includeEstimatedSidewalks && piece.origin === "estimated_procedural") continue;
+        const key = `${piece.roadId}:${piece.side}`;
+        const bucket = structurePiecesByRoadSide.get(key);
+        if (bucket) bucket.push(piece);
+        else structurePiecesByRoadSide.set(key, [piece]);
+      }
+    }
+    const walkConflict = new Float32Array(nNodes);
+    for (const e of graph.edges) {
+      const road = roadById.get(e.roadId);
+      const structure = road && resolveRoadStructure(road) !== "surface";
+      const maxWalkOff = Math.max(
+        walkerKerbOffset(
+          e,
+          1,
+          road,
+          emittedSidewalkDeckWidth(e, 1),
+          LIFE_DIMENSIONS.pedestrian.halfWidth,
+          includeEstimatedSidewalks,
+        ),
+        walkerKerbOffset(
+          e,
+          -1,
+          road,
+          emittedSidewalkDeckWidth(e, -1),
+          LIFE_DIMENSIONS.pedestrian.halfWidth,
+          includeEstimatedSidewalks,
+        ),
+        structure ? emittedStructureSidewalkSpans(e, 1).maxOuter : 0,
+        structure ? emittedStructureSidewalkSpans(e, -1).maxOuter : 0,
+      );
+      const walkHalf = e.width * 0.5 + maxWalkOff + 1.4;
+      if (walkHalf > walkConflict[e.from]!) walkConflict[e.from] = walkHalf;
+      if (walkHalf > walkConflict[e.to]!) walkConflict[e.to] = walkHalf;
+    }
+    edgeConflictHalf = walkConflict;
+    return walkConflict;
+  };
+
+  const connectors: {
+    pieces: CurvePiece[];
+    length: number;
+    minVCap: number;
+    fromEdgeId: number;
+    toEdgeId: number;
+    endX: number;
+    endZ: number;
+    endAngle: number;
+    pts: Float32Array;
+    tans: Float32Array;
+    minX: number;
+    maxX: number;
+    minZ: number;
+    maxZ: number;
+    y0: number;
+    y1: number;
+    minY: number;
+    maxY: number;
+  }[] = [];
+  const cache = new Map<LifeKind, KindRouting>();
+  const pose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+
   const sidewalkOverlapsOtherRoad = (pieces: readonly CurvePiece[], edge: LifeEdge): boolean => {
     if (pieces.length === 0) return false;
+    const walkConflictHalf = ensureWalkerIndexes();
     const totalLen = pieces[pieces.length - 1]!.sEnd;
     const sampleDistances: number[] = [];
     for (let s = 0; s < totalLen; s += 2.5) sampleDistances.push(s);
@@ -632,12 +1341,12 @@ export function buildRoutingNetwork(
         const baseReach = Math.max(edge.width, other.width) * 0.5 + 2.5;
         if (other.from === edge.from || other.to === edge.from) {
           const fn = graph.nodes[edge.from]!;
-          const reach = Math.max(edgeConflictHalf[edge.from]!, baseReach);
+          const reach = Math.max(walkConflictHalf[edge.from]!, baseReach);
           if ((sx - fn.x) ** 2 + (sz - fn.z) ** 2 <= reach * reach) skipCorner = true;
         }
         if (!skipCorner && (other.from === edge.to || other.to === edge.to)) {
           const tn = graph.nodes[edge.to]!;
-          const reach = Math.max(edgeConflictHalf[edge.to]!, baseReach);
+          const reach = Math.max(walkConflictHalf[edge.to]!, baseReach);
           if ((sx - tn.x) ** 2 + (sz - tn.z) ** 2 <= reach * reach) skipCorner = true;
         }
         if (skipCorner) continue;
@@ -660,13 +1369,56 @@ export function buildRoutingNetwork(
     return false;
   };
 
-  const pieceChainSafe = (pieces: readonly CurvePiece[], kind: LifeKind): boolean => {
+  const roadDeckY = (road: RoadSegment | undefined): number | undefined =>
+    road ? roadSurfaceRenderElevation(road) : undefined;
+
+  const pieceChainSafe = (
+    pieces: readonly CurvePiece[],
+    kind: LifeKind,
+    deckYStart?: number,
+    deckYEnd = deckYStart,
+    roadStart?: RoadSegment,
+    roadEnd = roadStart,
+  ): boolean => {
     if (pieces.length === 0) return false;
     const totalLen = pieces[pieces.length - 1]!.sEnd;
+    const interpolateDeckY =
+      deckYStart !== undefined &&
+      deckYEnd !== undefined &&
+      totalLen > 0 &&
+      Math.abs(deckYEnd - deckYStart) > 1e-6;
+    const walkerWithWorld = isWalkerKind(kind) && world !== undefined && deckYStart !== undefined;
+    const layerStart = roadStart?.elevationLayer ?? 0;
+    const layerEnd = roadEnd?.elevationLayer ?? layerStart;
+    const unequalConn = Boolean(
+      roadStart &&
+      roadEnd &&
+      (Math.abs(roadDisplayElevation(roadEnd) - roadDisplayElevation(roadStart)) > 1e-6 ||
+        roadEnd.elevationLayer !== roadStart.elevationLayer),
+    );
     for (let s = 0; ; s += Math.min(1, totalLen)) {
       const ds = Math.min(s, totalLen);
+      const frac = totalLen > 0 ? ds / totalLen : 0;
       samplePieceChain(pieces, ds, pose);
-      if (!safePose(pose.x, pose.z, pose.angle, kind)) return false;
+      const deckY = interpolateDeckY ? deckYStart + (deckYEnd - deckYStart) * frac : deckYStart;
+      if (walkerWithWorld && deckY !== undefined) {
+        const expectedLayer =
+          layerStart === layerEnd ? layerStart : frac < 0.5 ? layerStart : layerEnd;
+        const surf = resolveWalkerSurfaceElevation(
+          pose.x,
+          pose.z,
+          deckY,
+          expectedLayer,
+          unequalConn,
+          sidewalkIndex,
+          roadSurfaceIndex,
+          WORLD_GROUND_SURFACE_Y,
+          includeEstimatedSidewalks,
+        );
+        if (!safePose(pose.x, pose.z, pose.angle, kind, surf.deckY, surf.agentY)) return false;
+      } else if (!safePose(pose.x, pose.z, pose.angle, kind, deckY)) {
+        return false;
+      }
       if (ds >= totalLen) break;
     }
     return true;
@@ -728,9 +1480,177 @@ export function buildRoutingNetwork(
     return true;
   };
 
+  const elevatedChainSupported = (
+    pieces: readonly CurvePiece[],
+    roadStart: RoadSegment | undefined,
+    startS: number,
+    endS: number,
+    halfWidth = 0,
+    support: boolean | "carriageway" = false,
+    roadEnd: RoadSegment | undefined = roadStart,
+    halfLength = 0,
+  ): boolean => {
+    const anchorStart = roadStart ?? roadEnd;
+    const anchorEnd = roadEnd ?? anchorStart;
+    if (!anchorStart || !anchorEnd || pieces.length === 0) {
+      return true;
+    }
+    const y0 = roadSurfaceRenderElevation(anchorStart);
+    const y1 = roadSurfaceRenderElevation(anchorEnd);
+    const layer0 = anchorStart.elevationLayer;
+    const layer1 = anchorEnd.elevationLayer;
+    if (!isRaisedRoadDeck(layer0, y0) && !isRaisedRoadDeck(layer1, y1)) return true;
+    const surfaceIdx = ensureRoadSurfaceIndex();
+    const swIdx = support === "carriageway" ? null : sidewalkIndex;
+    if (!surfaceIdx || (support !== "carriageway" && !swIdx)) return true;
+    const segmentFootprintSupported = (
+      ax: number,
+      az: number,
+      atx: number,
+      atz: number,
+      bx: number,
+      bz: number,
+      btx: number,
+      btz: number,
+      expectedRoadY: number,
+      expectedLayer: number,
+    ): boolean =>
+      isElevatedFootprintStepSupported(
+        swIdx,
+        surfaceIdx,
+        ax,
+        az,
+        atx,
+        atz,
+        bx,
+        bz,
+        btx,
+        btz,
+        halfLength,
+        halfWidth,
+        expectedRoadY,
+        expectedLayer,
+        support,
+        includeEstimatedSidewalks,
+      );
+    const totalLen = pieces[pieces.length - 1]!.sEnd;
+    const lo = endS > startS ? startS : 0;
+    const hi = endS > startS ? endS : totalLen;
+    const interpolateDeck = Math.abs(y1 - y0) > 1e-6 || layer1 !== layer0;
+    const unequalConn =
+      Math.abs(roadDisplayElevation(anchorEnd) - roadDisplayElevation(anchorStart)) > 1e-6 ||
+      layer1 !== layer0;
+    // The expected deck only changes between the cuts of an interpolated chain.
+    const seamTracker = interpolateDeck
+      ? createSupportSeamTracker((x, z, expectedRoadY, expectedLayer) =>
+          support === "carriageway"
+            ? (sampleRoadSurfaceElevation(surfaceIdx, x, z, expectedRoadY, expectedLayer, true) ??
+              expectedRoadY)
+            : resolveWalkerSurfaceElevation(
+                x,
+                z,
+                expectedRoadY,
+                expectedLayer,
+                unequalConn,
+                swIdx,
+                surfaceIdx,
+                WORLD_GROUND_SURFACE_Y,
+                includeEstimatedSidewalks,
+              ).agentY,
+        )
+      : null;
+    const startPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+    const subPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+    for (const piece of pieces) {
+      const pLo = Math.max(lo, piece.sStart);
+      const pHi = Math.min(hi, piece.sEnd);
+      if (pHi < pLo - 1e-6) continue;
+      if (piece.kind === 0 && !interpolateDeck) {
+        samplePieceChain(pieces, pLo, startPose);
+        samplePieceChain(pieces, pHi, subPose);
+        if (
+          !segmentFootprintSupported(
+            startPose.x,
+            startPose.z,
+            startPose.tx,
+            startPose.tz,
+            subPose.x,
+            subPose.z,
+            subPose.tx,
+            subPose.tz,
+            y0,
+            layer0,
+          )
+        ) {
+          return false;
+        }
+      } else {
+        const subLen = Math.max(0, pHi - pLo);
+        const lenSteps = piece.kind === 0 && !interpolateDeck ? 1 : Math.ceil(subLen / 0.15);
+        const elevSteps = interpolateDeck ? Math.ceil(Math.abs(y1 - y0) / 0.1) : 1;
+        const steps = Math.max(1, lenSteps, elevSteps);
+        const cuts: number[] = [pLo];
+        for (let i = 1; i < steps; i += 1) {
+          cuts.push(pLo + (subLen * i) / steps);
+        }
+        const layerMidS = totalLen * 0.5;
+        if (layer0 !== layer1 && layerMidS > pLo + 1e-6 && layerMidS < pHi - 1e-6) {
+          cuts.push(layerMidS);
+        }
+        cuts.push(pHi);
+        cuts.sort((a, b) => a - b);
+        samplePieceChain(pieces, cuts[0]!, startPose);
+        let prevS = cuts[0]!;
+        let prevX = startPose.x;
+        let prevZ = startPose.z;
+        let prevTx = startPose.tx;
+        let prevTz = startPose.tz;
+        for (let i = 1; i < cuts.length; i += 1) {
+          const s = cuts[i]!;
+          if (s <= prevS + 1e-7) continue;
+          samplePieceChain(pieces, s, subPose);
+          const frac = interpolateDeck && totalLen > 0 ? ((prevS + s) * 0.5) / totalLen : 0;
+          const expectedRoadY = interpolateDeck ? y0 + (y1 - y0) * frac : y0;
+          const expectedLayer = layer0 === layer1 ? layer0 : frac < 0.5 ? layer0 : layer1;
+          const raised = isRaisedRoadDeck(expectedLayer, expectedRoadY);
+          if (
+            seamTracker &&
+            !seamTracker(prevX, prevZ, subPose.x, subPose.z, expectedRoadY, expectedLayer, raised)
+          ) {
+            return false;
+          }
+          if (
+            raised &&
+            !segmentFootprintSupported(
+              prevX,
+              prevZ,
+              prevTx,
+              prevTz,
+              subPose.x,
+              subPose.z,
+              subPose.tx,
+              subPose.tz,
+              expectedRoadY,
+              expectedLayer,
+            )
+          ) {
+            return false;
+          }
+          prevS = s;
+          prevX = subPose.x;
+          prevZ = subPose.z;
+          prevTx = subPose.tx;
+          prevTz = subPose.tz;
+        }
+      }
+    }
+    return true;
+  };
+
   const buildForKind = (kind: LifeKind): KindRouting => {
     const dims = LIFE_DIMENSIONS[kind];
     const walker = isWalkerKind(kind);
+    const walkConflictHalf = walker ? ensureWalkerIndexes() : vehicleConflictHalf;
     const aLat = walker ? 1.0 : 1.5;
     const baseSpeed = baseSpeedFor(kind);
     const lanes: DirectedLane[] = new Array(dCount);
@@ -741,120 +1661,281 @@ export function buildRoutingNetwork(
         const dId = edge.id * 2 + (dir < 0 ? 1 : 0);
         const fromNode = dir > 0 ? edge.from : edge.to;
         const toNode = dir > 0 ? edge.to : edge.from;
-        const accessOk = suitableAccess(edge, kind, dir);
-
-        let chosenOffset =
-          kind === "vendor"
-            ? edge.width / 2 + 0.36
-            : walker
-              ? edge.width / 2 + Math.max(1.25, edge.sidewalkWidth * 0.65)
-              : edge.direction !== "both"
-                ? 0
-                : Math.min(Math.max(0, edge.width * 0.48 - dims.halfWidth), edge.width / 4);
-        let pieces = buildDirectedLanePieces(edge, dir, chosenOffset, aLat, baseSpeed);
-        let isSafe =
-          accessOk &&
-          pieceChainSafe(pieces, kind) &&
-          !(walker && sidewalkOverlapsOtherRoad(pieces, edge));
-
-        if (!isSafe && accessOk && walker && kind !== "vendor") {
-          for (const fallbackOffset of [
-            edge.width / 2 + Math.max(0.35, edge.sidewalkWidth / 2),
-            edge.width / 2 + 0.35,
-          ]) {
-            chosenOffset = fallbackOffset;
-            pieces = buildDirectedLanePieces(edge, dir, chosenOffset, aLat, baseSpeed);
-            isSafe = pieceChainSafe(pieces, kind) && !sidewalkOverlapsOtherRoad(pieces, edge);
-            if (isSafe) break;
-          }
-        }
-
-        const totalLen = pieces[pieces.length - 1]!.sEnd;
-        suitableDir[dId] = isSafe ? 1 : 0;
-
         const degFrom = physicalDeg[fromNode]!;
         const degTo = physicalDeg[toNode]!;
+        const accessOk = suitableAccess(edge, kind, dir);
+        const edgeRoad = roadById.get(edge.roadId);
+        const edgeDeckY = roadDeckY(edgeRoad);
+        const isRaisedDeck =
+          edgeRoad !== undefined &&
+          edgeDeckY !== undefined &&
+          isRaisedRoadDeck(edgeRoad.elevationLayer, edgeDeckY);
 
-        samplePieceChain(pieces, 0, pose);
-        const rFrom = Math.hypot(pose.x - centerX, pose.z - centerZ);
-        samplePieceChain(pieces, totalLen, pose);
-        const rTo = Math.hypot(pose.x - centerX, pose.z - centerZ);
-
-        let isPerimeterEntry = false;
-        let portalEntryS = Math.min(totalLen * 0.4, dims.halfLength + 0.25);
-        let isPerimeterExit = false;
-        let exitS = totalLen;
-
-        if (isSafe) {
+        const resolvePerimeterEndpoints = (
+          candPieces: readonly CurvePiece[],
+          candLen: number,
+          rF: number,
+          rT: number,
+        ) => {
+          let perimEntry = false;
+          let entryS = Math.min(candLen * 0.4, dims.halfLength + 0.25);
+          let perimExit = false;
+          let candExitS = candLen;
           if (coreRadius !== null) {
             const entryRing = coreRadius + 5;
             const exitRing = coreRadius + 25;
             const rOriginFrom = Math.hypot(graph.nodes[fromNode]!.x, graph.nodes[fromNode]!.z);
             const rOriginTo = Math.hypot(graph.nodes[toNode]!.x, graph.nodes[toNode]!.z);
-            const ringEntry = distanceToRadius(pieces, entryRing, true);
+            const ringEntry = distanceToRadius(candPieces, entryRing, true);
             if (ringEntry !== null) {
-              isPerimeterEntry = true;
-              portalEntryS = ringEntry;
+              perimEntry = true;
+              entryS = ringEntry;
             } else if (degFrom === 1 && rOriginFrom >= coreRadius && rOriginFrom <= exitRing + 30) {
-              isPerimeterEntry = true;
-              portalEntryS = Math.min(totalLen * 0.4, dims.halfLength + 0.25);
+              perimEntry = true;
+              entryS = Math.min(candLen * 0.4, dims.halfLength + 0.25);
             }
-
-            const ringExit = distanceToRadius(pieces, exitRing, false);
-            if (ringExit !== null && (!isPerimeterEntry || ringExit > portalEntryS + 1.0)) {
-              isPerimeterExit = true;
-              exitS = ringExit;
+            const ringExit = distanceToRadius(candPieces, exitRing, false);
+            if (ringExit !== null && (!perimEntry || ringExit > entryS + 1.0)) {
+              perimExit = true;
+              candExitS = ringExit;
             } else if (degTo === 1 && rOriginTo >= coreRadius) {
-              isPerimeterExit = true;
-              exitS = totalLen;
+              perimExit = true;
+              candExitS = candLen;
             }
           } else {
-            if (degFrom === 1 && rFrom >= maxR * 0.72) {
-              isPerimeterEntry = true;
-              portalEntryS = Math.min(totalLen * 0.4, dims.halfLength + 0.25);
+            if (degFrom === 1 && rF >= maxR * 0.72) {
+              perimEntry = true;
+              entryS = Math.min(candLen * 0.4, dims.halfLength + 0.25);
             }
-            if (degTo === 1 && rTo >= maxR * 0.72) {
-              isPerimeterExit = true;
-              exitS = totalLen;
+            if (degTo === 1 && rT >= maxR * 0.72) {
+              perimExit = true;
+              candExitS = candLen;
             }
+          }
+          if (isRaisedDeck && degFrom === 1 && perimEntry) {
+            entryS = Math.max(entryS, Math.min(candLen * 0.5, dims.halfLength + 0.05));
+          }
+          if (isRaisedDeck && degTo === 1 && perimExit) {
+            candExitS = Math.min(candExitS, Math.max(0.1, candLen - dims.halfLength - 0.05));
+          }
+          return {
+            isPerimeterEntry: perimEntry,
+            portalEntryS: entryS,
+            isPerimeterExit: perimExit,
+            exitS: candExitS,
+          };
+        };
+
+        const resolveTrimRange = (
+          candLen: number,
+          offsetVal: number,
+          perimEntry: boolean,
+          perimExit: boolean,
+        ) => {
+          let reqStart =
+            degFrom > 2
+              ? Math.max(
+                  1.5,
+                  walker
+                    ? Math.max(walkConflictHalf[fromNode]!, offsetVal + 0.8)
+                    : vehicleConflictHalf[fromNode]!,
+                )
+              : degFrom === 1 && walker && !perimEntry
+                ? Math.max(1.2, offsetVal + 0.5)
+                : degFrom === 1
+                  ? 0
+                  : Math.min(candLen * 0.12, 0.8);
+          let reqEnd =
+            degTo > 2
+              ? Math.max(
+                  1.5,
+                  walker
+                    ? Math.max(walkConflictHalf[toNode]!, offsetVal + 0.8)
+                    : vehicleConflictHalf[toNode]!,
+                )
+              : degTo === 1 && walker && !perimExit
+                ? Math.max(1.2, offsetVal + 0.5)
+                : degTo === 1
+                  ? 0
+                  : Math.min(candLen * 0.12, 0.8);
+          if (isRaisedDeck && degFrom === 1) {
+            reqStart = Math.max(reqStart, dims.halfLength + 0.05);
+          }
+          if (isRaisedDeck && degTo === 1) {
+            reqEnd = Math.max(reqEnd, dims.halfLength + 0.05);
+          }
+          if (isRaisedDeck && degFrom === 2) {
+            reqStart = Math.max(reqStart, Math.min(candLen * 0.12, dims.halfLength));
+          }
+          if (isRaisedDeck && degTo === 2) {
+            reqEnd = Math.max(reqEnd, Math.min(candLen * 0.12, dims.halfLength));
+          }
+          if (isRaisedDeck && walker && degFrom === 2) {
+            reqStart = Math.max(
+              reqStart,
+              raisedDeg2CornerClearance(
+                fromNode,
+                edge,
+                true,
+                candLen,
+                offsetVal,
+                dims.halfLength,
+                dims.halfWidth,
+              ),
+            );
+          }
+          if (isRaisedDeck && walker && degTo === 2) {
+            reqEnd = Math.max(
+              reqEnd,
+              raisedDeg2CornerClearance(
+                toNode,
+                edge,
+                false,
+                candLen,
+                offsetVal,
+                dims.halfLength,
+                dims.halfWidth,
+              ),
+            );
+          }
+          const maxTrimSum = Math.max(0, candLen - 0.5);
+          let trimStart = reqStart;
+          let trimEnd = reqEnd;
+          if (trimStart + trimEnd > maxTrimSum && trimStart + trimEnd > 1e-5) {
+            const scale = maxTrimSum / (trimStart + trimEnd);
+            trimStart *= scale;
+            trimEnd *= scale;
+          }
+          const stopLineS = Math.max(0.1, candLen - trimEnd);
+          return { trimStart, trimEnd, stopLineS };
+        };
+
+        const emittedW = walker ? emittedSidewalkDeckWidth(edge, dir) : null;
+        const deckW = walker
+          ? sidewalkDeckWidthFor(edge, dir, edgeRoad, emittedW, includeEstimatedSidewalks)
+          : 0;
+        const deckFits = !walker || deckW <= 0 || deckW + 1e-6 >= dims.halfWidth * 2;
+        const laneAccessOk = accessOk && deckFits;
+        const evaluateCandidate = (candPieces: readonly CurvePiece[], offsetVal: number) => {
+          const candLen = candPieces[candPieces.length - 1]!.sEnd;
+          samplePieceChain(candPieces, 0, pose);
+          const rF = Math.hypot(pose.x - centerX, pose.z - centerZ);
+          samplePieceChain(candPieces, candLen, pose);
+          const rT = Math.hypot(pose.x - centerX, pose.z - centerZ);
+          const geoSafe =
+            laneAccessOk &&
+            pieceChainSafe(candPieces, kind, edgeDeckY, edgeDeckY, edgeRoad, edgeRoad) &&
+            !(walker && sidewalkOverlapsOtherRoad(candPieces, edge));
+          const perim = geoSafe
+            ? resolvePerimeterEndpoints(candPieces, candLen, rF, rT)
+            : {
+                isPerimeterEntry: false,
+                portalEntryS: Math.min(candLen * 0.4, dims.halfLength + 0.25),
+                isPerimeterExit: false,
+                exitS: candLen,
+              };
+          const trim = resolveTrimRange(
+            candLen,
+            offsetVal,
+            perim.isPerimeterEntry,
+            perim.isPerimeterExit,
+          );
+          const startS = Math.max(
+            0,
+            Math.min(trim.trimStart, perim.isPerimeterEntry ? perim.portalEntryS : trim.trimStart),
+          );
+          const endS = Math.min(
+            candLen,
+            Math.max(
+              trim.stopLineS,
+              candLen - trim.trimEnd,
+              perim.isPerimeterExit ? perim.exitS : 0,
+            ),
+          );
+          const safe =
+            geoSafe &&
+            elevatedChainSupported(
+              candPieces,
+              edgeRoad,
+              startS,
+              endS,
+              dims.halfWidth,
+              walker ? false : "carriageway",
+              edgeRoad,
+              dims.halfLength,
+            );
+          if (!safe) {
+            perim.isPerimeterEntry = false;
+            perim.isPerimeterExit = false;
+            const fallbackTrim = resolveTrimRange(candLen, offsetVal, false, false);
+            return { isSafe: false, totalLen: candLen, perim, trim: fallbackTrim };
+          }
+          return { isSafe: true, totalLen: candLen, perim, trim };
+        };
+
+        const isStructureSidewalk =
+          walker &&
+          kind !== "vendor" &&
+          edgeRoad !== undefined &&
+          resolveRoadStructure(edgeRoad) !== "surface";
+        const structureCandidates = isStructureSidewalk
+          ? structureKerbCandidates(emittedStructureSidewalkSpans(edge, dir), dims.halfWidth)
+          : [];
+        let chosenOffset =
+          kind === "vendor"
+            ? edge.width / 2 + Math.max(0.36, dims.halfWidth)
+            : structureCandidates.length > 0
+              ? edge.width / 2 + structureCandidates[0]!
+              : walker
+                ? edge.width / 2 +
+                  walkerKerbOffset(
+                    edge,
+                    dir,
+                    edgeRoad,
+                    emittedW,
+                    dims.halfWidth,
+                    includeEstimatedSidewalks,
+                  )
+                : edge.direction !== "both"
+                  ? 0
+                  : Math.min(Math.max(0, edge.width * 0.48 - dims.halfWidth), edge.width / 4);
+        let pieces = buildDirectedLanePieces(edge, dir, chosenOffset, aLat, baseSpeed);
+        let evaluated = evaluateCandidate(pieces, chosenOffset);
+
+        if (!evaluated.isSafe && laneAccessOk && walker && kind !== "vendor") {
+          const clampDeck = (off: number) =>
+            Math.max(dims.halfWidth, Math.min(deckW - dims.halfWidth, off));
+          const minOffDeck = Math.max(0.35, dims.halfWidth);
+          const fallbackSidewalkWidth =
+            edgeRoad &&
+            !includeEstimatedSidewalks &&
+            resolveSidewalkWidths(edgeRoad).origin === "estimated_procedural"
+              ? 0
+              : edge.sidewalkWidth;
+          const fallbackKerbOffsets =
+            structureCandidates.length > 0
+              ? structureCandidates.slice(1)
+              : deckW > 0
+                ? [
+                    clampDeck(Math.min(deckW * 0.5, edge.sidewalkWidth * 0.5)),
+                    clampDeck(dims.halfWidth),
+                  ]
+                : [Math.max(minOffDeck, fallbackSidewalkWidth / 2), minOffDeck];
+          for (const kerbOffset of fallbackKerbOffsets) {
+            chosenOffset = edge.width / 2 + kerbOffset;
+            pieces = buildDirectedLanePieces(edge, dir, chosenOffset, aLat, baseSpeed);
+            evaluated = evaluateCandidate(pieces, chosenOffset);
+            if (evaluated.isSafe) break;
           }
         }
 
-        const reqStart =
-          degFrom > 2
-            ? Math.max(
-                1.5,
-                walker
-                  ? Math.max(edgeConflictHalf[fromNode]!, chosenOffset + 0.8)
-                  : edgeConflictHalf[fromNode]!,
-              )
-            : degFrom === 1 && walker && !isPerimeterEntry
-              ? Math.max(1.2, chosenOffset + 0.5)
-              : degFrom === 1
-                ? 0
-                : Math.min(totalLen * 0.12, 0.8);
-        const reqEnd =
-          degTo > 2
-            ? Math.max(
-                1.5,
-                walker
-                  ? Math.max(edgeConflictHalf[toNode]!, chosenOffset + 0.8)
-                  : edgeConflictHalf[toNode]!,
-              )
-            : degTo === 1 && walker && !isPerimeterExit
-              ? Math.max(1.2, chosenOffset + 0.5)
-              : degTo === 1
-                ? 0
-                : Math.min(totalLen * 0.12, 0.8);
-        const maxTrimSum = Math.max(0, totalLen - 0.5);
-        let trimStart = reqStart;
-        let trimEnd = reqEnd;
-        if (trimStart + trimEnd > maxTrimSum && trimStart + trimEnd > 1e-5) {
-          const scale = maxTrimSum / (trimStart + trimEnd);
-          trimStart *= scale;
-          trimEnd *= scale;
-        }
-        const stopLineS = Math.max(0.1, totalLen - trimEnd);
+        const isSafe = evaluated.isSafe;
+        const totalLen = evaluated.totalLen;
+        suitableDir[dId] = isSafe ? 1 : 0;
+
+        let { isPerimeterEntry, portalEntryS } = evaluated.perim;
+        const { isPerimeterExit, exitS } = evaluated.perim;
+        const { trimStart, trimEnd, stopLineS } = evaluated.trim;
 
         if (isSafe && isPerimeterEntry) {
           const minPortalS = Math.max(0.2, trimStart + dims.halfLength + 0.35);
@@ -865,8 +1946,23 @@ export function buildRoutingNetwork(
             if (portalEntryS > maxPortalS) portalEntryS = maxPortalS;
             if (portalEntryS < minPortalS) portalEntryS = minPortalS;
             samplePieceChain(pieces, portalEntryS, pose);
+            let portalPoseSafe = safePose(pose.x, pose.z, pose.angle, kind, edgeDeckY);
+            if (walker && world !== undefined && edgeDeckY !== undefined) {
+              const surf = resolveWalkerSurfaceElevation(
+                pose.x,
+                pose.z,
+                edgeDeckY,
+                edgeRoad?.elevationLayer ?? 0,
+                false,
+                sidewalkIndex,
+                roadSurfaceIndex,
+                WORLD_GROUND_SURFACE_Y,
+                includeEstimatedSidewalks,
+              );
+              portalPoseSafe = safePose(pose.x, pose.z, pose.angle, kind, surf.deckY, surf.agentY);
+            }
             if (
-              !safePose(pose.x, pose.z, pose.angle, kind) ||
+              !portalPoseSafe ||
               (coreRadius !== null && Math.hypot(pose.x, pose.z) < coreRadius - 5)
             ) {
               isPerimeterEntry = false;
@@ -917,12 +2013,104 @@ export function buildRoutingNetwork(
       const pieces = turnaround
         ? buildTurnaroundPieces(p0.x, p0.z, p0.tx, p0.tz, p1.x, p1.z, p1.tx, p1.tz, aLat, baseSpeed)
         : buildConnectorPieces(p0.x, p0.z, p0.tx, p0.tz, p1.x, p1.z, p1.tx, p1.tz, aLat, baseSpeed);
-      if (!pieces || !pieceChainSafe(pieces, kind)) return;
+      const roadA = roadById.get(graph.edges[laneA.edgeId]!.roadId);
+      const roadB = roadById.get(graph.edges[laneB.edgeId]!.roadId);
+      if (
+        !walker &&
+        roadA &&
+        roadB &&
+        (roadA.elevationLayer !== roadB.elevationLayer ||
+          Math.abs(roadDisplayElevation(roadB) - roadDisplayElevation(roadA)) > 0.001)
+      ) {
+        return;
+      }
+      if (
+        !pieces ||
+        !pieceChainSafe(pieces, kind, roadDeckY(roadA), roadDeckY(roadB), roadA, roadB)
+      ) {
+        return;
+      }
 
       const totalLen = pieces[pieces.length - 1]!.sEnd;
+      if (
+        !elevatedChainSupported(
+          pieces,
+          roadA,
+          0,
+          totalLen,
+          dims.halfWidth,
+          walker ? true : "carriageway",
+          roadB,
+          dims.halfLength,
+        )
+      ) {
+        return;
+      }
+      const laneSupportMode: false | "carriageway" = walker ? false : "carriageway";
+      const validatedStartB = Math.max(
+        0,
+        Math.min(laneB.trimStart, laneB.isPerimeterEntry ? laneB.portalEntryS : laneB.trimStart),
+      );
+      if (
+        toStartS < validatedStartB &&
+        !elevatedChainSupported(
+          laneB.pieces,
+          roadB,
+          toStartS,
+          validatedStartB,
+          dims.halfWidth,
+          laneSupportMode,
+          roadB,
+          dims.halfLength,
+        )
+      ) {
+        return;
+      }
+      const validatedEndA = Math.min(
+        laneA.length,
+        Math.max(
+          laneA.stopLineS,
+          laneA.length - laneA.trimEnd,
+          laneA.isPerimeterExit ? laneA.exitS : 0,
+        ),
+      );
+      if (
+        fromEndS > validatedEndA &&
+        !elevatedChainSupported(
+          laneA.pieces,
+          roadA,
+          validatedEndA,
+          fromEndS,
+          dims.halfWidth,
+          laneSupportMode,
+          roadA,
+          dims.halfLength,
+        )
+      ) {
+        return;
+      }
       let minVCap = Infinity;
       for (const p of pieces) {
         if (p.vCap < minVCap) minVCap = p.vCap;
+      }
+      if (
+        allowConnector &&
+        !allowConnector({
+          kind,
+          fromEdgeId: laneA.edgeId,
+          toEdgeId: laneB.edgeId,
+          toNode: laneA.toNode,
+          toNodeDeg: physicalDeg[laneA.toNode]!,
+          pieces,
+          length: totalLen,
+          minVCap,
+          toLaneFromNode: laneB.fromNode,
+          toLaneToNode: laneB.toNode,
+          toLanePieces: laneB.pieces,
+          entryS: toStartS,
+        })
+      ) {
+        return;
       }
       const pts = new Float32Array(10);
       const tans = new Float32Array(8);
@@ -951,20 +2139,30 @@ export function buildRoutingNetwork(
           tans[i * 2 + 1] = p0.tz;
         }
       }
+      const endPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+      samplePieceChain(pieces, totalLen, endPose);
+      const y0 = roadDeckY(roadA) ?? 0.02;
+      const y1 = roadDeckY(roadB) ?? y0;
       const connectorId = connectors.length;
       connectors.push({
         pieces,
         length: totalLen,
         minVCap,
-        endX: pose.x,
-        endZ: pose.z,
-        endAngle: pose.angle,
+        fromEdgeId: laneA.edgeId,
+        toEdgeId: laneB.edgeId,
+        endX: endPose.x,
+        endZ: endPose.z,
+        endAngle: endPose.angle,
         pts,
         tans,
         minX,
         maxX,
         minZ,
         maxZ,
+        y0,
+        y1,
+        minY: Math.min(y0, y1),
+        maxY: Math.max(y0, y1),
       });
 
       const edgeA = graph.edges[laneA.edgeId]!;
@@ -996,7 +2194,39 @@ export function buildRoutingNetwork(
 
       for (const laneB of rawOutgoing[node]!) {
         if (laneB.edgeId === laneA.edgeId) continue;
-        const entryS = Math.min(laneB.length - 0.05, laneB.trimStart);
+        const defaultEntryS = Math.min(laneB.length - 0.05, laneB.trimStart);
+        let entryS = defaultEntryS;
+        let rejectEntryFallback = false;
+        if (!walker && resolveConnectorEntryS) {
+          const targetEntryS = resolveConnectorEntryS({
+            kind,
+            fromDId: laneA.dId,
+            toDId: laneB.dId,
+            fromNode: laneA.toNode,
+            toNode: laneB.toNode,
+            toLaneLength: laneB.length,
+            toStopLineS: laneB.stopLineS,
+            defaultEntryS,
+          });
+          if (Number.isFinite(targetEntryS) && targetEntryS < defaultEntryS) {
+            if (targetEntryS < 0.05) {
+              rejectEntryFallback = true;
+            } else {
+              const p0: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+              const p1: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+              samplePieceChain(laneA.pieces, fromS, p0);
+              samplePieceChain(laneB.pieces, targetEntryS, p1);
+              const dx = p1.x - p0.x;
+              const dz = p1.z - p0.z;
+              if (dx * p0.tx + dz * p0.tz >= 0.25 && dx * p1.tx + dz * p1.tz >= 0.25) {
+                entryS = targetEntryS;
+              } else {
+                rejectEntryFallback = true;
+              }
+            }
+          }
+        }
+        if (rejectEntryFallback) continue;
         pushLink(laneA, laneB, fromS, entryS, false);
       }
 
@@ -1113,7 +2343,9 @@ export function buildRoutingNetwork(
     maxR,
     centerX,
     centerZ,
-    edgeConflictHalf,
+    get edgeConflictHalf() {
+      return ensureWalkerIndexes();
+    },
     connectors,
     forKind(kind: LifeKind): KindRouting {
       let cached = cache.get(kind);
