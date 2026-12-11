@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.0",
   "layerRevision": "osm-surroundings-2026-11-13",
-  "basePackageSha256": "a6cdca34ee2f29f374259cca3489ed4c62c19dfbd0f5f31a0bac85f546172c9a",
+  "basePackageSha256": "778326b86efb27bca93b269a2809b80325b02fcdac12de794f27cdb2ff4c975a",
   "verificationStatus": "REAL_WORLD_NOT_VERIFIED",
   "licence": "ODbL-1.0",
   "attribution": [
@@ -42,30 +42,7 @@
     "attribution": "© OpenStreetMap contributors. Data available under the Open Database License (ODbL 1.0), https://www.openstreetmap.org/copyright",
     "generatedBy": "scripts/osm-surroundings-snapshot.ts"
   },
-  "buildingFacts": [
-    {
-      "buildingId": "building-osm-300m-primary-way-1518080726-f6d0a6b41d",
-      "levels": {
-        "value": 2,
-        "provenance": {
-          "origin": "osm",
-          "sourceNamespace": "osm-300m-enrichment",
-          "estimated": false
-        }
-      }
-    },
-    {
-      "buildingId": "building-osm-300m-primary-way-1518080727-a7383341f7",
-      "levels": {
-        "value": 2,
-        "provenance": {
-          "origin": "osm",
-          "sourceNamespace": "osm-300m-enrichment",
-          "estimated": false
-        }
-      }
-    }
-  ],
+  "buildingFacts": [],
   "pointFacts": [
     {
       "localId": "light-osm-node-12717417651",
