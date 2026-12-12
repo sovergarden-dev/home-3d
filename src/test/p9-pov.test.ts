@@ -195,3 +195,78 @@ describe("P9 POV collision", () => {
     }
   });
 });
+
+it("stops an observer before a solid box and handles contact exactly at an edge", () => {
+  const empty = { ...world, buildings: [] };
+  const bounds = buildCollisionBvh(empty).bounds;
+  const x = (bounds.minX + bounds.maxX) / 2;
+  const z = (bounds.minZ + bounds.maxZ) / 2;
+  const half = Math.min(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ) / 8;
+  const radius = half / 4;
+  const box = {
+    minX: x - half,
+    maxX: x + half,
+    minZ: z - half,
+    maxZ: z + half,
+    minY: 0,
+    maxY: half,
+  };
+  const spatial = buildCollisionBvh(empty, [box]);
+  expect(spatial.segmentCount).toBe(4);
+  const start = { x: box.minX - radius * 2, z };
+  const delta = { x: box.minX - start.x, z: 0 };
+  const contact = resolveMovement(spatial, start, delta, radius);
+  expect(contact.position.x).toBeLessThanOrEqual(box.minX - radius + 1e-6);
+  expect(contact.position.z).toBeCloseTo(z);
+
+  for (const edge of [
+    { x: box.minX, z },
+    { x: box.maxX, z },
+    { x, z: box.minZ },
+    { x, z: box.maxZ },
+  ] as const) {
+    const atBoundary = resolveMovement(spatial, edge, { x: 0, z: 0 }, radius);
+    expect(
+      Math.hypot(atBoundary.position.x - edge.x, atBoundary.position.z - edge.z),
+    ).toBeGreaterThanOrEqual(radius - 1e-6);
+  }
+});
+
+it("ejects an observer when a moving box appears around them and permits movement after the box leaves", () => {
+  const empty = { ...world, buildings: [] };
+  const spatial = buildCollisionBvh(empty);
+  const bounds = spatial.bounds;
+  const cx = (bounds.minX + bounds.maxX) / 2;
+  const cz = (bounds.minZ + bounds.maxZ) / 2;
+  const half = Math.min(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ) / 8;
+  const radius = half / 4;
+  const box = {
+    minX: cx - half,
+    maxX: cx + half,
+    minZ: cz - half,
+    maxZ: cz + half,
+    minY: 0,
+    maxY: half,
+  };
+  const startPositions = [
+    { x: cx, z: cz },
+    { x: box.maxX - radius, z: cz },
+    { x: cx, z: box.minZ + radius },
+    { x: cx, z: box.maxZ - radius },
+  ];
+  for (const start of startPositions) {
+    const contact = resolveMovement(spatial, start, { x: 0, z: 0 }, radius, [box]);
+    expect(contact.collisions).toBeGreaterThan(0);
+    const clearance = Math.max(
+      box.minX - contact.position.x,
+      contact.position.x - box.maxX,
+      box.minZ - contact.position.z,
+      contact.position.z - box.maxZ,
+    );
+    expect(clearance).toBeGreaterThanOrEqual(radius - 1e-6);
+    const delta = { x: start.x - contact.position.x, z: start.z - contact.position.z };
+    const released = resolveMovement(spatial, contact.position, delta, radius, []);
+    expect(released.position.x).toBeCloseTo(start.x);
+    expect(released.position.z).toBeCloseTo(start.z);
+  }
+});

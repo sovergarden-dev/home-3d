@@ -236,3 +236,46 @@ describe("P9 POV lifecycle", () => {
     }
   });
 });
+
+it("delivers complete orientation samples once while active and releases the listener on stop", async () => {
+  const events = Object.assign(new EventTarget(), { DeviceOrientationEvent: {} });
+  const onSample = vi.fn();
+  const controller = createOrientationController(onSample, events as unknown as Window);
+  const emit = (alpha: number | null) =>
+    events.dispatchEvent(
+      Object.assign(new Event("deviceorientation"), { alpha, beta: 1, gamma: 2 }),
+    );
+  try {
+    expect(await controller.start()).toBe("granted");
+    expect(await controller.start()).toBe("granted");
+    emit(null);
+    expect(onSample).toHaveBeenCalledTimes(0);
+    emit(3);
+    expect(onSample).toHaveBeenCalledTimes(1);
+    expect(onSample).toHaveBeenLastCalledWith({ alpha: 3, beta: 1, gamma: 2 });
+    controller.stop();
+    emit(4);
+    expect(onSample).toHaveBeenCalledTimes(1);
+  } finally {
+    controller.dispose();
+  }
+});
+
+it("denies orientation when the platform permission request rejects", async () => {
+  const events = Object.assign(new EventTarget(), {
+    DeviceOrientationEvent: {
+      requestPermission: () => Promise.reject(new Error("permission unavailable")),
+    },
+  });
+  const sample = vi.fn();
+  const controller = createOrientationController(sample, events as unknown as Window);
+  try {
+    expect(await controller.start()).toBe("denied");
+    events.dispatchEvent(
+      Object.assign(new Event("deviceorientation"), { alpha: 1, beta: 2, gamma: 3 }),
+    );
+    expect(sample).toHaveBeenCalledTimes(0);
+  } finally {
+    controller.dispose();
+  }
+});
