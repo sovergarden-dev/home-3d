@@ -2372,12 +2372,7 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
           return { ok: false, blockReason: "road" };
         }
         const emittedBounds = surfaceBounds(emittedQuad);
-        const emittedTopTriangles = [
-          nonDegenerateTriangle(inA, inB, curbB),
-          nonDegenerateTriangle(inA, curbB, curbA),
-          nonDegenerateTriangle(curbA, curbB, outB),
-          nonDegenerateTriangle(curbA, outB, outA),
-        ].filter((tri): tri is PolygonGeometry => tri !== null);
+        let emittedTopTriangles: PolygonGeometry[] | undefined;
 
         const obsOuterFrac = 1 + 0.005 / candidateW;
         const obsQuad = makeClosedQuad(
@@ -2436,7 +2431,14 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
             boundsOverlap2d(emittedBounds, other.bounds) &&
             ((other.polygon === rampContact && surfaceIntersects(emittedQuad, other.polygon)) ||
               polygonsHaveAreaOverlap(emittedQuad, other.polygon) ||
-              emittedTopTriangles.some((tri) => polygonsHaveAreaOverlap(tri, other.polygon)))
+              (emittedTopTriangles ??= [
+                nonDegenerateTriangle(inA, inB, curbB),
+                nonDegenerateTriangle(inA, curbB, curbA),
+                nonDegenerateTriangle(curbA, curbB, outB),
+                nonDegenerateTriangle(curbA, outB, outA),
+              ].filter((tri): tri is PolygonGeometry => tri !== null)).some((tri) =>
+                polygonsHaveAreaOverlap(tri, other.polygon),
+              ))
           ) {
             return isConnectedCrossingSurface(
               road.elevationLayer,
@@ -3383,12 +3385,7 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
                 return false;
               }
             }
-            const quadTopTriangles = [
-              nonDegenerateTriangle(p0.inner, p1.inner, p1.curb),
-              nonDegenerateTriangle(p0.inner, p1.curb, p0.curb),
-              nonDegenerateTriangle(p0.curb, p1.curb, p1.outer),
-              nonDegenerateTriangle(p0.curb, p1.outer, p0.outer),
-            ].filter((tri): tri is PolygonGeometry => tri !== null);
+            let quadTopTriangles: PolygonGeometry[] | undefined;
             for (const other of roadQuadGrid.queryBounds(
               quadBounds.minX,
               quadBounds.minZ,
@@ -3406,7 +3403,14 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
                 ) &&
                 boundsOverlap2d(quadBounds, other.bounds) &&
                 (polygonsHaveAreaOverlap(quadPoly, other.polygon) ||
-                  quadTopTriangles.some((tri) => polygonsHaveAreaOverlap(tri, other.polygon)))
+                  (quadTopTriangles ??= [
+                    nonDegenerateTriangle(p0.inner, p1.inner, p1.curb),
+                    nonDegenerateTriangle(p0.inner, p1.curb, p0.curb),
+                    nonDegenerateTriangle(p0.curb, p1.curb, p1.outer),
+                    nonDegenerateTriangle(p0.curb, p1.outer, p0.outer),
+                  ].filter((tri): tri is PolygonGeometry => tri !== null)).some((tri) =>
+                    polygonsHaveAreaOverlap(tri, other.polygon),
+                  ))
               ) {
                 return false;
               }
@@ -3754,7 +3758,7 @@ function sidewalkContactFaces(cap: SidewalkEdge, edge: SidewalkEdge, dx: number,
 export function createRaisedSidewalkElevationIndex(
   plan: RaisedSidewalkPlan,
 ): RaisedSidewalkElevationIndex {
-  const grid = new SpatialGrid<IndexedSidewalkQuad>(SIDEWALK_STEP_METRES * 2);
+  const grid = new SpatialGrid<IndexedSidewalkQuad>(SIDEWALK_STEP_METRES);
   const edges = new SpatialGrid<SidewalkEdge>();
   const caps: Array<{ edge: SidewalkEdge; dx: number; dz: number }> = [];
   const addFaces = (faces: SidewalkFace[], run: RaisedSidewalkRun, origin = run.origin) => {
@@ -4118,7 +4122,7 @@ function insertPolylineStripSurface(
 }
 
 export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
-  const grid = new SpatialGrid<IndexedRoadSurface>();
+  const grid = new SpatialGrid<IndexedRoadSurface>(SIDEWALK_STEP_METRES);
   for (const road of world.roads) {
     const pts = dedupeConsecutivePolylinePoints(road.polylineENU);
     if (pts.length < 2 || !road.carriagewayWidth || road.carriagewayWidth <= 0) {
@@ -4260,7 +4264,8 @@ function roadSurfaceEntryMatchesMeta(
 const SUPPORT_POINT_BOUNDARY_METRES = 1e-11;
 
 function supportPointInFace(pt: Position2, f: SidewalkFace): boolean {
-  const [x, z] = pt;
+  const x = pt[0];
+  const z = pt[1];
   if (
     x < f.bounds.minX - EPSILON ||
     x > f.bounds.maxX + EPSILON ||
@@ -4269,7 +4274,8 @@ function supportPointInFace(pt: Position2, f: SidewalkFace): boolean {
   )
     return false;
   let outside = false;
-  for (const e of f.edges) {
+  for (let i = 0; i < f.edges.length; i++) {
+    const e = f.edges[i]!;
     const cross = e.dx * (z - e.start[1]) - e.dz * (x - e.start[0]);
     if (Math.abs(cross) <= e.tolerance) return supportPointInPolygon(pt, f.poly, f.bounds);
     if (cross < 0) outside = true;

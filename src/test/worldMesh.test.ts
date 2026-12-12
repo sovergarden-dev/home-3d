@@ -7,7 +7,7 @@ import { createLifeRenderer } from "@/engine/life/rendering";
 import { buildLifeGraph } from "@/engine/life/graph";
 import { buildRoutingNetwork, samplePieceChain } from "@/engine/life/routing";
 import { createLifeSimulation } from "@/engine/life/simulation";
-import { buildWorldMeshes } from "@/engine/world/buildWorldMeshes";
+import { buildWorldMeshes, sidewalkMeshPoints } from "@/engine/world/buildWorldMeshes";
 import { createSurroundingsMeshes } from "@/engine/world/surroundingsMeshes";
 import {
   computeRoadJunctionHulls,
@@ -6713,4 +6713,29 @@ describe("static mesh merge by material", () => {
       }
     }
   });
+});
+
+it("sidewalk mesh spans retain width, height, seam and direction changes", () => {
+  const row = (x: number) => ({
+    inner: [x, 0] as const,
+    curb: [x, 1] as const,
+    outer: [x, 2] as const,
+    topY: 1,
+  });
+  const a = row(0),
+    mid = row(1),
+    b = row(2),
+    end = row(3);
+  expect(sidewalkMeshPoints([a, mid, b, end])).toEqual([a, end]);
+  for (const anchor of [
+    { ...mid, curb: [1, 1.1] as const },
+    { ...mid, inner: [1, 0.2] as const },
+    { ...mid, outer: [1, 2.1] as const },
+    { ...mid, topY: 1.1 },
+    { ...mid, seamProfile: [] },
+    row(3),
+    row(0),
+  ]) {
+    expect(sidewalkMeshPoints([a, anchor, b])).toEqual([a, anchor, b]);
+  }
 });

@@ -9,6 +9,19 @@ import { resolveBuildSha } from "./build/identity";
 
 export default defineConfig({
   vite: {
+    server: {
+      warmup: {
+        clientFiles: [
+          "./src/routes/index.tsx",
+          "./src/engine/demoScene.ts",
+          "./src/engine/life/simulation.ts",
+          "./src/engine/world/buildWorldMeshes.ts",
+          "./src/engine/world/streetStyling.ts",
+          "./src/world/homeNeighborhood.ts",
+          "./src/world/enrichment/planUrbanInfill.ts",
+        ],
+      },
+    },
     define: {
       "import.meta.env.VITE_BUILD_SHA": JSON.stringify(
         resolveBuildSha(process.env["VITE_BUILD_SHA"]),

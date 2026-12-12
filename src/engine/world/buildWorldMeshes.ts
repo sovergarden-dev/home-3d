@@ -946,6 +946,47 @@ function internalSidewalkEnds(runs: readonly RaisedSidewalkRun[]) {
   return internal;
 }
 
+type WalkPoint = RaisedSidewalkPoint;
+
+// Limit lateral error to one micrometre across the full span, including every intermediate curb point.
+function straightSidewalkSpan(points: readonly WalkPoint[], first: number, last: number): boolean {
+  const a = points[first]!;
+  const b = points[last]!;
+  if (a.seamProfile || b.seamProfile || a.topY !== b.topY) return false;
+  for (const edge of ["inner", "curb", "outer"] as const) {
+    const [x, z] = a[edge];
+    const dx = b[edge][0] - x;
+    const dz = b[edge][1] - z;
+    const lengthSquared = dx * dx + dz * dz;
+    let previous = 0;
+    for (let i = first + 1; i < last; i++) {
+      const p = points[i]!;
+      if (p.seamProfile || p.topY !== a.topY) return false;
+      const px = p[edge][0] - x;
+      const pz = p[edge][1] - z;
+      const dot = dx * px + dz * pz;
+      const cross = dx * pz - dz * px;
+      if (!(dot > previous && dot < lengthSquared && cross * cross <= 1e-12 * lengthSquared))
+        return false;
+      previous = dot;
+    }
+  }
+  return true;
+}
+
+export function sidewalkMeshPoints(points: readonly WalkPoint[]): readonly WalkPoint[] {
+  if (points.length < 3) return points;
+  const result = [points[0]!];
+  let first = 0;
+  for (let last = 2; last < points.length; last++) {
+    if (straightSidewalkSpan(points, first, last)) continue;
+    first = last - 1;
+    result.push(points[first]!);
+  }
+  result.push(points[points.length - 1]!);
+  return result;
+}
+
 function buildRaisedSidewalkGeometry(
   runs: readonly RaisedSidewalkRun[],
   internalEnds: ReadonlySet<RaisedSidewalkPoint>,
@@ -1025,7 +1066,7 @@ function buildRaisedSidewalkGeometry(
   };
 
   for (const run of runs) {
-    const pts = run.points;
+    const pts = sidewalkMeshPoints(run.points);
     if (pts.length < 2) continue;
     const subY = run.substrateY;
     const curbFrac = run.width > 1e-6 ? run.curbWidth / run.width : 0;

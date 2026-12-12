@@ -197,13 +197,18 @@ function polygonsIntersect(a: PolygonGeometry, b: PolygonGeometry) {
 }
 
 // Clip a subject polygon against a directed line p1 -> p2 (keeps left side: orientation >= -EPSILON)
-function clipPolygonAgainstLine(poly: Position2[], p1: Position2, p2: Position2): Position2[] {
+function clipPolygonAgainstLine(
+  poly: Position2[],
+  p1: Position2,
+  p2: Position2,
+  tolerance = 1e-8,
+): Position2[] {
   if (poly.length === 0) return [];
   const out: Position2[] = [];
   const dx = p2[0] - p1[0];
   const dy = p2[1] - p1[1];
 
-  const isLeft = (p: Position2) => dx * (p[1] - p1[1]) - dy * (p[0] - p1[0]) >= -1e-8;
+  const isLeft = (p: Position2) => dx * (p[1] - p1[1]) - dy * (p[0] - p1[0]) >= -tolerance;
 
   const lineIntersect = (a: Position2, b: Position2): Position2 => {
     const dpx = b[0] - a[0];
@@ -507,9 +512,10 @@ export function subtractConvexPolygon(
   for (let i = 0; i < clipper.length; i += 1) {
     const e0 = clipper[i]!;
     const e1 = clipper[(i + 1) % clipper.length]!;
-    const outside = cleanConvexPolygon(clipPolygonAgainstLine(remaining, e1, e0));
+    // A shared tolerance band would put narrow strips in both halves of the partition.
+    const outside = cleanConvexPolygon(clipPolygonAgainstLine(remaining, e1, e0, 0));
     if (outside.length >= 3) outsidePieces.push(outside);
-    remaining = cleanConvexPolygon(clipPolygonAgainstLine(remaining, e0, e1));
+    remaining = cleanConvexPolygon(clipPolygonAgainstLine(remaining, e0, e1, 0));
     if (remaining.length < 3) break;
   }
   return outsidePieces;
@@ -619,7 +625,11 @@ export function surfacePairIntersectionUnionArea(
   const getPieces = (geom: SurfaceGeometry) => {
     let cached = pieceCache.get(geom);
     if (!cached) {
-      cached = surfaceToConvexPieces(geom).map((pts) => ({ pts, bounds: convexBounds(pts) }));
+      const face = geom.type === "Polygon" ? convexFace(geom) : undefined;
+      cached = (face ? [face] : surfaceToConvexPieces(geom)).map((pts) => ({
+        pts,
+        bounds: convexBounds(pts),
+      }));
       pieceCache.set(geom, cached);
     }
     return cached;
@@ -704,7 +714,33 @@ export function surfacePartitionCovers(
   return parentArea > tolerance && Math.abs(partsArea - parentArea) <= tolerance;
 }
 
+function convexFace(polygon: PolygonGeometry): Position2[] | undefined {
+  if (polygon.coordinates.length !== 1) return;
+  const ring = polygon.coordinates[0];
+  if (!ring || ring.length < 4 || ring.length > 5) return;
+  const points = ringWithoutClosure(ring);
+  const n = points.length;
+  if (n !== 3 && n !== 4) return;
+  let orientation = 0;
+  for (let i = 0; i < n; i++) {
+    const a = points[i]!;
+    const b = points[(i + 1) % n]!;
+    const c = points[(i + 2) % n]!;
+    const turn = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if (!Number.isFinite(turn) || Math.abs(turn) <= EPSILON || turn * orientation < 0) return;
+    orientation = turn;
+  }
+  return orientation < 0 ? points.reverse() : points;
+}
+
 export function polygonsHaveAreaOverlap(a: PolygonGeometry, b: PolygonGeometry): boolean {
+  const first = convexFace(a);
+  const second = first && convexFace(b);
+  if (first && second) {
+    const area = convexIntersectionArea(first, second);
+    // Near the cutoff, preserve the rounding of the triangulated calculation.
+    if (Math.abs(area - 1e-4) > 1e-8) return area > 1e-4;
+  }
   return polygonSurfaceIntersectionArea(a, b) > 1e-4;
 }
 
@@ -808,17 +844,24 @@ export function cloneSurfaceGeometry(geometry: SurfaceGeometry): SurfaceGeometry
 }
 
 export function surfaceBounds(geometry: SurfaceGeometry) {
-  const positions = polygonsOf(geometry).flatMap((polygon) => polygon.coordinates.flat());
-  if (positions.length === 0) throw new Error("GEOMETRY_HAS_NO_POSITIONS");
-  return positions.reduce(
-    (bounds, [x, z]) => ({
-      minX: Math.min(bounds.minX, x),
-      minZ: Math.min(bounds.minZ, z),
-      maxX: Math.max(bounds.maxX, x),
-      maxZ: Math.max(bounds.maxZ, z),
-    }),
-    { minX: Infinity, minZ: Infinity, maxX: -Infinity, maxZ: -Infinity },
-  );
+  let minX = Infinity,
+    minZ = Infinity,
+    maxX = -Infinity,
+    maxZ = -Infinity;
+  let empty = true;
+  for (const polygon of polygonsOf(geometry)) {
+    for (const ring of polygon.coordinates) {
+      for (const point of ring) {
+        empty = false;
+        minX = Math.min(minX, point[0]);
+        minZ = Math.min(minZ, point[1]);
+        maxX = Math.max(maxX, point[0]);
+        maxZ = Math.max(maxZ, point[1]);
+      }
+    }
+  }
+  if (empty) throw new Error("GEOMETRY_HAS_NO_POSITIONS");
+  return { minX, minZ, maxX, maxZ };
 }
 
 export function surfaceCentroid(geometry: SurfaceGeometry): Position2 {

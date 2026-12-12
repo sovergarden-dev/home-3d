@@ -1585,6 +1585,13 @@ export function createLifeSimulation(
     const cgz = Math.floor(z / AGENT_GRID_CELL);
     const center = agentGridBucket(cgx, cgz);
     let occupied = occupiedNeighbors[center]!;
+    // The nine neighbour bits are ordered by x, then z. Keep boundary cells for exact distance tests.
+    const withinX = x - cgx * AGENT_GRID_CELL;
+    const withinZ = z - cgz * AGENT_GRID_CELL;
+    if (withinX > maxReach) occupied &= ~0b000_000_111;
+    if (AGENT_GRID_CELL - withinX > maxReach) occupied &= ~0b111_000_000;
+    if (withinZ > maxReach) occupied &= ~0b001_001_001;
+    if (AGENT_GRID_CELL - withinZ > maxReach) occupied &= ~0b100_100_100;
     while (occupied) {
       const bit = 31 - Math.clz32(occupied & -occupied);
       occupied &= occupied - 1;

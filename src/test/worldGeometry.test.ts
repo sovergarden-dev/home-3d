@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  polygonsHaveAreaOverlap,
+  surfacePairIntersectionUnionArea,
   surfaceArea,
   surfaceAreaIntersects,
   surfaceIntersectionArea,
@@ -346,4 +348,76 @@ describe("surface area boolean with holes and components", () => {
     expect(surfaceIntersectionArea(left, right)).toBeCloseTo(0, 8);
     expect(surfaceAreaIntersects(left, right)).toBe(false);
   });
+});
+
+it("convex overlap preserves winding, edge contacts, the area threshold and holes", () => {
+  const box = (x: number, width: number): LinearRing => [
+    [x, 0],
+    [x + width, 0],
+    [x + width, 1],
+    [x, 1],
+    [x, 0],
+  ];
+  const polygon = (...coordinates: LinearRing[]): PolygonGeometry => ({
+    type: "Polygon",
+    coordinates,
+  });
+  const square = polygon(box(0, 1));
+  for (const reversed of [false, true]) {
+    for (const [x, overlap] of [
+      [0.5, true],
+      [1, false],
+      [1.5, false],
+      [1 - 1 / 20000, false],
+      [1 - 1 / 5000, true],
+    ] as const) {
+      const ring = box(x, 1);
+      const other = polygon(reversed ? [...ring].reverse() : ring);
+      expect(polygonsHaveAreaOverlap(square, other)).toBe(overlap);
+      expect(polygonsHaveAreaOverlap(other, square)).toBe(overlap);
+    }
+  }
+  const hole: LinearRing = [
+    [0.2, 0.2],
+    [0.2, 0.8],
+    [0.8, 0.8],
+    [0.8, 0.2],
+    [0.2, 0.2],
+  ];
+  const inside = polygon([
+    [0.3, 0.3],
+    [0.6, 0.3],
+    [0.4, 0.5],
+    [0.3, 0.3],
+  ]);
+  expect(polygonsHaveAreaOverlap(polygon(box(0, 1), hole), inside)).toBe(false);
+  expect(polygonsHaveAreaOverlap(square, inside)).toBe(true);
+});
+
+it("counts narrow intersections once across vertically split volumes", () => {
+  const side = 1;
+  const square = (offset: number): PolygonGeometry => ({
+    type: "Polygon",
+    coordinates: [
+      [
+        [offset, 0],
+        [offset + side, 0],
+        [offset + side, side],
+        [offset, side],
+        [offset, 0],
+      ],
+    ],
+  });
+  const a = square(0);
+  for (const areaMm2 of [40, 60, 80, 99, 101, 120, 200]) {
+    const expected = areaMm2 / 1_000_000;
+    const b = square(side - expected / side);
+    for (const pair of [
+      [a, b],
+      [b, a],
+    ] as const) {
+      expect(surfacePairIntersectionUnionArea([pair])).toBeCloseTo(expected, 9);
+      expect(surfacePairIntersectionUnionArea([pair, pair])).toBeCloseTo(expected, 9);
+    }
+  }
 });
