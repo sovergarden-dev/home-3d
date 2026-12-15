@@ -1802,6 +1802,8 @@ export function createLifeSimulation(
   const nodeBestWaiter = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
   const nodeBestWaitTicks = new Uint16Array(Math.max(1, graph.nodes.length));
   const nodeBestWaiterConn = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
+  const exitLaneBestWaiter = new Int32Array(Math.max(1, dCount)).fill(-1);
+  const exitLaneBestWaitTicks = new Uint16Array(Math.max(1, dCount));
   const readyWalkHead = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
   const readyWalkNext = new Int32Array(caps.ultra).fill(-1);
   const readyWalkConn = new Int32Array(caps.ultra).fill(-1);
@@ -3412,6 +3414,12 @@ export function createLifeSimulation(
   };
 
   const yieldsToNodeWaiter = (agent: LifeAgent, node: number, link: TransitionLink): boolean => {
+    if (!isWalkerKind(agent.kind) && link.toDId >= 0 && link.toDId < dCount) {
+      const exitWaiterId = exitLaneBestWaiter[link.toDId]!;
+      if (exitWaiterId >= 0 && exitWaiterId !== agent.id) {
+        return true;
+      }
+    }
     const wId = nodeBestWaiter[node]!;
     if (wId < 0 || wId === agent.id) return false;
     const wConnId = nodeBestWaiterConn[node]!;
@@ -4480,6 +4488,10 @@ export function createLifeSimulation(
     nodeBestWaiter.fill(-1);
     nodeBestWaitTicks.fill(0);
     nodeBestWaiterConn.fill(-1);
+    if (dCount > 0) {
+      exitLaneBestWaiter.fill(-1);
+      exitLaneBestWaitTicks.fill(0);
+    }
 
     for (const agent of agents) {
       const id = agent.id;
@@ -4785,12 +4797,55 @@ export function createLifeSimulation(
 
       const exitPad = walker ? 0.15 : 0.2;
       const plannedConn = routing.connectors[planned.connectorId]!;
+      const plannedSurface = resolveAgentSurface(
+        agent.kind,
+        MODE_LANE,
+        planned.toDId,
+        planned.entryS,
+        plannedConn.endX,
+        plannedConn.endZ,
+      );
+      const plannedExitY = plannedSurface.agentY;
+      const plannedExitDeckY = plannedSurface.deckY;
+      const plannedCrosswalkClear = !yieldsToReadyCrosswalk(agent, lane.toNode, planned);
+      // Reserve a shared exit lane for the longest-waiting vehicle head so shorter vehicles on other branches cannot cut ahead as exit room opens.
+      if (
+        !walker &&
+        planned.toDId >= 0 &&
+        planned.toDId < dCount &&
+        plannedCrosswalkClear &&
+        isDownstreamSignalEntryClear(agent.kind, dId, planned) &&
+        safeAt(
+          plannedConn.endX,
+          plannedConn.endZ,
+          plannedConn.endAngle,
+          agent.kind,
+          plannedExitDeckY,
+        )
+      ) {
+        const targetLane = kr.lanes[planned.toDId]!;
+        if (
+          targetLane.isPerimeterExit ||
+          targetLane.length >= LIFE_DIMENSIONS[agent.kind].length + 0.5
+        ) {
+          const prevExitBest = exitLaneBestWaiter[planned.toDId]!;
+          const prevExitTicks = exitLaneBestWaitTicks[planned.toDId]!;
+          if (
+            prevExitBest < 0 ||
+            waitTicks > prevExitTicks ||
+            (waitTicks === prevExitTicks && id < prevExitBest)
+          ) {
+            exitLaneBestWaiter[planned.toDId] = id;
+            exitLaneBestWaitTicks[planned.toDId] = waitTicks;
+          }
+        }
+      }
       let waiterConnId = planned.connectorId;
       let feasible =
         (!walker ||
           includeEstimatedSidewalks ||
           isWalkerTransitionSupported(agent.kind, planned)) &&
-        !yieldsToReadyCrosswalk(agent, lane.toNode, planned) &&
+        plannedCrosswalkClear &&
         isNextMedianClear(id, agent.kind, walker, dId, planned) &&
         roomAt(
           agent,
@@ -4800,14 +4855,7 @@ export function createLifeSimulation(
           plannedConn.endAngle,
           exitPad,
           true,
-          resolveAgentSurface(
-            agent.kind,
-            MODE_LANE,
-            planned.toDId,
-            planned.entryS,
-            plannedConn.endX,
-            plannedConn.endZ,
-          ).agentY,
+          plannedExitY,
         ) &&
         isCrossNodeClear(agent, lane.toNode, planned);
       if (!feasible && list.length > 1) {

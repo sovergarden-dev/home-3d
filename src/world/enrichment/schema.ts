@@ -12,7 +12,7 @@ export const ENRICHMENT_SCHEMA_VERSION = "1.0" as const;
 
 /** Canonical neighborhood package SHA-256: sha256(JSON.stringify(JSON.parse(homeNeighborhood.json))). */
 export const G1_PACKAGE_SHA256 =
-  "778326b86efb27bca93b269a2809b80325b02fcdac12de794f27cdb2ff4c975a" as const;
+  "3b02f761ea3459d6eb5f0e40867cc7f2abb5305c503593408cce4070b1ad19c7" as const;
 
 export const OSM_ATTRIBUTION = "© OpenStreetMap contributors" as const;
 export const OSM_ODBL_LINE =

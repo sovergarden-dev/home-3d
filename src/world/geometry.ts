@@ -1180,3 +1180,216 @@ export function renderedBuildingElementTopElevation(
       : Infinity;
   return { baseY, topY, heightKnown };
 }
+
+function convexHull2dOpen(points: readonly Position2[]): Position2[] {
+  const sorted = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const unique: Position2[] = [];
+  for (const pt of sorted) {
+    const prev = unique.at(-1);
+    if (!prev || (pt[0] - prev[0]) ** 2 + (pt[1] - prev[1]) ** 2 > 1e-18) {
+      unique.push(pt);
+    }
+  }
+  if (unique.length < 3) return [];
+  const lower: Position2[] = [];
+  for (const pt of unique) {
+    while (lower.length >= 2 && orientation(lower.at(-2)!, lower.at(-1)!, pt) <= 1e-9) {
+      lower.pop();
+    }
+    lower.push(pt);
+  }
+  const upper: Position2[] = [];
+  for (let i = unique.length - 1; i >= 0; i -= 1) {
+    const pt = unique[i]!;
+    while (upper.length >= 2 && orientation(upper.at(-2)!, upper.at(-1)!, pt) <= 1e-9) {
+      upper.pop();
+    }
+    upper.push(pt);
+  }
+  lower.pop();
+  upper.pop();
+  return [...lower, ...upper];
+}
+
+export function polygonMinOrientedWidth(polygon: PolygonGeometry): number {
+  const outer = ringWithoutClosure(polygon.coordinates[0] ?? []);
+  const hull = convexHull2dOpen(outer);
+  if (hull.length < 3) return 0;
+  let minWidth = Infinity;
+  for (let i = 0; i < hull.length; i += 1) {
+    const a = hull[i]!;
+    const b = hull[(i + 1) % hull.length]!;
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (len <= 1e-9) continue;
+    const nx = -(b[1] - a[1]) / len;
+    const nz = (b[0] - a[0]) / len;
+    let minProj = Infinity;
+    let maxProj = -Infinity;
+    for (const [x, z] of hull) {
+      const proj = x * nx + z * nz;
+      if (proj < minProj) minProj = proj;
+      if (proj > maxProj) maxProj = proj;
+    }
+    const width = maxProj - minProj;
+    if (width < minWidth) minWidth = width;
+  }
+  return Number.isFinite(minWidth) ? minWidth : 0;
+}
+
+function projectPointOntoSegment(
+  point: Position2,
+  start: Position2,
+  end: Position2,
+): { closest: Position2; t: number; distSq: number } {
+  const dx = end[0] - start[0];
+  const dz = end[1] - start[1];
+  const lenSq = dx * dx + dz * dz;
+  const t =
+    lenSq <= 1e-18
+      ? 0
+      : Math.max(0, Math.min(1, ((point[0] - start[0]) * dx + (point[1] - start[1]) * dz) / lenSq));
+  const cx = start[0] + t * dx;
+  const cz = start[1] + t * dz;
+  return { closest: [cx, cz], t, distSq: (point[0] - cx) ** 2 + (point[1] - cz) ** 2 };
+}
+
+function closestPointsBetweenSegments(
+  a1: Position2,
+  a2: Position2,
+  b1: Position2,
+  b2: Position2,
+): { pA: Position2; pB: Position2; tA: number; tB: number; distSq: number } {
+  const dAx = a2[0] - a1[0];
+  const dAz = a2[1] - a1[1];
+  const dBx = b2[0] - b1[0];
+  const dBz = b2[1] - b1[1];
+  const lenA = Math.hypot(dAx, dAz);
+  const lenB = Math.hypot(dBx, dBz);
+  const cross = dAx * dBz - dAz * dBx;
+  if (lenA > 1e-12 && lenB > 1e-12 && Math.abs(cross) <= 1e-9 * lenA * lenB) {
+    const ux = dAx / lenA;
+    const uz = dAz / lenA;
+    const s1 = (b1[0] - a1[0]) * ux + (b1[1] - a1[1]) * uz;
+    const s2 = (b2[0] - a1[0]) * ux + (b2[1] - a1[1]) * uz;
+    const lo = Math.max(0, Math.min(s1, s2));
+    const hi = Math.min(lenA, Math.max(s1, s2));
+    if (hi >= lo - 1e-12) {
+      const tA = Math.max(0, Math.min(1, (0.5 * (lo + hi)) / lenA));
+      const pA: Position2 = [a1[0] + tA * dAx, a1[1] + tA * dAz];
+      const projB = projectPointOntoSegment(pA, b1, b2);
+      return { pA, pB: projB.closest, tA, tB: projB.t, distSq: projB.distSq };
+    }
+  }
+  const c1 = projectPointOntoSegment(a1, b1, b2);
+  let best = { pA: a1, pB: c1.closest, tA: 0, tB: c1.t, distSq: c1.distSq };
+  const c2 = projectPointOntoSegment(a2, b1, b2);
+  if (c2.distSq < best.distSq) {
+    best = { pA: a2, pB: c2.closest, tA: 1, tB: c2.t, distSq: c2.distSq };
+  }
+  const c3 = projectPointOntoSegment(b1, a1, a2);
+  if (c3.distSq < best.distSq) {
+    best = { pA: c3.closest, pB: b1, tA: c3.t, tB: 0, distSq: c3.distSq };
+  }
+  const c4 = projectPointOntoSegment(b2, a1, a2);
+  if (c4.distSq < best.distSq) {
+    best = { pA: c4.closest, pB: b2, tA: c4.t, tB: 1, distSq: c4.distSq };
+  }
+  return best;
+}
+
+function pointStrictlyInsidePolygon(point: Position2, polygon: PolygonGeometry): boolean {
+  const [outer, ...holes] = polygon.coordinates;
+  if (!outer || !pointInRing(point, outer)) return false;
+  for (const ring of polygon.coordinates) {
+    for (const [start, end] of ringEdges(ring)) {
+      if (pointOnSegment(point, start, end, 1e-6)) return false;
+    }
+  }
+  for (const hole of holes) {
+    if (pointInRing(point, hole)) return false;
+  }
+  return true;
+}
+
+export function polygonMinLocalNeck(polygon: PolygonGeometry): number {
+  const ringPerimeters: number[] = [];
+  const edges: Array<{
+    ringIdx: number;
+    edgeIdx: number;
+    ringEdgeCount: number;
+    a: Position2;
+    b: Position2;
+    startLen: number;
+    edgeLen: number;
+  }> = [];
+
+  for (let ringIdx = 0; ringIdx < polygon.coordinates.length; ringIdx += 1) {
+    const open = ringWithoutClosure(polygon.coordinates[ringIdx] ?? []);
+    if (open.length < 3) {
+      ringPerimeters.push(0);
+      continue;
+    }
+    let acc = 0;
+    for (let edgeIdx = 0; edgeIdx < open.length; edgeIdx += 1) {
+      const a = open[edgeIdx]!;
+      const b = open[(edgeIdx + 1) % open.length]!;
+      const edgeLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      edges.push({ ringIdx, edgeIdx, ringEdgeCount: open.length, a, b, startLen: acc, edgeLen });
+      acc += edgeLen;
+    }
+    ringPerimeters.push(acc);
+  }
+
+  let minNeck = Infinity;
+  for (let i = 0; i < edges.length; i += 1) {
+    const eA = edges[i]!;
+    for (let j = i + 1; j < edges.length; j += 1) {
+      const eB = edges[j]!;
+      if (eA.ringIdx === eB.ringIdx) {
+        const diff = Math.abs(eB.edgeIdx - eA.edgeIdx);
+        if (diff <= 1 || diff === eA.ringEdgeCount - 1) continue;
+      }
+      const closest = closestPointsBetweenSegments(eA.a, eA.b, eB.a, eB.b);
+      if (closest.distSq >= minNeck * minNeck) continue;
+      const d = Math.sqrt(closest.distSq);
+      if (d <= 1e-6) continue;
+      if (eA.ringIdx === eB.ringIdx) {
+        const posA = eA.startLen + closest.tA * eA.edgeLen;
+        const posB = eB.startLen + closest.tB * eB.edgeLen;
+        const rawArc = Math.abs(posB - posA);
+        const shortArc = Math.min(rawArc, ringPerimeters[eA.ringIdx]! - rawArc);
+        if (shortArc < Math.max(1.5, 2.5 * d)) continue;
+      }
+      const q25: Position2 = [
+        closest.pA[0] + 0.25 * (closest.pB[0] - closest.pA[0]),
+        closest.pA[1] + 0.25 * (closest.pB[1] - closest.pA[1]),
+      ];
+      const q50: Position2 = [
+        0.5 * (closest.pA[0] + closest.pB[0]),
+        0.5 * (closest.pA[1] + closest.pB[1]),
+      ];
+      const q75: Position2 = [
+        closest.pA[0] + 0.75 * (closest.pB[0] - closest.pA[0]),
+        closest.pA[1] + 0.75 * (closest.pB[1] - closest.pA[1]),
+      ];
+      if (
+        !pointStrictlyInsidePolygon(q25, polygon) ||
+        !pointStrictlyInsidePolygon(q50, polygon) ||
+        !pointStrictlyInsidePolygon(q75, polygon)
+      ) {
+        continue;
+      }
+      let crossesBoundary = false;
+      for (const edge of edges) {
+        if (segmentsCrossProper(closest.pA, closest.pB, edge.a, edge.b)) {
+          crossesBoundary = true;
+          break;
+        }
+      }
+      if (!crossesBoundary) {
+        minNeck = d;
+      }
+    }
+  }
+  return minNeck;
+}

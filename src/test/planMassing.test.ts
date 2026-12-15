@@ -34,9 +34,9 @@ function canonicalJson(value: unknown): string {
 const sha = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 
 export const MASSING_GOLDEN_SHA256 =
-  "0a3f26c4630a986fac6ab890be53a8901e0fb0b7cb3dae99847590fdaeb4e6ad";
+  "5fdefc32e4ab599d18ed6896e507546bb0271688febab0accad6ac0cad44976e";
 const MASSING_FACADES_GOLDEN_SHA256 =
-  "26902ea95bab5efc536c9c78cb15bf9d1bc0432360a6e84b310cbdf125fdc4c2";
+  "6ae238c060ce13afa5f5c25004c85082987d7518c1a79cf16c3770ef2f3b2d30";
 
 function shuffled<T>(items: readonly T[], seed: number): T[] {
   const copy = [...items];
@@ -257,9 +257,9 @@ describe("planMassing", () => {
 
     expect(facadePlan).toEqual(reorderedFacades);
     expect(facadePlan.origin).toBe("estimated_procedural");
-    expect(facadePlan.balconyBuildingCount).toBe(171);
-    expect(facadePlan.shopBuildingCount).toBe(20);
-    expect(facadePlan.instances).toHaveLength(600);
+    expect(facadePlan.balconyBuildingCount).toBe(160);
+    expect(facadePlan.shopBuildingCount).toBe(25);
+    expect(facadePlan.instances).toHaveLength(557);
     expect(sha(facadePlan)).toBe(MASSING_FACADES_GOLDEN_SHA256);
 
     const shopInstances = facadePlan.instances.filter((inst) => inst.kind.startsWith("shop_"));
@@ -399,13 +399,92 @@ describe("planMassing", () => {
     const infill = planUrbanInfill(HOME_NEIGHBORHOOD, layer);
 
     expect(infill.origin).toBe("estimated_infill");
-    expect(infill.items.length).toBe(148);
+    expect(infill.items.length).toBe(116);
     const massingIds = new Set(massing.items.map((item) => item.localId));
     for (const item of infill.items) {
       expect(item.origin).toBe("estimated_infill");
       expect(canonicalIds.has(item.localId)).toBe(false);
       expect(massingIds.has(item.localId)).toBe(false);
     }
-    expect(HOME_NEIGHBORHOOD.buildings).toHaveLength(742);
+    expect(HOME_NEIGHBORHOOD.buildings).toHaveLength(931);
+  });
+
+  it("caps floor counts on narrow slivers, dumbbell local necks, and compact footprints", () => {
+    const layer = HOME_ENRICHMENT!;
+    const makePolyBuilding = (localId: string, coords: [number, number][]): Building => ({
+      localId,
+      geometry: { type: "Polygon", coordinates: [[...coords, coords[0]!]] },
+      footprintKind: "footprint",
+      wallHeight: 6,
+      roofType: "unknown",
+      provenance: { source: "osm", quality: "source_only", licence: "ODbL-1.0" },
+      attributes: { wallHeight: { source: "osm", quality: "inferred" } },
+    });
+    const synthWorld: WorldData = {
+      manifest: { ...structuredClone(HOME_NEIGHBORHOOD.manifest), isSynthetic: false },
+      roads: [],
+      lots: [],
+      buildings: [
+        // 1.6 m × 10 m sliver (16 m²): must cap to 1F (3.3 m) even with 100% 4F weight.
+        makePolyBuilding("b-sliver", [
+          [50, 50],
+          [51.6, 50],
+          [51.6, 60],
+          [50, 60],
+        ]),
+        // Two 5×5 blocks connected by a 0.3 m wide neck (>50 m², 5 m global width): must cap to 1F.
+        makePolyBuilding("b-dumbbell", [
+          [70, 50],
+          [75, 50],
+          [75, 52.35],
+          [77, 52.35],
+          [77, 50],
+          [82, 50],
+          [82, 55],
+          [77, 55],
+          [77, 52.65],
+          [75, 52.65],
+          [75, 55],
+          [70, 55],
+        ]),
+        // 5 m × 5 m compact footprint (25 m², post-inset <32 m²): must cap to 2F (6.6 m).
+        makePolyBuilding("b-compact", [
+          [100, 50],
+          [105, 50],
+          [105, 55],
+          [100, 55],
+        ]),
+        // 8 m × 8 m regular house (64 m²): keeps sampled 4F (13.2 m).
+        makePolyBuilding("b-regular", [
+          [120, 50],
+          [128, 50],
+          [128, 58],
+          [120, 58],
+        ]),
+      ],
+    };
+    const fourFloorLayer = {
+      ...layer,
+      buildingFacts: [],
+      generator: {
+        ...layer.generator,
+        homeExclusionRadius: 0,
+        homeDominanceRadius: 0,
+        massing: {
+          ...layer.generator.massing,
+          levelsWeights: [0, 0, 0, 10] as [number, number, number, number],
+        },
+      },
+    };
+    const result = planMassing(synthWorld, fourFloorLayer);
+    const bySource = new Map(result.items.map((item) => [item.sourceBuildingId, item]));
+    expect(bySource.get("b-sliver")?.levels).toBe(1);
+    expect(bySource.get("b-sliver")?.wallHeight).toBe(3.3);
+    expect(bySource.get("b-dumbbell")?.levels).toBe(1);
+    expect(bySource.get("b-dumbbell")?.wallHeight).toBe(3.3);
+    expect(bySource.get("b-compact")?.levels).toBe(2);
+    expect(bySource.get("b-compact")?.wallHeight).toBe(6.6);
+    expect(bySource.get("b-regular")?.levels).toBe(4);
+    expect(bySource.get("b-regular")?.wallHeight).toBe(13.2);
   });
 });

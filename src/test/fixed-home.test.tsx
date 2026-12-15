@@ -174,7 +174,7 @@ describe("fixed home experience", () => {
       "owner-focal-block-2026-11",
     ]);
     expect(HOME_NEIGHBORHOOD.roads).toHaveLength(138);
-    expect(HOME_NEIGHBORHOOD.buildings).toHaveLength(742);
+    expect(HOME_NEIGHBORHOOD.buildings).toHaveLength(931);
     expect(HOME_NEIGHBORHOOD.lots).toHaveLength(0);
     expect(
       HOME_NEIGHBORHOOD.buildings.every((building) =>

@@ -551,7 +551,7 @@ async function assertHighLifePresetBudget(
   expect(frameSample.lifeTier).toBe("high");
   expect(frameSample.lifeVisible).toBe("true");
   expect(frameSample.infillMeshes).toBe(2);
-  expect(frameSample.infillCount).toBe(148);
+  expect(frameSample.infillCount).toBe(116);
   expect(frameSample.infillOrigin).toBe("estimated_infill");
   expect(frameSample.lifeAgents).toBeGreaterThanOrEqual(400);
   expect(frameSample.lifeRenderedAgents).toBeGreaterThanOrEqual(400);
@@ -717,7 +717,7 @@ telemetryTest(
     const canvas = root.locator("canvas");
     await expect(canvas).toHaveCount(1);
     await expect(scene).toHaveAttribute("data-world-mode", "home");
-    await expect(scene).toHaveAttribute("data-world-buildings", "742");
+    await expect(scene).toHaveAttribute("data-world-buildings", "931");
     await expect(scene).toHaveAttribute("data-world-roads", "138");
     await expect(scene).toHaveAttribute("data-verification-status", "REAL_WORLD_NOT_VERIFIED");
     await expect(scene).toHaveAttribute("data-active-worlds", "1");
@@ -727,12 +727,12 @@ telemetryTest(
     await expect(scene).toHaveAttribute("data-surroundings-tier", /^(low|mid)$/);
     await expect(scene).toHaveAttribute("data-surroundings-trees", /^[1-9]\d*$/);
     await expect(scene).toHaveAttribute("data-surroundings-props", /^[1-9]\d*$/);
-    await expect(scene).toHaveAttribute("data-massing-count", "727");
+    await expect(scene).toHaveAttribute("data-massing-count", "916");
     await expect(scene).toHaveAttribute("data-massing-origin", "estimated_procedural");
-    await expect(scene).toHaveAttribute("data-massing-balconies", "171");
-    await expect(scene).toHaveAttribute("data-massing-shops", "20");
+    await expect(scene).toHaveAttribute("data-massing-balconies", "160");
+    await expect(scene).toHaveAttribute("data-massing-shops", "25");
     await expect(scene).toHaveAttribute("data-infill-meshes", "2");
-    await expect(scene).toHaveAttribute("data-infill-count", "148");
+    await expect(scene).toHaveAttribute("data-infill-count", "116");
     await expect(scene).toHaveAttribute("data-infill-origin", "estimated_infill");
     await expect(scene).toHaveAttribute("data-street-style-classes", "5");
     await expect(scene).toHaveAttribute("data-street-trim-meshes", "1");
@@ -907,8 +907,8 @@ telemetryTest(
     const beforeHigh = await changeDetailTier();
     await expect(scene).toHaveAttribute("data-detail-tier", "high");
     await expect(scene).toHaveAttribute("data-surroundings-tier", "high");
-    await expect(scene).toHaveAttribute("data-surroundings-trees", "240");
-    await expect(scene).toHaveAttribute("data-surroundings-props", "333");
+    await expect(scene).toHaveAttribute("data-surroundings-trees", "229");
+    await expect(scene).toHaveAttribute("data-surroundings-props", "319");
     // Software WebGL (SwiftShader < 24 FPS) legitimately triggers P9's automatic FPS tier step-down.
     await expect(scene).toHaveAttribute("data-life-tier", /^(low|mid|high)$/);
     const budgetRecords: SettledBudgetSample[] = [];
@@ -1094,9 +1094,9 @@ async function checkHighLifeTransition(page: Page, presetIndex: number) {
   await expect(scene).toHaveAttribute("data-detail-tier", "high");
   await expect(scene).toHaveAttribute("data-surroundings-tier", "high");
   await expect(scene).toHaveAttribute("data-life-tier", "high");
-  await expect(scene).toHaveAttribute("data-surroundings-trees", "240");
-  await expect(scene).toHaveAttribute("data-surroundings-props", "333");
-  await expect(scene).toHaveAttribute("data-massing-count", "727");
+  await expect(scene).toHaveAttribute("data-surroundings-trees", "229");
+  await expect(scene).toHaveAttribute("data-surroundings-props", "319");
+  await expect(scene).toHaveAttribute("data-massing-count", "916");
   await expect(scene).toHaveAttribute("data-raised-sidewalk-meshes", "1");
   if (initialTier === "high") {
     beforeHighEpoch = Number((await scene.getAttribute("data-shadow-update-epoch")) ?? "0");
@@ -1194,9 +1194,9 @@ for (const presetIndex of PRESET_EXPECTED_POSES.keys()) {
 
 // Relative diorama targets, not additional user-facing presets or georeferences.
 const INFILL_VIEWS: ReadonlyArray<readonly [string, number, number]> = [
-  ["NW-across", -155, -20],
+  ["NW-across", -135, -6],
   ["SW-across", -90, 130],
-  ["NW-outer", -220, -95],
+  ["NW-outer", -220, -132],
   ["SW-outer", -70, 210],
   ["NE-outer", 105, -205],
   ["SE-outer", 55, 250],

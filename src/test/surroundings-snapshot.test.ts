@@ -20,7 +20,7 @@ import { FORBIDDEN_KEY_PATTERN, G1_PACKAGE_SHA256 } from "@/world/enrichment/sch
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 
 // Pinned literal on purpose (see g1-pin.test.ts): the layer must stay locked to this package.
-const G1 = "778326b86efb27bca93b269a2809b80325b02fcdac12de794f27cdb2ff4c975a";
+const G1 = "3b02f761ea3459d6eb5f0e40867cc7f2abb5305c503593408cce4070b1ad19c7";
 const dataDir = path.resolve(__dirname, "../world/data");
 const layerText = readFileSync(path.join(dataDir, "homeNeighborhood.enrichment.json"), "utf8");
 const layerJson = JSON.parse(layerText) as Record<string, unknown>;

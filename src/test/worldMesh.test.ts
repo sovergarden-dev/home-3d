@@ -541,7 +541,7 @@ describe("static mesh merge by material", () => {
     const ensurePickGroup = bundle.group.userData["ensurePickGroup"] as (() => void) | undefined;
     ensurePickGroup?.();
     const { render, proxies, merged } = staticLayerMeshes(bundle);
-    expect(HOME_NEIGHBORHOOD.buildings).toHaveLength(742);
+    expect(HOME_NEIGHBORHOOD.buildings).toHaveLength(931);
     expect(HOME_NEIGHBORHOOD.roads).toHaveLength(138);
     expect(merged.length).toBeGreaterThan(0);
     expect(render.length).toBeLessThan(40);
@@ -560,7 +560,7 @@ describe("static mesh merge by material", () => {
     const massingPlan = planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!);
     const facadePlan = planMassingFacades(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!, massingPlan);
     const infillPlan = planUrbanInfill(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!);
-    expect(infillPlan.items).toHaveLength(148);
+    expect(infillPlan.items).toHaveLength(116);
     const highBundle = buildWorldMeshes(
       HOME_NEIGHBORHOOD,
       (color, roughness = 0.82, metalness = 0) => {
@@ -662,9 +662,9 @@ describe("static mesh merge by material", () => {
       provenance: { origin: "estimated_procedural", estimated: true },
       facades: {
         origin: "estimated_procedural",
-        balconyBuildingCount: 171,
-        shopBuildingCount: 20,
-        instanceCount: 600,
+        balconyBuildingCount: 160,
+        shopBuildingCount: 25,
+        instanceCount: 557,
         meshCount: 1,
       },
     });
@@ -672,7 +672,7 @@ describe("static mesh merge by material", () => {
       "estimated-facades:instanced",
     ) as THREE.InstancedMesh;
     expect(facadeInstanced).toBeInstanceOf(THREE.InstancedMesh);
-    expect(facadeInstanced.count).toBe(600);
+    expect(facadeInstanced.count).toBe(557);
 
     const { render, merged } = staticLayerMeshes(bundle);
     expect(render.length).toBeLessThan(60);
@@ -691,7 +691,7 @@ describe("static mesh merge by material", () => {
     const unknownCount = HOME_NEIGHBORHOOD.buildings.filter(
       (building) => assessWallHeight(building, false).status === "unknown",
     ).length;
-    expect(unknownCount).toBe(727);
+    expect(unknownCount).toBe(916);
 
     // Picking a 3D estimated building returns estimated_procedural provenance
     const sample = massingPlan.items[0]!;
@@ -1370,10 +1370,10 @@ describe("static mesh merge by material", () => {
 
   it("batches explicit and inferred raised sidewalks separately without double-rendering", () => {
     const canonicalPlan = planRaisedSidewalks(HOME_NEIGHBORHOOD);
-    expect(canonicalPlan.runs).toHaveLength(404);
-    expect(canonicalPlan.countsByOrigin).toEqual({ source: 0, estimated_procedural: 404 });
+    expect(canonicalPlan.runs).toHaveLength(413);
+    expect(canonicalPlan.countsByOrigin).toEqual({ source: 0, estimated_procedural: 413 });
     expect(createHash("sha256").update(JSON.stringify(canonicalPlan)).digest("hex")).toBe(
-      "cdc3a7d839f972d5deb7a9ec619bb1edc06ca9ad2c5968db9db471c557ee33c4",
+      "77c717e1006d369c1d58d7459641c18d5320d8e88f0bba93381a5b674ee0440c",
     );
 
     const canonicalIdx = createRaisedSidewalkElevationIndex(canonicalPlan);
@@ -1849,7 +1849,7 @@ describe("static mesh merge by material", () => {
 
     const shells = infillGroup!.getObjectByName("infill-shells:instanced") as THREE.InstancedMesh;
     expect(shells).toBeInstanceOf(THREE.InstancedMesh);
-    expect(shells.count).toBe(148);
+    expect(shells.count).toBe(116);
 
     const mat4 = new THREE.Matrix4();
     const instPos = new THREE.Vector3();

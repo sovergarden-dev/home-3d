@@ -24,19 +24,19 @@ const sha = (plan: SurroundingsPlan) =>
 /** Per-tier goldens; regenerating them is an explicit, reviewed act (docs/SURROUNDINGS_GOLDEN.md). */
 const GOLDEN: Record<DetailTier, { sha256: string; trees: number; props: number }> = {
   low: {
-    sha256: "5ed4c1dc0e12d4d4b6d06f93bdf6bbd1052c049867bccbc11a3b5a338b6123ce",
+    sha256: "33929f7c48e901e782f44bb7c83dc33dd88470eda3f4f183bc6f76edbf2a21df",
     trees: 150,
     props: 80,
   },
   mid: {
-    sha256: "d8e51c1dba6c0e990287ce00a3f30d81bd661086d5df83c82c3a40cd828be12f",
-    trees: 240,
+    sha256: "db81cd5c5e219ebb08de305ffa1e4a73e9a716ae53083719e4f13275fbdc7fcb",
+    trees: 229,
     props: 200,
   },
   high: {
-    sha256: "807186274079c103bc3819f9880f5d31d80ba6e3edd6bc8cb3e02d9244aebb33",
-    trees: 240,
-    props: 333,
+    sha256: "c691074d19c803232f4da1d0596472a37ae505ec63093f957aa5e1f2058ecf1f",
+    trees: 229,
+    props: 319,
   },
 };
 

@@ -7,7 +7,7 @@ import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 
 // G1 is pinned as a literal on purpose: the existing package test compares the JSON against
 // HOME_GEOREFERENCE.packageSha256, which would still pass if both files were edited together.
-const G1 = "778326b86efb27bca93b269a2809b80325b02fcdac12de794f27cdb2ff4c975a";
+const G1 = "3b02f761ea3459d6eb5f0e40867cc7f2abb5305c503593408cce4070b1ad19c7";
 const HOME_58_SHA256 = "29ff79f01050d310f13d61aebe0bfd3b7b4c8cca9b3706da37cccaaffd2af4ac";
 const dataDir = path.resolve(__dirname, "../world/data");
 

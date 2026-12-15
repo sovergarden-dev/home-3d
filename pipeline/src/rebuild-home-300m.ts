@@ -22,6 +22,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   convexPiecesUnionArea,
+  convexSurfacePieces,
   createPitchedRoofPrism,
   isAxisAlignedRectangle,
   pitchedRoofSliceAt,
@@ -29,6 +30,7 @@ import {
   polygonsOf,
   renderedBuildingElementTopElevation,
   renderedRoofAllowance,
+  ringWithoutClosure,
   signedRingArea,
   surfaceArea,
   surfaceAreaIntersects,
@@ -36,6 +38,8 @@ import {
   surfaceCentroid,
   surfaceIntersectionArea,
   surfaceIntersects,
+  surfacePairIntersectionUnionArea,
+  surfaceToConvexPieces,
   surfaceUnionArea,
   surfaceUnionMetrics,
   triangulateSimplePolygon,
@@ -100,8 +104,10 @@ import {
   conflateWorlds,
   type ConflationBuildingVolume,
   type ConflationOptions,
+  type ConflationResult,
   type ConflationRule,
 } from "./conflate";
+import { CLIP_SNAP_GRID_METRES, expandConvexPolygon, subtractConvexBlockers } from "./clip-polygon";
 import { stableLocalId } from "./identity";
 import { decodeHomeSource } from "./home-source-offsets";
 import type { GeodeticPoint } from "../../src/geo/enu";
@@ -130,6 +136,15 @@ const ALLEY_LANE_OVERLAP_AREA_MIN_M2 = 1.0;
 const LANE_GRID_CELL_METRES = 24;
 const BRIDGE_UNDER_CLEARANCE_METRES = 1.1;
 const BRIDGE_OVER_CLEARANCE_METRES = 4.5;
+const ROAD_CLIP_CLEARANCE_METRES = 0.05;
+const ROAD_CLIP_MIN_RETAINED_FRACTION = 0.25;
+const PARTY_WALL_TRIM_OVERLAP_FRACTION_MAX = 0.25;
+const PARTY_WALL_TRIM_CLEARANCE_METRES = 0.02;
+const PARTY_WALL_TRIM_MIN_CUMULATIVE_FRACTION = 0.5;
+const RECOVERED_MIN_AREA_M2 = 14;
+const RECOVERED_MIN_WIDTH_METRES = 1.8;
+const RECOVERED_MIN_NECK_METRES = 0.5;
+const PARTY_WALL_TRIM_MAX_ITERATIONS = 12;
 const DEFAULT_MAX_ESTIMATED_BUILDING_HEIGHT_METRES = 17.2;
 const VEHICLE_KINDS: readonly LifeKind[] = ["motorbike", "car", "bus", "tricycle", "bicycle"];
 const CANONICAL_EXTRACTION_POLICY = {
@@ -138,6 +153,23 @@ const CANONICAL_EXTRACTION_POLICY = {
   openBuildingsMinConfidence: OPEN_BUILDINGS_MIN_CONFIDENCE,
   roadQuarantineRule:
     "centroidInsideRoad || unionRoadOverlapFraction >= 0.35 || bridgeSidewalkOverlapAreaM2 > 1e-4 || nonAlleyOrServiceVehicleLaneOrConnectorHit || (anyVehicleLaneOrConnectorHit && unionRoadOverlapAreaM2 >= 1.0)",
+  roadClipRecovery: {
+    clearanceMetres: ROAD_CLIP_CLEARANCE_METRES,
+    minAreaM2: RECOVERED_MIN_AREA_M2,
+    minRetainedFraction: ROAD_CLIP_MIN_RETAINED_FRACTION,
+    minOrientedWidthMetres: RECOVERED_MIN_WIDTH_METRES,
+    minLocalNeckMetres: RECOVERED_MIN_NECK_METRES,
+    snapGridMetres: CLIP_SNAP_GRID_METRES,
+  },
+  partyWallTrimRecovery: {
+    maxOverlapFraction: PARTY_WALL_TRIM_OVERLAP_FRACTION_MAX,
+    clearanceMetres: PARTY_WALL_TRIM_CLEARANCE_METRES,
+    minAreaM2: RECOVERED_MIN_AREA_M2,
+    minCumulativeRetainedFraction: PARTY_WALL_TRIM_MIN_CUMULATIVE_FRACTION,
+    minOrientedWidthMetres: RECOVERED_MIN_WIDTH_METRES,
+    minLocalNeckMetres: RECOVERED_MIN_NECK_METRES,
+    snapGridMetres: CLIP_SNAP_GRID_METRES,
+  },
   homeExclusionRadiusMetres: HOME_EXCLUSION_RADIUS_METRES,
   precedence: ["survey", "osm", "overture", "open_buildings"],
 };
@@ -312,6 +344,8 @@ interface FilterStats {
   };
   input: number;
   kept: number;
+  clippedRecovered: number;
+  partyWallTrimmed: number;
   dropped: {
     outside300m: number;
     invalidGeometry: number;
@@ -1640,6 +1674,379 @@ function withinHomeExclusion(building: Building): boolean {
   );
 }
 
+function withInferredGeometryAttribute(building: Building, geometry: SurfaceGeometry): Building {
+  return {
+    ...building,
+    geometry,
+    attributes: {
+      ...(building.attributes ?? {}),
+      geometry: { ...building.provenance, quality: "inferred" },
+    },
+  };
+}
+
+function passesStrictZeroRoadIntrusion(
+  building: Building,
+  roadStrips: readonly RoadStrip[],
+  laneSamples: ReadonlyMap<string, readonly VehicleLaneSample[]>,
+  maxEstimatedHeight: number,
+  explicitVolumes?: readonly BuildingBridgeVolume[],
+): boolean {
+  const roadInfo = measureRoadIntrusion(building, roadStrips, maxEstimatedHeight, explicitVolumes);
+  if (
+    roadInfo.centroidInside ||
+    roadInfo.totalOverlapArea > BRIDGE_SIDEWALK_OVERLAP_AREA_EPSILON_M2 ||
+    roadInfo.bridgeSidewalkOverlapArea > BRIDGE_SIDEWALK_OVERLAP_AREA_EPSILON_M2
+  ) {
+    return false;
+  }
+  const laneHit = checkVehicleLaneIntrusion(
+    building,
+    laneSamples,
+    maxEstimatedHeight,
+    explicitVolumes,
+  );
+  return !laneHit.hitsNonAlley && !laneHit.hitsAny;
+}
+
+function collectCollidingRoadAndLaneBlockers(
+  building: Building,
+  roadStrips: readonly RoadStrip[],
+  laneSamples: ReadonlyMap<string, readonly VehicleLaneSample[]>,
+  maxEstimatedHeight: number,
+  rejectNonSurfaceStructures = false,
+): Position2[][] | null {
+  const volumes = buildingBridgeVolumes(building, maxEstimatedHeight);
+  const bounds = unionVolumeBounds(volumes, surfaceBounds(building.geometry));
+  const blockers: Position2[][] = [];
+
+  for (const strip of roadStrips) {
+    if (!boundsOverlap(bounds, strip.bounds)) continue;
+    const stripMinDeckY = strip.minDeckY ?? strip.deckY;
+    const stripMaxDeckY = strip.maxDeckY ?? strip.deckY;
+    const stripBottomRefY =
+      strip.substrateY !== undefined ? Math.min(strip.substrateY, stripMinDeckY) : stripMinDeckY;
+    const clearanceBottomY = stripBottomRefY - BRIDGE_UNDER_CLEARANCE_METRES;
+    const clearanceTopY =
+      strip.surfaceKind === "bridge_sidewalk"
+        ? stripMaxDeckY + SIDEWALK_PEDESTRIAN_HEADROOM_METRES
+        : strip.structure === "tunnel"
+          ? stripMaxDeckY + ROAD_VEHICLE_CLEARANCE_METRES
+          : stripMaxDeckY + BRIDGE_OVER_CLEARANCE_METRES;
+    const collidingVolumes = volumes
+      .map((v) => volumeForClearanceEnvelope(v, clearanceBottomY, clearanceTopY))
+      .filter((v): v is BuildingBridgeVolume =>
+        Boolean(v && boundsOverlap(v.bounds, strip.bounds)),
+      );
+    if (collidingVolumes.length === 0) continue;
+
+    const isNonSurfaceStructure =
+      strip.structure !== "surface" || strip.surfaceKind === "bridge_sidewalk";
+    for (const sTri of strip.triangles) {
+      if (!boundsOverlap(bounds, sTri.bounds)) continue;
+      if (
+        strip.surfaceKind === "bridge_sidewalk" &&
+        sTri.ys &&
+        Math.max(...sTri.ys) > Math.min(...sTri.ys) + 1e-6
+      ) {
+        const minBaseY = Math.min(...collidingVolumes.map((v) => v.baseY));
+        const sliced = clipTriangleMinY(
+          sTri.pts,
+          sTri.ys,
+          minBaseY - SIDEWALK_PEDESTRIAN_HEADROOM_METRES,
+        );
+        if (sliced.length >= 3) {
+          if (
+            rejectNonSurfaceStructures &&
+            isNonSurfaceStructure &&
+            collidingVolumes.some((v) =>
+              surfaceIntersects(v.geometry, {
+                type: "Polygon",
+                coordinates: [[...sliced, sliced[0]!]],
+              }),
+            )
+          ) {
+            return null;
+          }
+          blockers.push(sliced);
+        }
+      } else {
+        if (
+          rejectNonSurfaceStructures &&
+          isNonSurfaceStructure &&
+          collidingVolumes.some((v) =>
+            surfaceIntersects(v.geometry, {
+              type: "Polygon",
+              coordinates: [[...sTri.pts, sTri.pts[0]!]],
+            }),
+          )
+        ) {
+          return null;
+        }
+        blockers.push([...sTri.pts]);
+      }
+    }
+  }
+
+  const gx0 = Math.floor(bounds.minX / LANE_GRID_CELL_METRES);
+  const gx1 = Math.floor(bounds.maxX / LANE_GRID_CELL_METRES);
+  const gz0 = Math.floor(bounds.minZ / LANE_GRID_CELL_METRES);
+  const gz1 = Math.floor(bounds.maxZ / LANE_GRID_CELL_METRES);
+  const seen = new Set<number>();
+
+  for (let gx = gx0; gx <= gx1; gx += 1) {
+    for (let gz = gz0; gz <= gz1; gz += 1) {
+      for (const sample of laneSamples.get(`${gx}:${gz}`) ?? []) {
+        if (seen.has(sample.id)) continue;
+        seen.add(sample.id);
+        if (!boundsOverlap(bounds, sample.bounds)) continue;
+        const dims = LIFE_DIMENSIONS[sample.kind];
+        const clearanceBottomY = sample.minDeckY - BRIDGE_UNDER_CLEARANCE_METRES;
+        const clearanceTopY =
+          sample.structure === "tunnel"
+            ? sample.maxDeckY + dims.height
+            : sample.maxDeckY + Math.max(BRIDGE_OVER_CLEARANCE_METRES, dims.height);
+        for (const vol of volumes) {
+          const active = volumeForClearanceEnvelope(vol, clearanceBottomY, clearanceTopY);
+          if (!active || !boundsOverlap(active.bounds, sample.bounds)) continue;
+          const samplePolygon = materializeVehicleLanePolygon(sample);
+          if (samplePolygon && surfaceIntersects(samplePolygon, active.geometry)) {
+            if (rejectNonSurfaceStructures && sample.structure !== "surface") return null;
+            const open = ringWithoutClosure(samplePolygon.coordinates[0] ?? []);
+            if (open.length >= 3) blockers.push(open);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  return blockers;
+}
+
+export function tryRecoverRoadClippedBuilding(
+  building: Building,
+  roadStrips: readonly RoadStrip[],
+  laneSamples: ReadonlyMap<string, readonly VehicleLaneSample[]>,
+  focalBounds: ReadonlyArray<{
+    geometry: SurfaceGeometry;
+    bounds: ReturnType<typeof surfaceBounds>;
+  }>,
+  maxEstimatedHeight = DEFAULT_MAX_ESTIMATED_BUILDING_HEIGHT_METRES,
+): Building | null {
+  if (building.hidden || building.parts?.length) return null;
+  const origArea = surfaceArea(building.geometry);
+  if (origArea < RECOVERED_MIN_AREA_M2) return null;
+  const rawBlockers = collectCollidingRoadAndLaneBlockers(
+    building,
+    roadStrips,
+    laneSamples,
+    maxEstimatedHeight,
+    true,
+  );
+  if (!rawBlockers || rawBlockers.length === 0) return null;
+  const expandedBlockers = rawBlockers.map((b) =>
+    expandConvexPolygon(b, ROAD_CLIP_CLEARANCE_METRES),
+  );
+  const clipped = subtractConvexBlockers(building.geometry, expandedBlockers, {
+    rawBlockers,
+    minComponentArea: RECOVERED_MIN_AREA_M2,
+    minComponentWidth: RECOVERED_MIN_WIDTH_METRES,
+    minComponentNeck: RECOVERED_MIN_NECK_METRES,
+  });
+  if (
+    !clipped ||
+    clipped.keptArea < RECOVERED_MIN_AREA_M2 ||
+    clipped.keptArea < origArea * ROAD_CLIP_MIN_RETAINED_FRACTION ||
+    !intersectsDisk300(clipped.geometry)
+  ) {
+    return null;
+  }
+  const candidate = withInferredGeometryAttribute(building, clipped.geometry);
+  if (hitsProtectedFocal(candidate, focalBounds) || withinHomeExclusion(candidate)) {
+    return null;
+  }
+  if (!passesStrictZeroRoadIntrusion(candidate, roadStrips, laneSamples, maxEstimatedHeight)) {
+    return null;
+  }
+  return candidate;
+}
+
+interface PartyWallTrimResult {
+  tiers: Building[][];
+  trimmedTierCounts: number[];
+  trimmedAgainstById: Map<string, string[]>;
+}
+
+/**
+ * Cascade-safe pre-conflation party-wall trim: freezes priority on raw valid geometry, trims only
+ * against finalized non-suppressed survivors, and enforces the cumulative Stage 1+2 area floor.
+ */
+export function applyPartyWallTrim(
+  baseTiers: readonly (readonly Building[])[],
+  rawOrigAreaById: ReadonlyMap<string, number>,
+  suppressedIds: ReadonlySet<string>,
+  requiredReviewPairKeys: ReadonlySet<string>,
+  roadStrips: readonly RoadStrip[],
+  laneSamples: ReadonlyMap<string, readonly VehicleLaneSample[]>,
+  focalBounds: ReadonlyArray<{
+    geometry: SurfaceGeometry;
+    bounds: ReturnType<typeof surfaceBounds>;
+  }>,
+  maxEstimatedHeight = DEFAULT_MAX_ESTIMATED_BUILDING_HEIGHT_METRES,
+): PartyWallTrimResult {
+  const pairKey = (a: string, b: string) => (a < b ? `${a}::${b}` : `${b}::${a}`);
+  const orderedEntries: Array<{ tierIndex: number; building: Building; origArea: number }> = [];
+  baseTiers.forEach((tierBuildings, tierIndex) => {
+    for (const building of tierBuildings) {
+      orderedEntries.push({
+        tierIndex,
+        building,
+        origArea: rawOrigAreaById.get(building.localId) ?? surfaceArea(building.geometry),
+      });
+    }
+  });
+  orderedEntries.sort(
+    (a, b) =>
+      a.tierIndex - b.tierIndex ||
+      b.origArea - a.origArea ||
+      a.building.localId.localeCompare(b.building.localId),
+  );
+
+  const acceptedSurvivors: Array<{
+    building: Building;
+    bounds: ReturnType<typeof surfaceBounds>;
+    volumes: BuildingBridgeVolume[];
+    pieces: Position2[][];
+  }> = [];
+  const trimmedById = new Map<string, Building>();
+  const trimmedTierCounts = baseTiers.map(() => 0);
+  const trimmedAgainstById = new Map<string, string[]>();
+
+  const pushSurvivor = (building: Building) => {
+    const volumes = buildingBridgeVolumes(building, maxEstimatedHeight);
+    acceptedSurvivors.push({
+      building,
+      bounds: unionVolumeBounds(volumes, surfaceBounds(building.geometry)),
+      volumes,
+      pieces: polygonsOf(building.geometry).flatMap((poly) => convexSurfacePieces(poly)),
+    });
+  };
+
+  for (const entry of orderedEntries) {
+    const b = entry.building;
+    if (b.hidden || suppressedIds.has(b.localId)) continue;
+    if (entry.tierIndex === 0 || b.parts?.length) {
+      pushSurvivor(b);
+      continue;
+    }
+
+    const bVolumes = buildingBridgeVolumes(b, maxEstimatedHeight);
+    const bBounds = unionVolumeBounds(bVolumes, surfaceBounds(b.geometry));
+    const bStage1Area = surfaceArea(b.geometry);
+
+    let hasHeavyConflict = false;
+    const partyWallBlockers: typeof acceptedSurvivors = [];
+    for (const survivor of acceptedSurvivors) {
+      if (!boundsOverlap(bBounds, survivor.bounds)) continue;
+      const verticalHit = bVolumes.some((vb) =>
+        survivor.volumes.some((vs) => verticalRangesOverlap(vb.baseY, vb.topY, vs.baseY, vs.topY)),
+      );
+      if (!verticalHit) continue;
+      const ovArea = surfaceIntersectionArea(b.geometry, survivor.building.geometry);
+      if (ovArea <= 1e-4) continue;
+      if (
+        requiredReviewPairKeys.has(pairKey(b.localId, survivor.building.localId)) ||
+        ovArea / bStage1Area >= PARTY_WALL_TRIM_OVERLAP_FRACTION_MAX
+      ) {
+        hasHeavyConflict = true;
+        break;
+      }
+      partyWallBlockers.push(survivor);
+    }
+
+    if (hasHeavyConflict) continue;
+    if (partyWallBlockers.length === 0) {
+      pushSurvivor(b);
+      continue;
+    }
+
+    const totalRawOverlapArea =
+      partyWallBlockers.length === 1
+        ? surfaceIntersectionArea(b.geometry, partyWallBlockers[0]!.building.geometry)
+        : surfacePairIntersectionUnionArea(
+            partyWallBlockers.map((s) => [b.geometry, s.building.geometry] as const),
+          );
+    if (totalRawOverlapArea >= bStage1Area * PARTY_WALL_TRIM_OVERLAP_FRACTION_MAX) {
+      continue;
+    }
+
+    const rawNeighborPieces = partyWallBlockers.flatMap((s) => s.pieces);
+    const expandedNeighborPieces = rawNeighborPieces.map((p) =>
+      expandConvexPolygon(p, PARTY_WALL_TRIM_CLEARANCE_METRES),
+    );
+    const roadBlockers = passesStrictZeroRoadIntrusion(
+      b,
+      roadStrips,
+      laneSamples,
+      maxEstimatedHeight,
+    )
+      ? []
+      : collectCollidingRoadAndLaneBlockers(b, roadStrips, laneSamples, maxEstimatedHeight, true);
+    if (!roadBlockers) continue;
+    const expandedRoadBlockers = roadBlockers.map((p) =>
+      expandConvexPolygon(p, ROAD_CLIP_CLEARANCE_METRES),
+    );
+    const clipped = subtractConvexBlockers(
+      b.geometry,
+      [...expandedNeighborPieces, ...expandedRoadBlockers],
+      {
+        rawBlockers: [...rawNeighborPieces, ...roadBlockers],
+        minComponentArea: RECOVERED_MIN_AREA_M2,
+        minComponentWidth: RECOVERED_MIN_WIDTH_METRES,
+        minComponentNeck: RECOVERED_MIN_NECK_METRES,
+      },
+    );
+    if (
+      !clipped ||
+      clipped.keptArea < RECOVERED_MIN_AREA_M2 ||
+      clipped.keptArea < entry.origArea * PARTY_WALL_TRIM_MIN_CUMULATIVE_FRACTION ||
+      !intersectsDisk300(clipped.geometry)
+    ) {
+      continue;
+    }
+
+    const candidate = withInferredGeometryAttribute(b, clipped.geometry);
+    if (hitsProtectedFocal(candidate, focalBounds) || withinHomeExclusion(candidate)) {
+      continue;
+    }
+    if (!passesStrictZeroRoadIntrusion(candidate, roadStrips, laneSamples, maxEstimatedHeight)) {
+      continue;
+    }
+    const candBounds = surfaceBounds(candidate.geometry);
+    const stillOverlapsSurvivor = acceptedSurvivors.some(
+      (s) =>
+        boundsOverlap(candBounds, s.bounds) &&
+        surfaceIntersectionArea(candidate.geometry, s.building.geometry) > 1e-4,
+    );
+    if (stillOverlapsSurvivor) continue;
+
+    trimmedById.set(b.localId, candidate);
+    trimmedTierCounts[entry.tierIndex] = (trimmedTierCounts[entry.tierIndex] ?? 0) + 1;
+    trimmedAgainstById.set(
+      b.localId,
+      partyWallBlockers.map((s) => s.building.localId),
+    );
+    pushSurvivor(candidate);
+  }
+
+  return {
+    tiers: baseTiers.map((tier) => tier.map((b) => trimmedById.get(b.localId) ?? b)),
+    trimmedTierCounts,
+    trimmedAgainstById,
+  };
+}
+
 function filterTier(
   buildings: readonly Building[],
   roadStrips: readonly RoadStrip[],
@@ -1654,13 +2061,16 @@ function filterTier(
     normalizedInput: number;
   },
   maxEstimatedHeight = DEFAULT_MAX_ESTIMATED_BUILDING_HEIGHT_METRES,
-): { kept: Building[]; stats: FilterStats } {
+): { kept: Building[]; stats: FilterStats; rawOrigAreaById: Map<string, number> } {
   const ordered = [...buildings].sort((a, b) => a.localId.localeCompare(b.localId));
   const kept: Building[] = [];
+  const rawOrigAreaById = new Map<string, number>();
   const stats: FilterStats = {
     features: { ...featureCounts },
     input: buildings.length,
     kept: 0,
+    clippedRecovered: 0,
+    partyWallTrimmed: 0,
     dropped: {
       outside300m: 0,
       invalidGeometry: 0,
@@ -1688,6 +2098,7 @@ function filterTier(
       stats.dropped.homeExclusion += 1;
       continue;
     }
+    const origArea = surfaceArea(building.geometry);
     const roadInfo = measureRoadIntrusion(building, roadStrips, maxEstimatedHeight);
     const laneHit = checkVehicleLaneIntrusion(building, laneSamples, maxEstimatedHeight);
     if (
@@ -1697,14 +2108,28 @@ function filterTier(
       laneHit.hitsNonAlley ||
       (laneHit.hitsAny && roadInfo.totalOverlapArea >= ALLEY_LANE_OVERLAP_AREA_MIN_M2)
     ) {
-      stats.dropped.roadIntrusion += 1;
+      const recovered = tryRecoverRoadClippedBuilding(
+        building,
+        roadStrips,
+        laneSamples,
+        focalBounds,
+        maxEstimatedHeight,
+      );
+      if (recovered) {
+        stats.clippedRecovered += 1;
+        kept.push(recovered);
+        rawOrigAreaById.set(building.localId, origArea);
+      } else {
+        stats.dropped.roadIntrusion += 1;
+      }
       continue;
     }
     kept.push(building);
+    rawOrigAreaById.set(building.localId, origArea);
   }
 
   stats.kept = kept.length;
-  return { kept, stats };
+  return { kept, stats, rawOrigAreaById };
 }
 
 function summarizeBuildings(buildings: readonly Building[]) {
@@ -4293,15 +4718,33 @@ export function rebuildHome300m(options?: {
           )
         : requiredReviewPairs;
 
-    const tierWorlds = [
-      wrapTierWorld("focal", focalSourceMeta, focalData.roads, focalData.focalBuildings),
-      wrapTierWorld("osm", osmSourceMeta, [], osmFiltered.kept),
-      wrapTierWorld("ms", msSourceMeta, [], msFiltered.kept),
-      wrapTierWorld("gob", gobSourceMeta, [], gobFiltered.kept),
+    const rawOrigAreaById = new Map<string, number>();
+    for (const b of focalData.focalBuildings) {
+      rawOrigAreaById.set(b.localId, surfaceArea(b.geometry));
+    }
+    for (const [id, area] of osmFiltered.rawOrigAreaById) rawOrigAreaById.set(id, area);
+    for (const [id, area] of msFiltered.rawOrigAreaById) rawOrigAreaById.set(id, area);
+    for (const [id, area] of gobFiltered.rawOrigAreaById) rawOrigAreaById.set(id, area);
+
+    const baseStage1Tiers: readonly (readonly Building[])[] = [
+      focalData.focalBuildings,
+      osmFiltered.kept,
+      msFiltered.kept,
+      gobFiltered.kept,
     ];
+    const requiredReviewPairKeys = new Set(
+      activeRequiredReviewPairs.map(([a, b]) => (a < b ? `${a}::${b}` : `${b}::${a}`)),
+    );
+    const makeTierWorlds = (tiers: readonly (readonly Building[])[]) => [
+      wrapTierWorld("focal", focalSourceMeta, focalData.roads, [...tiers[0]!]),
+      wrapTierWorld("osm", osmSourceMeta, [], [...tiers[1]!]),
+      wrapTierWorld("ms", msSourceMeta, [], [...tiers[2]!]),
+      wrapTierWorld("gob", gobSourceMeta, [], [...tiers[3]!]),
+    ];
+
     const preConflationBuildingById = new Map<string, Building>();
-    for (const tw of tierWorlds) {
-      for (const building of tw.buildings) {
+    for (const tierBuildings of baseStage1Tiers) {
+      for (const building of tierBuildings) {
         if (!preConflationBuildingById.has(building.localId)) {
           preConflationBuildingById.set(building.localId, building);
         }
@@ -4318,29 +4761,84 @@ export function rebuildHome300m(options?: {
     }
 
     const staleBuildingRules: StaleConflationRule[] = [];
-    const rules = options?.writeCandidates
-      ? generateValidatedCandidateRules(
-          tierWorlds,
-          enrichmentTemplate,
-          activeRequiredReviewPairs,
-          explicitBuildingRules,
-          protectedPartRuleSurvivorIds,
-          staleBuildingRules,
-          remainingPartReviewPairs,
-        )
-      : explicitBuildingRules;
+    let suppressedIds = new Set<string>(
+      options?.writeCandidates
+        ? []
+        : explicitBuildingRules
+            .filter((r) => (r.action ?? "suppress") === "suppress")
+            .map((r) => r.duplicateBuildingId),
+    );
+    let trimmedResult: PartyWallTrimResult | null = null;
+    let tierWorlds: WorldData[] = [];
+    let rules: ConflationRule[] = explicitBuildingRules;
+    let conflated: ConflationResult | null = null;
+    let converged = false;
+
+    for (let iter = 0; iter < PARTY_WALL_TRIM_MAX_ITERATIONS; iter += 1) {
+      staleBuildingRules.length = 0;
+      trimmedResult = applyPartyWallTrim(
+        baseStage1Tiers,
+        rawOrigAreaById,
+        suppressedIds,
+        requiredReviewPairKeys,
+        roadStrips,
+        laneSamples,
+        focalBounds,
+        estimatedHeightCap,
+      );
+      tierWorlds = makeTierWorlds(trimmedResult.tiers);
+      rules = options?.writeCandidates
+        ? generateValidatedCandidateRules(
+            tierWorlds,
+            enrichmentTemplate,
+            activeRequiredReviewPairs,
+            explicitBuildingRules,
+            protectedPartRuleSurvivorIds,
+            staleBuildingRules,
+            remainingPartReviewPairs,
+          )
+        : explicitBuildingRules;
+      conflated = conflateWorlds(tierWorlds, rules, {
+        autoResolveReciprocal: true,
+        canKeepBoth: (a, b) => canSeparateViaMassingInset(a, b, enrichmentTemplate),
+        resolveBuildingVolumes: buildMassingOverrideVolumeResolver(tierWorlds, enrichmentTemplate),
+        ...(protectedPartRuleSurvivorIds.size > 0
+          ? { protectedSurvivorIds: protectedPartRuleSurvivorIds }
+          : {}),
+      });
+      const nextSuppressed = new Set<string>(
+        conflated.report.resolved
+          .filter((res) => (res.action ?? "suppress") === "suppress")
+          .map((res) => res.duplicateBuildingId),
+      );
+      const sameSet =
+        nextSuppressed.size === suppressedIds.size &&
+        [...nextSuppressed].every((id) => suppressedIds.has(id));
+      if (sameSet) {
+        converged = true;
+        break;
+      }
+      suppressedIds = nextSuppressed;
+    }
+    if (!converged || !conflated || !trimmedResult) {
+      throw new Error("REBUILD_PARTY_WALL_TRIM_DID_NOT_CONVERGE");
+    }
+    for (const [trimmedId, trimmerIds] of trimmedResult.trimmedAgainstById) {
+      if (trimmerIds.some((tid) => suppressedIds.has(tid))) {
+        throw new Error(`REBUILD_PARTY_WALL_GHOST_CHIP:${trimmedId}`);
+      }
+    }
+    osmFiltered.stats.partyWallTrimmed = trimmedResult.trimmedTierCounts[1] ?? 0;
+    msFiltered.stats.partyWallTrimmed = trimmedResult.trimmedTierCounts[2] ?? 0;
+    gobFiltered.stats.partyWallTrimmed = trimmedResult.trimmedTierCounts[3] ?? 0;
+    for (const tw of tierWorlds) {
+      for (const building of tw.buildings) {
+        preConflationBuildingById.set(building.localId, building);
+      }
+    }
     const candidateOutputRules = options?.writeCandidates
       ? [...validatedPartRules, ...rules]
       : rules;
-
-    const conflated = conflateWorlds(tierWorlds, rules, {
-      autoResolveReciprocal: true,
-      canKeepBoth: (a, b) => canSeparateViaMassingInset(a, b, enrichmentTemplate),
-      resolveBuildingVolumes: buildMassingOverrideVolumeResolver(tierWorlds, enrichmentTemplate),
-      ...(protectedPartRuleSurvivorIds.size > 0
-        ? { protectedSurvivorIds: protectedPartRuleSurvivorIds }
-        : {}),
-    });
     for (const resolution of conflated.report.resolved) {
       if ((resolution.action ?? "suppress") !== "suppress") continue;
       const target = preConflationBuildingById.get(resolution.duplicateBuildingId);
@@ -4559,6 +5057,19 @@ export function rebuildHome300m(options?: {
         (laneHit.hitsAny && roadInfo.totalOverlapArea >= ALLEY_LANE_OVERLAP_AREA_MIN_M2)
       ) {
         throw new Error(`REBUILD_FINAL_MASSING_ROAD_INTRUSION:${building.localId}`);
+      }
+      if (
+        building.attributes?.["geometry"]?.quality === "inferred" &&
+        (!passesStrictZeroRoadIntrusion(building, roadStrips, laneSamples, estimatedHeightCap) ||
+          !passesStrictZeroRoadIntrusion(
+            building,
+            roadStrips,
+            laneSamples,
+            estimatedHeightCap,
+            renderedVolumes,
+          ))
+      ) {
+        throw new Error(`REBUILD_FINAL_RECOVERED_ROAD_INTRUSION:${building.localId}`);
       }
     }
 

@@ -1,16 +1,16 @@
-# Surroundings goldens (PR-2 & PR #54)
+# Surroundings goldens (PR-2, PR #54 & PR #55A)
 
-`src/test/surroundings-plan.test.ts` kiểm tra SHA-256 của `JSON.stringify(planSurroundings(HOME_NEIGHBORHOOD, HOME_ENRICHMENT, tier))` cho từng mức chi tiết. Gói `778326b8…975a` có 138 tuyến OSM và 742 mặt bằng nhà trong khu vực 300 m, gồm 307 OSM, 6 Overture `2026-11-18.0`, 414 Overture/Google Open Buildings `2026-11-18.0` và 15 công trình khảo sát. Tệp `src/world/data/homeNeighborhood.enrichment.json` dùng phiên bản `osm-surroundings-2026-11-13`, `midFactor = 0.25` và hạt giống `20261113`.
+`src/test/surroundings-plan.test.ts` kiểm tra SHA-256 của `JSON.stringify(planSurroundings(HOME_NEIGHBORHOOD, HOME_ENRICHMENT, tier))` cho từng mức chi tiết. Gói `3b02f761…19c7` có 138 tuyến OSM và 931 mặt bằng nhà trong khu vực 300 m, gồm 368 OSM, 7 Overture `2026-11-18.0`, 541 Overture/Google Open Buildings `2026-11-18.0` và 15 công trình khảo sát. Tệp `src/world/data/homeNeighborhood.enrichment.json` dùng phiên bản `osm-surroundings-2026-11-13`, `midFactor = 0.25` và hạt giống `20261113`.
 
 | Tier | Trees | Props | SHA-256                                                            |
 | ---- | ----: | ----: | ------------------------------------------------------------------ |
-| low  |   150 |    80 | `5ed4c1dc0e12d4d4b6d06f93bdf6bbd1052c049867bccbc11a3b5a338b6123ce` |
-| mid  |   240 |   200 | `d8e51c1dba6c0e990287ce00a3f30d81bd661086d5df83c82c3a40cd828be12f` |
-| high |   240 |   333 | `807186274079c103bc3819f9880f5d31d80ba6e3edd6bc8cb3e02d9244aebb33` |
+| low  |   150 |    80 | `33929f7c48e901e782f44bb7c83dc33dd88470eda3f4f183bc6f76edbf2a21df` |
+| mid  |   229 |   200 | `db81cd5c5e219ebb08de305ffa1e4a73e9a716ae53083719e4f13275fbdc7fcb` |
+| high |   229 |   319 | `c691074d19c803232f4da1d0596472a37ae505ec63093f957aa5e1f2058ecf1f` |
 
-Ở mức `mid`, mô hình gồm 239 cây tạo theo quy tắc, 1 cây từ OSM và 200 vật thể trang trí. Cả 240 vị trí cây đều đáp ứng khoảng cách với đường và nằm trong giới hạn 400 cây của `mid`, nên `mid` và `high` có cùng số cây.
+Ở mức `mid`, mô hình gồm 228 cây tạo theo quy tắc, 1 cây từ OSM và 200 vật thể trang trí. Cả 229 vị trí cây đều đáp ứng khoảng cách với đường và nằm trong giới hạn 400 cây của `mid`, nên `mid` và `high` có cùng số cây.
 
-_PR #54 cập nhật mốc ngày 02/12/2026 sau khi dựng lại `homeNeighborhood.json` ngoại tuyến từ OSM, Overture và Open Buildings trong bán kính 300 m theo hệ ENU. Cả 15 công trình khảo sát, gồm `building-focal-home`, khớp dữ liệu trước khi dựng lại._
+_PR #55A cập nhật mốc ngày 16/12/2026 sau khi bổ sung bước phục hồi polygon gốc trong `pipeline/src/rebuild-home-300m.ts` (cắt phần lấn mặt đường/làn xe mặt đất với khoảng hở `0,05 m` và tỉa tường chung `< 25 %` an toàn chuỗi với khoảng hở `0,02 m` qua `pipeline/src/clip-polygon.ts`). Cả 15 công trình khảo sát, gồm `building-focal-home` (#58), giữ nguyên từng byte._
 
 ## What changes a golden
 
@@ -29,22 +29,22 @@ Surroundings are decoration only. They are not colliders and are never passed to
 
 ## Estimated building massing golden (PR-3)
 
-Bài thử `src/test/planMassing.test.ts` đối chiếu SHA-256 của JSON chuẩn hóa từ `planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT)` với gói `778326b8…975a` và lớp bổ sung dùng hạt giống `20261113`, `floorHeight = 3.3`, `levelsWeights = [3, 4, 2, 1]`, `roofWeights = { corrugated: 4, flat: 3, terrace_tum: 3 }`, `homeExclusionRadius = 12`, `homeDominanceRadius = 30`, `homeMaxNeighbourLevels = 3`.
+Bài thử `src/test/planMassing.test.ts` đối chiếu SHA-256 của JSON chuẩn hóa từ `planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT)` với gói `3b02f761…19c7` và lớp bổ sung dùng hạt giống `20261113`, `floorHeight = 3.3`, `levelsWeights = [3, 4, 2, 1]`, `roofWeights = { corrugated: 4, flat: 3, terrace_tum: 3 }`, `homeExclusionRadius = 12`, `homeDominanceRadius = 30`, `homeMaxNeighbourLevels = 3`, cùng trần tầng hậu inset (`minWidth < 2,2 m`, `minLocalNeck < 0,5 m` hoặc `area < 20 m²` → tối đa 1 tầng `3,3 m`; `area < 32 m²` → tối đa 2 tầng).
 
 | Plan          | Items | Skipped (known / sourced heights) | SHA-256                                                            |
 | ------------- | ----: | --------------------------------: | ------------------------------------------------------------------ |
-| `planMassing` |   727 |                                15 | `0a3f26c4630a986fac6ab890be53a8901e0fb0b7cb3dae99847590fdaeb4e6ad` |
+| `planMassing` |   916 |                                15 | `5fdefc32e4ab599d18ed6896e507546bb0271688febab0accad6ac0cad44976e` |
 
-Bộ dựng khối ước tính bỏ qua 15 công trình khảo sát đã được chủ dự án cho phép sử dụng (`source: "survey"`, có thông tin xác minh về chiều cao hoặc từng phần). Mỗi khối trong số 727 khối còn lại mang `origin: "estimated_procedural"` và lùi 0,08 m vào trong đường bao để tránh giao nhau hoặc nhấp nháy ở tường chung. Đối chiếu với 742 công trình cho 0 trường hợp khối ước tính chồng lấn.
+Bộ dựng khối ước tính bỏ qua 15 công trình khảo sát đã được chủ dự án cho phép sử dụng (`source: "survey"`, có thông tin xác minh về chiều cao hoặc từng phần). Mỗi khối trong số 916 khối còn lại mang `origin: "estimated_procedural"` và lùi 0,08 m vào trong đường bao để tránh giao nhau hoặc nhấp nháy ở tường chung. Đối chiếu với 931 công trình cho 0 trường hợp khối ước tính chồng lấn.
 
-## Mốc đối chiếu chi tiết đường phố và vỉa hè nổi (PR-5 và PR #54)
+## Mốc đối chiếu chi tiết đường phố và vỉa hè nổi (PR-5, PR #54 & PR #55A)
 
-`src/test/worldMesh.test.ts` tính SHA-256 sau khi dùng `JSON.stringify` cho kết quả của `planProceduralStreetTrim(HOME_NEIGHBORHOOD)` và `planRaisedSidewalks(HOME_NEIGHBORHOOD)` trên 138 tuyến OSM và 742 mặt bằng công trình.
+`src/test/worldMesh.test.ts` tính SHA-256 sau khi dùng `JSON.stringify` cho kết quả của `planProceduralStreetTrim(HOME_NEIGHBORHOOD)` và `planRaisedSidewalks(HOME_NEIGHBORHOOD)` trên 138 tuyến OSM và 931 mặt bằng công trình.
 
 | Phương án | Tứ giác vạch làn | Tứ giác viền ngõ | Đoạn vỉa hè nổi | SHA-256 |
 | -------------------------- | -----------------: | ---------------: | -------------------: | ------------------------------------------------------------------ |
 | `planProceduralStreetTrim` |               1102 |               83 |                    — | `2be6fda7293d9f6e0eab2a9ee34019de3671f8c05d40ecdf05b9de5daeda1969` |
-| `planRaisedSidewalks`      |                  — |                — |                  404 | `cdc3a7d839f972d5deb7a9ec619bb1edc06ca9ad2c5968db9db471c557ee33c4` |
+| `planRaisedSidewalks`      |                  — |                — |                  413 | `77c717e1006d369c1d58d7459641c18d5320d8e88f0bba93381a5b674ee0440c` |
 
 138 tuyến có `surface: "unknown"` được minh họa bằng 35 `primary_asphalt`, 26 `secondary_asphalt`, 20 `residential_asphalt` (11 `residential` và 9 `unknown`), 39 `service_pavement` và 18 `alley_concrete`. Cả 1.185 tứ giác chi tiết dùng chung `street-trim:instanced`, tắt nhận bóng và bỏ qua thao tác chọn.
 
@@ -56,16 +56,16 @@ Bật `setConfidenceVisible(true)` sẽ hiện vỉa hè có nguồn `raised-sid
 
 | Plan                 | Balcony buildings | Primary-road shop buildings | Box instances | SHA-256                                                            |
 | -------------------- | ----------------: | --------------------------: | ------------: | ------------------------------------------------------------------ |
-| `planMassingFacades` |               171 |                          20 |           600 | `26902ea95bab5efc536c9c78cb15bf9d1bc0432360a6e84b310cbdf125fdc4c2` |
+| `planMassingFacades` |               160 |                          25 |           557 | `6ae238c060ce13afa5f5c25004c85082987d7518c1a79cf16c3770ef2f3b2d30` |
 
-Các mặt tiền ước tính dùng chung một `InstancedMesh` tên `estimated-facades:instanced`, tắt đổ bóng và nhận bóng, bỏ qua `raycast` và ẩn khi bật `setConfidenceVisible(true)`. Đối chiếu với 742 công trình cho 0 trường hợp mặt tiền giao với công trình bên cạnh.
+Các mặt tiền ước tính dùng chung một `InstancedMesh` tên `estimated-facades:instanced`, tắt đổ bóng và nhận bóng, bỏ qua `raycast` và ẩn khi bật `setConfidenceVisible(true)`. Đối chiếu với 931 công trình cho 0 trường hợp mặt tiền giao với công trình bên cạnh.
 
-## Mốc đối chiếu các khối nhà minh họa của PR #54
+## Mốc đối chiếu các khối nhà minh họa của PR #54 & PR #55A
 
 Bài thử `src/test/planUrbanInfill.test.ts` kiểm tra SHA-256 của kết quả `planUrbanInfill(HOME_NEIGHBORHOOD, HOME_ENRICHMENT)` sau khi chuẩn hóa JSON. Thuật toán `v1` đặt nhà trong bán kính tối đa 280 m. Mỗi khối rộng 4–5,5 m, sâu 12–16 m, cao 2–4 tầng với 3,2 m mỗi tầng.
 
 | Phương án         | Số khối | Phân vùng (`NW_cvl / SW_cvl / NW_out / SW_out / NE_out / SE_out`) | SHA-256                                                            |
 | ----------------- | ----: | --------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `planUrbanInfill` |   148 | `25 / 40 / 17 / 15 / 19 / 32`                                   | `cc069f2708dbe25a413d7b2ffd022ae922f93b213bb83d8ba6e955a4d2912c0e` |
+| `planUrbanInfill` |   116 | `13 / 34 / 11 / 11 / 17 / 30`                                   | `77f0934798c4284f4fdc01cab37437fbb4e2c51c9fec59884aef4658d14bb5a2` |
 
 Các khối mang nhãn `origin: "estimated_infill"` chỉ dùng làm cảnh nền và được vẽ trong tối đa hai nhóm `InstancedMesh`. `planMassing` xử lý công trình nguồn riêng. Công cụ chọn bỏ qua các khối nền và `setConfidenceVisible(true)` ẩn chúng khi xem độ tin cậy.

@@ -1710,3 +1710,104 @@ it("rejects unsupported curves and certifies continuous elevated lanes in both t
     expect(unsupported.isWalkerConnSupported("pedestrian", id), `Connector ${id}`).toBe(false);
   }
 });
+
+it("prevents shorter vehicles from starving longer vehicles targeting the same short exit while unrelated exits flow", () => {
+  const scene = world([
+    {
+      ...road(
+        "west-in",
+        [
+          [-60, 0],
+          [0, 0],
+        ],
+        8,
+      ),
+      roadClass: "secondary",
+      direction: "forward",
+    },
+    {
+      ...road(
+        "south-in",
+        [
+          [0, 60],
+          [0, 0],
+        ],
+        8,
+      ),
+      roadClass: "secondary",
+      direction: "forward",
+    },
+    {
+      ...road(
+        "east-short",
+        [
+          [0, 0],
+          [16, 0],
+        ],
+        8,
+      ),
+      roadClass: "primary",
+      direction: "forward",
+    },
+    {
+      ...road(
+        "east-tail",
+        [
+          [16, 0],
+          [70, 0],
+        ],
+        8,
+      ),
+      roadClass: "primary",
+      direction: "forward",
+    },
+    {
+      ...road(
+        "north-out",
+        [
+          [0, 0],
+          [0, -60],
+        ],
+        8,
+      ),
+      roadClass: "secondary",
+      direction: "forward",
+    },
+  ]);
+  const graph = buildLifeGraph(scene);
+  const eastShortEdgeId = graph.edges.find((e) => e.roadId === "east-short")!.id;
+  const northOutEdgeId = graph.edges.find((e) => e.roadId === "north-out")!.id;
+
+  const sim = createLifeSimulation(scene, 7711, {
+    motorbikeToCarRatio: 2,
+    pedestriansPer100m: 0,
+    coreFocusRadius: 120,
+  });
+  const anchor = new Map<number, { x: number; z: number; sinceStep: number }>();
+  const stalledIds = new Set<number>();
+  const eastEntries = new Set<number>();
+  const northEntries = new Set<number>();
+
+  for (let step = 0; step < 320; step += 1) {
+    sim.update(0.25, { tier: "high", hour: 15.5, weather: "sunny" });
+    for (const agent of sim.agents) {
+      if (!agent.active || agent.kind === "vendor") {
+        anchor.delete(agent.id);
+        continue;
+      }
+      if (agent.edge === eastShortEdgeId) eastEntries.add(agent.id);
+      if (agent.edge === northOutEdgeId) northEntries.add(agent.id);
+      const prev = anchor.get(agent.id);
+      if (!prev || Math.hypot(agent.x - prev.x, agent.z - prev.z) >= 0.1) {
+        anchor.set(agent.id, { x: agent.x, z: agent.z, sinceStep: step });
+      } else if (step - prev.sinceStep >= 120) {
+        stalledIds.add(agent.id);
+      }
+    }
+  }
+  sim.dispose();
+
+  expect([...stalledIds]).toEqual([]);
+  expect(eastEntries.size).toBeGreaterThan(0);
+  expect(northEntries.size).toBeGreaterThan(0);
+});

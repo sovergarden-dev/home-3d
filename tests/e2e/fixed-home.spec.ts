@@ -312,10 +312,10 @@ test("owner-provided OSM neighborhood renders and survives a route remount", asy
   const scene = page.getByTestId("demo-scene");
   await expect(page.locator("#scene-root canvas")).toHaveCount(1);
   await expect(scene).toHaveAttribute("data-world-mode", "home");
-  await expect(scene).toHaveAttribute("data-world-buildings", "742");
+  await expect(scene).toHaveAttribute("data-world-buildings", "931");
   await expect(scene).toHaveAttribute("data-world-roads", "138");
   await expect(scene).toHaveAttribute("data-infill-meshes", "2");
-  await expect(scene).toHaveAttribute("data-infill-count", "148");
+  await expect(scene).toHaveAttribute("data-infill-count", "116");
   await expect(scene).toHaveAttribute("data-infill-origin", "estimated_infill");
   await expect(scene).toHaveAttribute("data-raised-sidewalk-meshes", "1");
   await expect(scene).toHaveAttribute("data-verification-status", "REAL_WORLD_NOT_VERIFIED");
