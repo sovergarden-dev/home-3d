@@ -565,7 +565,7 @@ export function PrivateWorldPanel({ enabled, dockExpanded = false }: PrivateWorl
                 {
                   {
                     known: t.localPreview.heightKnown,
-                    inferred: t.localPreview.heightInferred,
+                    inferred: t.localPreview.inferred,
                     synthetic: t.localPreview.heightSynthetic,
                     unknown: t.localPreview.heightUnknown,
                   }[assessWallHeight(b, synthetic).status]

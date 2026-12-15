@@ -10,6 +10,7 @@ type Disposable = { dispose: () => void };
 export interface NightIlluminationLayer {
   group: THREE.Group;
   setNight: (active: boolean) => void;
+  setMassingVisible: (visible: boolean) => void;
   dispose?: () => void;
 }
 
@@ -103,6 +104,7 @@ export function createWorldNightWindows(
   world: WorldData,
   massingPlan: MassingPlan | null,
   disposables: Disposable[],
+  framed?: { buildingIds: ReadonlySet<string>; panes: readonly THREE.Matrix4[] },
 ): NightIlluminationLayer {
   const group = new THREE.Group();
   group.name = "world-night-windows";
@@ -112,7 +114,12 @@ export function createWorldNightWindows(
   const items: WindowBox[] = [];
   const buildingMap = new Map<string, Building>(world.buildings.map((b) => [b.localId, b]));
   for (const building of world.buildings) {
-    if (building.hidden || building.localId === "building-focal-corner-ne") continue;
+    if (
+      building.hidden ||
+      framed?.buildingIds.has(building.localId) ||
+      building.localId === "building-focal-corner-ne"
+    )
+      continue;
     const [cx, cz] = surfaceCentroid(building.geometry);
     if (cx * cx + cz * cz > MAX_CORE_RADIUS_SQ) continue;
     const h = assessWallHeight(building, world.manifest.isSynthetic).renderedHeight;
@@ -124,10 +131,11 @@ export function createWorldNightWindows(
       items,
     );
   }
+  const sourcedCount = items.length;
   if (massingPlan) {
     for (const massing of massingPlan.items) {
       const src = buildingMap.get(massing.sourceBuildingId);
-      if (src?.hidden) continue;
+      if (src?.hidden || framed?.buildingIds.has(massing.localId)) continue;
       const [cx, cz] = surfaceCentroid(massing.footprint);
       if (cx * cx + cz * cz > MAX_CORE_RADIUS_SQ) continue;
       collectBuildingWindows(
@@ -140,10 +148,14 @@ export function createWorldNightWindows(
     }
   }
 
-  if (items.length > 0) {
+  const litPanes = framed?.panes.filter((_, index) => hash01(`pane:${index}`) < 0.44) ?? [];
+  const count = items.length + litPanes.length;
+  let windows: THREE.InstancedMesh | undefined;
+  if (count > 0) {
     const geo = new THREE.BoxGeometry(1.15, 1.05, 0.08);
     const mat = new THREE.MeshBasicMaterial({ color: "#ffffff" });
-    const mesh = new THREE.InstancedMesh(geo, mat, items.length);
+    const mesh = new THREE.InstancedMesh(geo, mat, count);
+    windows = mesh;
     mesh.name = "night-building-windows";
     mesh.castShadow = false;
     mesh.receiveShadow = false;
@@ -157,8 +169,20 @@ export function createWorldNightWindows(
       dummy.position.set(w.x, w.y, w.z);
       dummy.rotation.set(0, w.yaw, 0);
       dummy.updateMatrix();
-      mesh.setMatrixAt(i, dummy.matrix);
-      mesh.setColorAt(i, color.set(w.color));
+      // Keep estimated lights last so inspection can hide them in the same draw call.
+      const slot = i < sourcedCount ? i : i + litPanes.length;
+      mesh.setMatrixAt(slot, dummy.matrix);
+      mesh.setColorAt(slot, color.set(w.color));
+    }
+
+    const { width, height, depth } = geo.parameters;
+    const unitBox = new THREE.Vector3(1 / width, 1 / height, 1 / depth);
+    const paneMatrix = new THREE.Matrix4();
+    for (const [index, pane] of litPanes.entries()) {
+      const slot = sourcedCount + index;
+      mesh.setMatrixAt(slot, paneMatrix.copy(pane).scale(unitBox));
+      const shade = WINDOW_COLORS[index % WINDOW_COLORS.length]!;
+      mesh.setColorAt(slot, color.set(shade).multiplyScalar(0.68));
     }
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
@@ -172,6 +196,9 @@ export function createWorldNightWindows(
     group,
     setNight(active: boolean) {
       group.visible = active;
+    },
+    setMassingVisible(visible: boolean) {
+      if (windows) windows.count = visible ? count : sourcedCount + litPanes.length;
     },
   };
 }

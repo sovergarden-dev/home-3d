@@ -169,7 +169,6 @@ export const vi = {
     loaded: "Đã mở gói cục bộ",
     error: "Không thể mở gói cục bộ. Giữ gói riêng trên thiết bị và thử lại.",
     heightUnknown: "Chiều cao chưa biết",
-    heightInferred: "ước tính từ số tầng",
     heightKnown: "theo nguồn",
     heightSynthetic: "dữ liệu tổng hợp",
     heightUnknownNote:

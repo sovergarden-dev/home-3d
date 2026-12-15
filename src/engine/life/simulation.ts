@@ -22,7 +22,6 @@ import {
   buildRoutingNetwork,
   computeSignalApproachState,
   createSignalConnectorEntrySResolver,
-  createSupportSeamTracker,
   isNodeInSignalIntersection,
   isWalkerKind,
   laneReverseYieldMinS,
@@ -31,6 +30,7 @@ import {
   terminalApproachAxis,
   type ConnectorFilterFn,
   type CurvePiece,
+  type DirectedLane,
   type LanePoseOut,
   type RoutingNetwork,
   type SafePoseFn,
@@ -40,8 +40,10 @@ import {
 import {
   getCachedRaisedSidewalkElevationIndex,
   getCachedRoadSurfaceIndex,
+  hasGroundLayerGrades,
   isElevatedFootprintStepSupported,
   isInterpolatedFootprintSupported,
+  MAX_SUPPORT_SURFACE_STEP_METRES,
   ROAD_AGENT_LIFT_METRES,
   isRaisedRoadDeck,
   roadDisplayElevation,
@@ -52,6 +54,7 @@ import {
   SIDEWALK_PEDESTRIAN_HEADROOM_METRES,
   SIDEWALK_RISE_METRES,
   WORLD_GROUND_SURFACE_Y,
+  groundSurfaceElevation,
   type RoadSignalAxisResolver,
 } from "@/engine/world/streetStyling";
 
@@ -478,9 +481,6 @@ export function createWorldSafePose(
     const massingItems = hasUnknownParentHeight
       ? massingBySource?.get(building.localId)
       : undefined;
-    const elements: readonly VerticalMassingElement[] = building.parts?.length
-      ? building.parts
-      : [building];
     if (massingItems && massingItems.length > 0) {
       for (const item of massingItems) {
         const baseY = fallbackBaseY;
@@ -492,6 +492,11 @@ export function createWorldSafePose(
       }
       continue;
     }
+    const elements: readonly VerticalMassingElement[] = building.parts?.length
+      ? hasUnknownParentHeight
+        ? [building, ...building.parts]
+        : building.parts
+      : [building];
     for (const el of elements) {
       const { baseY, topY, heightKnown } = renderedBuildingElementTopElevation(
         el,
@@ -660,6 +665,17 @@ export function createWorldSafePose(
   };
 }
 
+export type ExpectedDeckOut = {
+  expectedRoadY: number;
+  expectedLayer: number;
+  unequalConn: boolean;
+};
+
+type SurfaceElevationOut = {
+  deckY: number;
+  agentY: number;
+};
+
 export interface WalkerSupportContext {
   readonly routing: RoutingNetwork;
   readonly dCount: number;
@@ -671,16 +687,23 @@ export interface WalkerSupportContext {
     fromEdgeIdx: number,
     toEdgeIdx: number,
     frac: number,
-  ) => { expectedRoadY: number; expectedLayer: number; unequalConn: boolean };
+    out?: ExpectedDeckOut,
+  ) => ExpectedDeckOut;
   readonly includeEstimatedSidewalks: boolean;
 }
 
 export function createWalkerSupportChecks(context: WalkerSupportContext) {
+  const connectorDeckOut: ExpectedDeckOut = {
+    expectedRoadY: 0,
+    expectedLayer: 0,
+    unequalConn: false,
+  };
   const connectorSupportDeck = (conn: RoutingNetwork["connectors"][number], s: number) => {
     const deck = context.resolveConnectorExpectedDeck(
       conn.fromEdgeId,
       conn.toEdgeId,
       conn.length > 0 ? s / conn.length : 0,
+      connectorDeckOut,
     );
     return { y: deck.expectedRoadY, layer: deck.expectedLayer };
   };
@@ -696,7 +719,12 @@ export function createWalkerSupportChecks(context: WalkerSupportContext) {
     const edgeIdx = dId >> 1;
     const expectedRoadY = context.roadRenderYByEdge[edgeIdx] ?? 0.02;
     const expectedLayer = context.roadLayerByEdge[edgeIdx] ?? 0;
-    if (!isRaisedRoadDeck(expectedLayer, expectedRoadY)) return true;
+    if (
+      !isRaisedRoadDeck(expectedLayer, expectedRoadY) &&
+      !hasGroundLayerGrades(context.roadSurfaceIndex)
+    ) {
+      return true;
+    }
     if (!context.roadSurfaceIndex || !context.sidewalkIndex) return true;
     let cache = confidenceLaneSupportCache.get(kind);
     if (!cache) {
@@ -745,6 +773,7 @@ export function createWalkerSupportChecks(context: WalkerSupportContext) {
           expectedLayer,
           false,
           false,
+          true,
         );
       } else {
         const subLen = Math.max(0, pHi - pLo);
@@ -775,6 +804,7 @@ export function createWalkerSupportChecks(context: WalkerSupportContext) {
               expectedLayer,
               false,
               false,
+              true,
             )
           ) {
             supported = false;
@@ -799,7 +829,13 @@ export function createWalkerSupportChecks(context: WalkerSupportContext) {
     const y1 = context.roadRenderYByEdge[conn.toEdgeId] ?? 0.02;
     const l0 = context.roadLayerByEdge[conn.fromEdgeId] ?? 0;
     const l1 = context.roadLayerByEdge[conn.toEdgeId] ?? 0;
-    if (!isRaisedRoadDeck(l0, y0) && !isRaisedRoadDeck(l1, y1)) return true;
+    if (
+      !isRaisedRoadDeck(l0, y0) &&
+      !isRaisedRoadDeck(l1, y1) &&
+      !hasGroundLayerGrades(context.roadSurfaceIndex)
+    ) {
+      return true;
+    }
     if (!context.roadSurfaceIndex || !context.sidewalkIndex) return true;
     let cache = confidenceConnSupportCache.get(kind);
     if (!cache) {
@@ -819,46 +855,10 @@ export function createWalkerSupportChecks(context: WalkerSupportContext) {
     let prevTx = supportPoseA.tx;
     let prevTz = supportPoseA.tz;
     let supported = true;
-    const unequalConn = context.resolveConnectorExpectedDeck(
-      conn.fromEdgeId,
-      conn.toEdgeId,
-      0,
-    ).unequalConn;
-    const seamTracker = unequalConn
-      ? createSupportSeamTracker(
-          (x, z, expectedRoadY, expectedLayer) =>
-            resolveWalkerSurfaceElevation(
-              x,
-              z,
-              expectedRoadY,
-              expectedLayer,
-              unequalConn,
-              context.sidewalkIndex,
-              context.roadSurfaceIndex,
-              WORLD_GROUND_SURFACE_Y,
-              false,
-            ).agentY,
-        )
-      : null;
     for (let i = 1; i <= steps; i += 1) {
       const s = (totalLen * i) / steps;
       samplePieceChain(conn.pieces, s, supportPoseB);
-      const from = connectorSupportDeck(conn, prevS),
-        to = connectorSupportDeck(conn, s);
       if (
-        (seamTracker &&
-          !seamTracker(
-            prevX,
-            prevZ,
-            supportPoseB.x,
-            supportPoseB.z,
-            from.y,
-            from.layer,
-            isRaisedRoadDeck(from.layer, from.y),
-            to.y,
-            to.layer,
-            isRaisedRoadDeck(to.layer, to.y),
-          )) ||
         !isInterpolatedFootprintSupported(
           context.sidewalkIndex,
           context.roadSurfaceIndex,
@@ -912,11 +912,42 @@ export function createLifeSimulation(
   const roadLayerByEdge = Int32Array.from(graph.edges, (edge) => {
     return roadById.get(edge.roadId)?.elevationLayer ?? 0;
   });
+  const surfaceDeckOut: ExpectedDeckOut = {
+    expectedRoadY: 0,
+    expectedLayer: 0,
+    unequalConn: false,
+  };
+  const agentDeckOut: ExpectedDeckOut = {
+    expectedRoadY: 0,
+    expectedLayer: 0,
+    unequalConn: false,
+  };
+  const rotateDeckOut: ExpectedDeckOut = {
+    expectedRoadY: 0,
+    expectedLayer: 0,
+    unequalConn: false,
+  };
+  const rerouteDeckOut: ExpectedDeckOut = {
+    expectedRoadY: 0,
+    expectedLayer: 0,
+    unequalConn: false,
+  };
+  const connStepDeckOut: ExpectedDeckOut = {
+    expectedRoadY: 0,
+    expectedLayer: 0,
+    unequalConn: false,
+  };
+  const agentSurfaceOut: SurfaceElevationOut = { deckY: 0, agentY: 0 };
+  const rerouteCurSurfaceOut: SurfaceElevationOut = { deckY: 0, agentY: 0 };
+  const rerouteLandSurfaceOut: SurfaceElevationOut = { deckY: 0, agentY: 0 };
+
   const resolveConnectorExpectedDeck = (
     fromEdgeIdx: number,
     toEdgeIdx: number,
     frac: number,
-  ): { expectedRoadY: number; expectedLayer: number; unequalConn: boolean } => {
+    out?: ExpectedDeckOut,
+  ): ExpectedDeckOut => {
+    const target = out ?? { expectedRoadY: 0, expectedLayer: 0, unequalConn: false };
     const y0 =
       fromEdgeIdx >= 0 && fromEdgeIdx < roadRenderYByEdge.length
         ? roadRenderYByEdge[fromEdgeIdx]!
@@ -928,7 +959,10 @@ export function createLifeSimulation(
     const fromLayer =
       fromEdgeIdx >= 0 && fromEdgeIdx < roadLayerByEdge.length ? roadLayerByEdge[fromEdgeIdx]! : 0;
     if (toEdgeIdx < 0 || toEdgeIdx === fromEdgeIdx) {
-      return { expectedRoadY: y0, expectedLayer: fromLayer, unequalConn: false };
+      target.expectedRoadY = y0;
+      target.expectedLayer = fromLayer;
+      target.unequalConn = false;
+      return target;
     }
     const y1 =
       toEdgeIdx >= 0 && toEdgeIdx < roadRenderYByEdge.length ? roadRenderYByEdge[toEdgeIdx]! : y0;
@@ -941,20 +975,24 @@ export function createLifeSimulation(
         ? roadLayerByEdge[toEdgeIdx]!
         : fromLayer;
     const unequalConn = Math.abs(physY1 - physY0) > 1e-6 || toLayer !== fromLayer;
-    if (!unequalConn) {
-      return { expectedRoadY: y0, expectedLayer: fromLayer, unequalConn: false };
+    if (!unequalConn && y0 === y1) {
+      target.expectedRoadY = y0;
+      target.expectedLayer = fromLayer;
+      target.unequalConn = false;
+      return target;
     }
     const clampedFrac = Math.max(0, Math.min(1, frac));
-    return {
-      expectedRoadY: y0 + (y1 - y0) * clampedFrac,
-      expectedLayer: fromLayer === toLayer ? fromLayer : clampedFrac < 0.5 ? fromLayer : toLayer,
-      unequalConn: true,
-    };
+    target.expectedRoadY = clampedFrac === 1 ? y1 : y0 + (y1 - y0) * clampedFrac;
+    target.expectedLayer =
+      fromLayer === toLayer ? fromLayer : clampedFrac < 0.5 ? fromLayer : toLayer;
+    target.unequalConn = unequalConn;
+    return target;
   };
   const sidewalkIndex = graph.enabled ? getCachedRaisedSidewalkElevationIndex(world) : null;
   let includeEstimatedSidewalks = true;
   const roadSurfaceIndex = graph.enabled ? getCachedRoadSurfaceIndex(world) : null;
   const agents: LifeAgent[] = [];
+  const unplacedPedestrians: LifeAgent[] = [];
   const effectiveMassingPlan = massingPlan ?? profile?.massingPlan;
 
   const coreRadius =
@@ -1119,7 +1157,12 @@ export function createLifeSimulation(
       if (i < steps) {
         const sMid = (i + 0.5) * stepLen;
         samplePieceChain(pieces, sMid, crossPose);
-        const stepDeck = resolveConnectorExpectedDeck(fromEdgeIdx, toEdgeIdx, sMid / length);
+        const stepDeck = resolveConnectorExpectedDeck(
+          fromEdgeIdx,
+          toEdgeIdx,
+          sMid / length,
+          agentDeckOut,
+        );
         const sampleMask = sampleRoadCarriagewayAxesForBox(
           roadSurfaceIndex,
           crossPose.x,
@@ -1138,7 +1181,12 @@ export function createLifeSimulation(
       }
       const sExact = i === steps ? length : i * stepLen;
       samplePieceChain(pieces, sExact, crossPose);
-      const exactDeck = resolveConnectorExpectedDeck(fromEdgeIdx, toEdgeIdx, sExact / length);
+      const exactDeck = resolveConnectorExpectedDeck(
+        fromEdgeIdx,
+        toEdgeIdx,
+        sExact / length,
+        agentDeckOut,
+      );
       const exactMask = sampleRoadCarriagewayAxesForBox(
         roadSurfaceIndex,
         crossPose.x,
@@ -1230,7 +1278,7 @@ export function createLifeSimulation(
     samplePieceChain(pieces, length, connEndPose);
     const landPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
     samplePieceChain(toLanePieces, entryS, landPose);
-    const landDeck = resolveConnectorExpectedDeck(toEdgeId, -1, 0);
+    const landDeck = resolveConnectorExpectedDeck(toEdgeId, -1, 0, agentDeckOut);
     const stepAngle = stepHeading(connEndPose.angle, landPose.angle, true);
     let toNodeLandingMask = 0;
     if (toNode >= 0 && signalNode[toNode]) {
@@ -1372,6 +1420,7 @@ export function createLifeSimulation(
   let coreDirectedIds = normalBundle.coreDirectedIds;
   const dCount = routing.dCount;
 
+  const slotRosterRank = new Uint16Array(caps.ultra);
   const slotMode = new Uint8Array(caps.ultra).fill(MODE_DORMANT);
   const slotDId = new Int32Array(caps.ultra);
   const slotS = new Float32Array(caps.ultra);
@@ -1523,7 +1572,7 @@ export function createLifeSimulation(
     );
   };
 
-  const walkerDeckForAgent = (agent: LifeAgent) => {
+  const walkerDeckForAgent = (agent: LifeAgent, out: ExpectedDeckOut = agentDeckOut) => {
     const connId = slotConnId[agent.id]!;
     const conn =
       slotMode[agent.id] === MODE_CONN && connId >= 0 ? routing.connectors[connId] : undefined;
@@ -1532,8 +1581,9 @@ export function createLifeSimulation(
           conn.fromEdgeId,
           conn.toEdgeId,
           conn.length > 0 ? slotS[agent.id]! / conn.length : 0,
+          out,
         )
-      : resolveConnectorExpectedDeck(slotDId[agent.id]! >> 1, -1, 0);
+      : resolveConnectorExpectedDeck(slotDId[agent.id]! >> 1, -1, 0, out);
   };
 
   const walkerOnCarriagewayMask = (agent: LifeAgent, node: number): number => {
@@ -1585,13 +1635,7 @@ export function createLifeSimulation(
     const cgz = Math.floor(z / AGENT_GRID_CELL);
     const center = agentGridBucket(cgx, cgz);
     let occupied = occupiedNeighbors[center]!;
-    // The nine neighbour bits are ordered by x, then z. Keep boundary cells for exact distance tests.
-    const withinX = x - cgx * AGENT_GRID_CELL;
-    const withinZ = z - cgz * AGENT_GRID_CELL;
-    if (withinX > maxReach) occupied &= ~0b000_000_111;
-    if (AGENT_GRID_CELL - withinX > maxReach) occupied &= ~0b111_000_000;
-    if (withinZ > maxReach) occupied &= ~0b001_001_001;
-    if (AGENT_GRID_CELL - withinZ > maxReach) occupied &= ~0b100_100_100;
+    // A vehicle can cross a cell boundary after the grid is built and before this query.
     while (occupied) {
       const bit = 31 - Math.clz32(occupied & -occupied);
       occupied &= occupied - 1;
@@ -1744,11 +1788,13 @@ export function createLifeSimulation(
     frac: number,
     x: number,
     z: number,
-  ): { deckY: number; agentY: number } => {
+    out: SurfaceElevationOut = agentSurfaceOut,
+  ): SurfaceElevationOut => {
     const { expectedRoadY, expectedLayer, unequalConn } = resolveConnectorExpectedDeck(
       fromEdgeIdx,
-      toEdgeIdx,
+      isWalkerKind(kind) ? toEdgeIdx : -1,
       frac,
+      surfaceDeckOut,
     );
     if (isWalkerKind(kind)) {
       return resolveWalkerSurfaceElevation(
@@ -1759,15 +1805,18 @@ export function createLifeSimulation(
         unequalConn,
         sidewalkIndex,
         roadSurfaceIndex,
-        WORLD_GROUND_SURFACE_Y,
+        groundSurfaceElevation(roadSurfaceIndex),
         includeEstimatedSidewalks,
+        out,
       );
     }
     const sampledRoadY = roadSurfaceIndex
       ? sampleRoadSurfaceElevation(roadSurfaceIndex, x, z, expectedRoadY, expectedLayer, true)
       : null;
     const surfaceY = sampledRoadY ?? expectedRoadY;
-    return { deckY: surfaceY, agentY: surfaceY + ROAD_AGENT_LIFT_METRES };
+    out.deckY = surfaceY;
+    out.agentY = surfaceY + ROAD_AGENT_LIFT_METRES;
+    return out;
   };
 
   const isElevatedStepSupported = (
@@ -1782,9 +1831,14 @@ export function createLifeSimulation(
     expectedLayer: number,
     allowCarriagewayForWalker = false,
   ): boolean => {
-    if (!isRaisedRoadDeck(expectedLayer, expectedRoadY)) return true;
     const walker = isWalkerKind(kind);
     if (!roadSurfaceIndex || (walker && !sidewalkIndex)) return true;
+    if (
+      !isRaisedRoadDeck(expectedLayer, expectedRoadY) &&
+      (!walker || !hasGroundLayerGrades(roadSurfaceIndex))
+    ) {
+      return true;
+    }
     const dims = LIFE_DIMENSIONS[kind];
     return isElevatedFootprintStepSupported(
       walker ? sidewalkIndex : null,
@@ -1803,6 +1857,7 @@ export function createLifeSimulation(
       expectedLayer,
       walker ? allowCarriagewayForWalker : "carriageway",
       includeEstimatedSidewalks,
+      true,
     );
   };
 
@@ -1843,9 +1898,10 @@ export function createLifeSimulation(
     expectedRoadY: number,
     expectedLayer: number,
   ): boolean => {
-    if (!isRaisedRoadDeck(expectedLayer, expectedRoadY)) return true;
     const walker = isWalkerKind(kind);
+    const raised = isRaisedRoadDeck(expectedLayer, expectedRoadY);
     if (!roadSurfaceIndex || (walker && !sidewalkIndex)) return true;
+    if (!raised && (!walker || !hasGroundLayerGrades(roadSurfaceIndex))) return true;
     const validatedStart = Math.max(
       0,
       Math.min(lane.trimStart, lane.isPerimeterEntry ? lane.portalEntryS : lane.trimStart),
@@ -1857,11 +1913,11 @@ export function createLifeSimulation(
     const loS = Math.min(fromS, toS);
     const hiS = Math.max(fromS, toS);
     if (
-      (!walker || includeEstimatedSidewalks) &&
       routing.forKind(kind).suitableDir[lane.dId] === 1 &&
       loS >= validatedStart - 1e-6 &&
       hiS <= validatedEnd + 1e-6
     ) {
+      if (!isWalkerLaneSupported(kind, lane.dId)) return false;
       samplePieceChain(lane.pieces, fromS, elevStepPoseA);
       samplePieceChain(lane.pieces, toS, elevStepPoseB);
       const startLag = Math.abs(
@@ -1930,20 +1986,27 @@ export function createLifeSimulation(
 
   const isElevatedConnectorIntervalSupported = (
     kind: LifeKind,
-    conn: RoutingNetwork["connectors"][number],
+    connId: number,
     fromS: number,
     toS: number,
     startHeading: number,
     endHeading: number,
   ): boolean => {
+    const conn = routing.connectors[connId]!;
     const y0 = roadRenderYByEdge[conn.fromEdgeId] ?? 0.02;
     const y1 = roadRenderYByEdge[conn.toEdgeId] ?? 0.02;
     const l0 = roadLayerByEdge[conn.fromEdgeId] ?? 0;
     const l1 = roadLayerByEdge[conn.toEdgeId] ?? 0;
-    if (!isRaisedRoadDeck(l0, y0) && !isRaisedRoadDeck(l1, y1)) return true;
     const walker = isWalkerKind(kind);
+    if (
+      !isRaisedRoadDeck(l0, y0) &&
+      !isRaisedRoadDeck(l1, y1) &&
+      (!walker || !hasGroundLayerGrades(roadSurfaceIndex))
+    ) {
+      return isWalkerConnSupported(kind, connId);
+    }
     if (!roadSurfaceIndex || (walker && !sidewalkIndex)) return true;
-    if (!walker || includeEstimatedSidewalks) {
+    if (isWalkerConnSupported(kind, connId)) {
       samplePieceChain(conn.pieces, fromS, elevStepPoseA);
       samplePieceChain(conn.pieces, toS, elevStepPoseB);
       const startLag = Math.abs(wrapAngle(startHeading - elevStepPoseA.angle));
@@ -2004,11 +2067,61 @@ export function createLifeSimulation(
     z: number,
     connId = -1,
     targetDId = -1,
-  ): { deckY: number; agentY: number } => {
+    out: SurfaceElevationOut = agentSurfaceOut,
+  ): SurfaceElevationOut => {
     const conn = mode === MODE_CONN && connId >= 0 ? routing.connectors[connId] : undefined;
     const frac = conn && conn.length > 0 ? sMeters / conn.length : 0;
     const toEdgeIdx = mode === MODE_CONN && connId >= 0 && targetDId >= 0 ? targetDId >> 1 : -1;
-    return resolveSurfaceAtDeck(kind, dId >> 1, toEdgeIdx, frac, x, z);
+    return resolveSurfaceAtDeck(kind, dId >> 1, toEdgeIdx, frac, x, z, out);
+  };
+
+  const canStepToHeight = (agent: LifeAgent, y: number) =>
+    !isWalkerKind(agent.kind) || Math.abs(y - agent.y) <= MAX_SUPPORT_SURFACE_STEP_METRES + 1e-10;
+
+  const movementSurface: SurfaceElevationOut = { deckY: 0, agentY: 0 };
+  const sampleMovementAt = (
+    agent: LifeAgent,
+    path: DirectedLane | RoutingConnector,
+    s: number,
+  ): boolean => {
+    samplePieceChain(path.pieces, s, pose);
+    if ("dId" in path) {
+      resolveSurfaceAtDeck(agent.kind, path.edgeId, -1, 0, pose.x, pose.z, movementSurface);
+    } else {
+      resolveSurfaceAtDeck(
+        agent.kind,
+        path.fromEdgeId,
+        path.toEdgeId,
+        path.length > 0 ? s / path.length : 0,
+        pose.x,
+        pose.z,
+        movementSurface,
+      );
+    }
+    return canStepToHeight(agent, movementSurface.agentY);
+  };
+
+  const sampleMovement = (
+    agent: LifeAgent,
+    path: DirectedLane | RoutingConnector,
+    fromS: number,
+    requestedS: number,
+    limitS = path.length,
+  ): number | null => {
+    let blockedS = Math.min(requestedS, limitS);
+    // Preserve residual travel only after the current leg reaches its handoff.
+    if (sampleMovementAt(agent, path, blockedS)) return requestedS;
+    let reachableS = fromS;
+    for (let cut = 0; cut < 24; cut++) {
+      const midS = (reachableS + blockedS) * 0.5;
+      if (!sampleMovementAt(agent, path, midS)) {
+        blockedS = midS;
+      } else {
+        if (movementSurface.agentY !== agent.y) return midS;
+        reachableS = midS;
+      }
+    }
+    return sampleMovementAt(agent, path, reachableS) ? reachableS : null;
   };
 
   const commitAgentPose = (
@@ -2222,6 +2335,22 @@ export function createLifeSimulation(
       }
     }
     if (clampedLandedS !== landedS) samplePieceChain(nextLane.pieces, clampedLandedS, landPose);
+    if (walker && clampedLandedS > minEntryS) {
+      const surface = resolveAgentSurface(
+        agent.kind,
+        nextMode,
+        toDId,
+        clampedLandedS,
+        landPose.x,
+        landPose.z,
+      );
+      if (!canStepToHeight(agent, surface.agentY)) {
+        clampedLandedS = minEntryS;
+        nextMode =
+          nextLane.isPerimeterExit && minEntryS >= nextLane.exitS ? MODE_EXIT_FADE : MODE_LANE;
+        samplePieceChain(nextLane.pieces, minEntryS, landPose);
+      }
+    }
     let heading =
       clampedLandedS !== landedS
         ? stepHeading(agent.rotation, landPose.angle, walker)
@@ -2245,7 +2374,10 @@ export function createLifeSimulation(
         clampedAtSignalStop = true;
       }
     }
-    if (isRaisedRoadDeck(landLayer, landRoadY)) {
+    if (
+      isRaisedRoadDeck(landLayer, landRoadY) ||
+      (walker && hasGroundLayerGrades(roadSurfaceIndex))
+    ) {
       samplePieceChain(nextLane.pieces, minEntryS, elevStepPoseA);
       const entryX = elevStepPoseA.x;
       const entryZ = elevStepPoseA.z;
@@ -2325,16 +2457,19 @@ export function createLifeSimulation(
       landPose.x,
       landPose.z,
     );
+    const surfDeckY = surf.deckY;
+    const surfAgentY = surf.agentY;
     if (
+      !canStepToHeight(agent, surfAgentY) ||
       !safeAt(
         landPose.x,
         landPose.z,
         heading,
         agent.kind,
-        surf.deckY,
-        walker ? surf.agentY : undefined,
+        surfDeckY,
+        walker ? surfAgentY : undefined,
       ) ||
-      !roomAt(agent, agent.kind, landPose.x, landPose.z, heading, 0.12, false, surf.agentY)
+      !roomAt(agent, agent.kind, landPose.x, landPose.z, heading, 0.12, false, surfAgentY)
     ) {
       return false;
     }
@@ -2364,7 +2499,7 @@ export function createLifeSimulation(
       -1,
       -1,
       0,
-      surf.agentY,
+      surfAgentY,
     );
     if (clampedAtSignalStop) {
       agent.speed = 0;
@@ -2610,6 +2745,7 @@ export function createLifeSimulation(
 
   const populate = (tier: LifeTier) => {
     agents.length = 0;
+    unplacedPedestrians.length = 0;
     gridHead.fill(-1);
     occupiedNeighbors.fill(0);
     gridNext.fill(-1);
@@ -2667,7 +2803,18 @@ export function createLifeSimulation(
         waitTicks: 0,
         blockedAltTargetEdge: -1,
       };
-      if (placeInitial(agent)) agents.push(agent);
+      if (!placeInitial(agent)) {
+        const canReturn =
+          !includeEstimatedSidewalks &&
+          (kind === "pedestrian" || routing.forKind(kind).spawnableDIds.length === 0);
+        if (!canReturn || normalBundle.routing.forKind(kind).spawnableDIds.length === 0) {
+          if (kind === "pedestrian") unplacedPedestrians.push(agent);
+          continue;
+        }
+        deactivateAgent(agent);
+      }
+      slotRosterRank[agent.id] = agent.id;
+      agents.push(agent);
     }
   };
 
@@ -2883,18 +3030,26 @@ export function createLifeSimulation(
     node: number,
     link: TransitionLink,
   ): boolean => {
-    if (!signalNode[node] || isWalkerKind(agent.kind) || readyWalkHead[node]! === -1) {
+    if (!signalNode[node] || readyWalkHead[node]! === -1) {
       return false;
     }
-    const vehConn = routing.connectors[link.connectorId]!;
-    const vehWait = slotWaitTicks[agent.id]!;
+    const walker = isWalkerKind(agent.kind);
+    const incoming = routing.connectors[link.connectorId]!;
+    const wait = slotWaitTicks[agent.id]!;
     for (let w = readyWalkHead[node]!; w !== -1; w = readyWalkNext[w]!) {
       if (slotConnNode[w]! >= 0 && slotConnHeld[w] === 0) continue;
       const wConnId = readyWalkConn[w]!;
       if (wConnId < 0) continue;
-      if (vehWait >= 150 && slotWaitTicks[w]! < 75 && readyWalkNarrow[w] === 0) continue;
+      if (
+        walker &&
+        (slotConnHeld[w] !== 1 || slotConnNode[w] !== node || wConnId === link.connectorId)
+      )
+        continue;
+      if (wait >= 150 && slotWaitTicks[w]! < 75 && readyWalkNarrow[w] === 0) continue;
       const wConn = routing.connectors[wConnId]!;
-      if (connectorsConflict(vehConn, agent.kind, wConn, agents[w]!.kind, 0)) {
+      const otherKind = agents[w]!.kind;
+      const start = walker ? otherStartSeg(w, wConn, otherKind) : 0;
+      if (connectorsConflict(incoming, agent.kind, wConn, otherKind, start)) {
         return true;
       }
     }
@@ -2945,6 +3100,35 @@ export function createLifeSimulation(
     return true;
   };
 
+  const walkersFitExit = (lane: DirectedLane, kind: LifeKind, other: LifeKind) =>
+    lane.isPerimeterExit ||
+    !isControlledNode(lane.toNode) ||
+    lane.length - lane.trimStart - lane.trimEnd >=
+      LIFE_DIMENSIONS[kind].length + LIFE_DIMENSIONS[other].length + 1.0;
+
+  const walkerConflictSegments = (
+    conn: RoutingConnector,
+    startS: number,
+    otherConn: RoutingConnector,
+    other: LifeAgent,
+  ): number => {
+    if (
+      !isWalkerKind(other.kind) ||
+      conn.length < 6 ||
+      other.speed <= 0.25 ||
+      slotWaitTicks[other.id] !== 0 ||
+      Math.hypot(conn.endX - otherConn.endX, conn.endZ - otherConn.endZ) >= 0.75
+    )
+      return 4;
+    const remaining =
+      slotMode[other.id] === MODE_CONN
+        ? Math.max(0, otherConn.length - slotS[other.id]!)
+        : otherConn.length + 0.75;
+    // The final quarter is shared only if the leading walker clears it before this walker reaches it.
+    const timeToMerge = (conn.length * 0.75 - startS) / 1.75;
+    return remaining / other.speed + 1.0 < timeToMerge ? 3 : 4;
+  };
+
   const canEnterJunction = (agent: LifeAgent, node: number, link: TransitionLink): boolean => {
     const walker = isWalkerKind(agent.kind);
     if (walker && !includeEstimatedSidewalks && !isWalkerTransitionSupported(agent.kind, link)) {
@@ -2973,10 +3157,7 @@ export function createLifeSimulation(
       }
       if (degNode === 1) return false;
       const other = agents[o]!;
-      const walkerTargetFitsPlatoon =
-        targetLane.isPerimeterExit ||
-        !isControlledNode(targetLane.toNode) ||
-        targetLaneUsable >= dims.length + LIFE_DIMENSIONS[other.kind].length + 1.0;
+      const walkerTargetFitsPlatoon = walker && walkersFitExit(targetLane, agent.kind, other.kind);
       if (
         otherConnId === link.connectorId &&
         slotMode[o] === MODE_CONN &&
@@ -2991,24 +3172,7 @@ export function createLifeSimulation(
         continue;
       }
       const otherConn = routing.connectors[otherConnId]!;
-      let maxSegA = 4;
-      if (
-        walker &&
-        isWalkerKind(other.kind) &&
-        walkerTargetFitsPlatoon &&
-        c.length >= 6.0 &&
-        other.speed > 0.25 &&
-        slotWaitTicks[o]! === 0 &&
-        Math.hypot(c.endX - otherConn.endX, c.endZ - otherConn.endZ) < 0.75
-      ) {
-        const otherRem =
-          slotMode[o] === MODE_CONN
-            ? Math.max(0, otherConn.length - slotS[o]!)
-            : otherConn.length + 0.75;
-        if (otherRem / other.speed + 1.0 < (c.length * 0.75) / 1.75) {
-          maxSegA = 3;
-        }
-      }
+      const maxSegA = walkerTargetFitsPlatoon ? walkerConflictSegments(c, 0, otherConn, other) : 4;
       if (
         connectorsConflict(
           c,
@@ -3648,7 +3812,7 @@ export function createLifeSimulation(
       ownNodeExcludeEdgeId: number,
     ): boolean => {
       const id = agent.id;
-      const curDeck = walkerDeckForAgent(agent);
+      const curDeck = walkerDeckForAgent(agent, rotateDeckOut);
       const curSurf = resolveAgentSurface(
         agent.kind,
         MODE_CONN,
@@ -3662,19 +3826,18 @@ export function createLifeSimulation(
       if (
         !safeAt(agent.x, agent.z, nextHeading, agent.kind, curSurf.deckY, curSurf.agentY) ||
         !roomAt(agent, agent.kind, agent.x, agent.z, nextHeading, 0.12, false, curSurf.agentY) ||
-        (isRaisedRoadDeck(curDeck.expectedLayer, curDeck.expectedRoadY) &&
-          !isElevatedStepSupported(
-            agent.kind,
-            agent.x,
-            agent.z,
-            agent.rotation,
-            agent.x,
-            agent.z,
-            nextHeading,
-            curDeck.expectedRoadY,
-            curDeck.expectedLayer,
-            true,
-          ))
+        !isElevatedStepSupported(
+          agent.kind,
+          agent.x,
+          agent.z,
+          agent.rotation,
+          agent.x,
+          agent.z,
+          nextHeading,
+          curDeck.expectedRoadY,
+          curDeck.expectedLayer,
+          true,
+        )
       ) {
         return false;
       }
@@ -3740,7 +3903,7 @@ export function createLifeSimulation(
           candidates.push({ candDId: revDId, candS: Math.max(0, revLane.trimStart) });
         }
       }
-      const curDeck = walkerDeckForAgent(agent);
+      const curDeck = walkerDeckForAgent(agent, rerouteDeckOut);
       const curSurf = resolveAgentSurface(
         agent.kind,
         MODE_CONN,
@@ -3750,6 +3913,7 @@ export function createLifeSimulation(
         agent.z,
         cId,
         targetDId,
+        rerouteCurSurfaceOut,
       );
       const curAgentY = agent.y;
       for (const { candDId, candS } of candidates) {
@@ -3775,7 +3939,8 @@ export function createLifeSimulation(
         if (!altLanding) continue;
         if (
           (isRaisedRoadDeck(curDeck.expectedLayer, curDeck.expectedRoadY) ||
-            isRaisedRoadDeck(altLanding.landLayer, altLanding.landRoadY)) &&
+            isRaisedRoadDeck(altLanding.landLayer, altLanding.landRoadY) ||
+            hasGroundLayerGrades(roadSurfaceIndex)) &&
           !isElevatedStepSupported(
             agent.kind,
             agent.x,
@@ -3833,6 +3998,9 @@ export function createLifeSimulation(
           altLanding.clampedLandedS,
           reroutePose.x,
           reroutePose.z,
+          -1,
+          -1,
+          rerouteLandSurfaceOut,
         );
         const steps = Math.max(2, Math.ceil(dist / 0.05));
         let pathOk = true;
@@ -3952,6 +4120,7 @@ export function createLifeSimulation(
       const conn = routing.connectors[cId];
       if (!conn) return false;
       if (isControlledNode(cNode)) {
+        const exitLane = routing.forKind(agent.kind).lanes[targetDId]!;
         for (let o = connNodeHead[cNode]!; o !== -1; o = connNodeNext[o]!) {
           if (o === agent.id || !agents[o]!.active) continue;
           if (
@@ -3977,6 +4146,9 @@ export function createLifeSimulation(
               otherConn,
               other.kind,
               otherStartSeg(o, otherConn, other.kind),
+              walkersFitExit(exitLane, agent.kind, other.kind)
+                ? walkerConflictSegments(conn, slotS[agent.id]!, otherConn, other)
+                : 4,
             )
           ) {
             return false;
@@ -4424,7 +4596,7 @@ export function createLifeSimulation(
     for (const agent of agents) {
       const id = agent.id;
       const mode = slotMode[id]!;
-      const eligible = agent.id < desired && schedule(agent, hour);
+      const eligible = slotRosterRank[id]! < desired && schedule(agent, hour);
       const walker = isWalkerKind(agent.kind);
 
       if (agent.kind === "vendor") {
@@ -4459,7 +4631,16 @@ export function createLifeSimulation(
 
       if (mode === MODE_DORMANT || !agent.active) {
         if (eligible && tickCount > slotDormantTick[id]!) {
-          spawnAtPortal(agent);
+          const kr = routing.forKind(agent.kind);
+          if (kr.entryDIds.length > 0) {
+            spawnAtPortal(agent);
+          } else {
+            const firstLane = kr.spawnableDIds[0];
+            // A spawnable lane has negative exit rank only on a network without exits.
+            if (firstLane !== undefined && (walker || kr.exitRank[firstLane]! < 0)) {
+              placeInitial(agent);
+            }
+          }
         }
         continue;
       }
@@ -4473,15 +4654,20 @@ export function createLifeSimulation(
         const dId = slotDId[id]!;
         const lane = routing.forKind(agent.kind).lanes[dId]!;
         const advance = Math.min(EXIT_FADE_STEP_CAP_METRES, agent.speed * dt);
-        const nextS = Math.min(lane.length, slotS[id]! + advance);
-        samplePieceChain(lane.pieces, nextS, pose);
+        const nextS = sampleMovement(
+          agent,
+          lane,
+          slotS[id]!,
+          Math.min(lane.length, slotS[id]! + advance),
+        );
         const heading = stepHeading(agent.rotation, pose.angle, walker);
         const exitEdgeIdx = dId >> 1;
         const exitRoadY = roadRenderYByEdge[exitEdgeIdx] ?? 0.02;
         const exitLayer = roadLayerByEdge[exitEdgeIdx] ?? 0;
-        const surf = resolveAgentSurface(agent.kind, MODE_EXIT_FADE, dId, nextS, pose.x, pose.z);
+        const surf = movementSurface;
         if (
           advance > 0 &&
+          nextS !== null &&
           (!walker ||
             areWalkerLaneSignalEndpointsAllowed(
               agent,
@@ -4811,15 +4997,20 @@ export function createLifeSimulation(
           continue;
         }
 
-        const nextS = curS + budget;
+        const nextS = sampleMovement(agent, conn, curS, curS + budget);
+        if (nextS === null) {
+          agent.speed = Math.max(0, agent.speed - 9 * dt);
+          slotWaitTicks[id] = waitAtCrossing ? 0 : Math.min(60000, slotWaitTicks[id]! + 1);
+          continue;
+        }
         const nextLane = routing.forKind(agent.kind).lanes[targetDId]!;
         if (nextS < conn.length) {
-          samplePieceChain(conn.pieces, nextS, pose);
           const heading = stepHeading(agent.rotation, pose.angle, walker);
           const nextDeck = resolveConnectorExpectedDeck(
             conn.fromEdgeId,
             conn.toEdgeId,
             conn.length > 0 ? nextS / conn.length : 0,
+            connStepDeckOut,
           );
           const curRoadMask = slotConnOnRoad[id]!;
           const nextMask =
@@ -4996,20 +5187,11 @@ export function createLifeSimulation(
             slotWaitTicks[id] = 0;
             continue;
           }
-          const surf = resolveAgentSurface(
-            agent.kind,
-            MODE_CONN,
-            slotDId[id]!,
-            nextS,
-            pose.x,
-            pose.z,
-            cId,
-            targetDId,
-          );
+          const surf = movementSurface;
           if (
             isElevatedConnectorIntervalSupported(
               agent.kind,
-              conn,
+              cId,
               curS,
               nextS,
               agent.rotation,
@@ -5266,7 +5448,7 @@ export function createLifeSimulation(
           if (
             !isElevatedConnectorIntervalSupported(
               agent.kind,
-              conn,
+              cId,
               curS,
               conn.length,
               agent.rotation,
@@ -5504,9 +5686,10 @@ export function createLifeSimulation(
         slotYieldTicks[id] = slotYieldTicks[id]! - 1;
         agent.targetSpeed = 0;
         agent.speed = 0;
-        const backS = Math.max(minBackS, curS - 0.06);
-        if (backS < curS - 1e-4) {
-          samplePieceChain(lane.pieces, backS, pose);
+        const requestedBackS = Math.max(minBackS, curS - 0.06);
+        const backS =
+          requestedBackS < curS - 1e-4 ? sampleMovement(agent, lane, curS, requestedBackS) : null;
+        if (backS !== null) {
           const backEdgeIdx = dId >> 1;
           const backRoadY = roadRenderYByEdge[backEdgeIdx] ?? 0.02;
           const backLayer = roadLayerByEdge[backEdgeIdx] ?? 0;
@@ -5534,7 +5717,7 @@ export function createLifeSimulation(
                   backRoadY,
                   backLayer,
                 )));
-          const surf = resolveAgentSurface(agent.kind, MODE_LANE, dId, backS, pose.x, pose.z);
+          const surf = movementSurface;
           if (
             reverseSignalAllowed &&
             isElevatedStepSupported(
@@ -5735,7 +5918,12 @@ export function createLifeSimulation(
       const laneEdgeIdx = dId >> 1;
       const laneRoadY = roadRenderYByEdge[laneEdgeIdx] ?? 0.02;
       const laneLayer = roadLayerByEdge[laneEdgeIdx] ?? 0;
-      const nextS = curS + budget;
+      const nextS = sampleMovement(agent, lane, curS, curS + budget, limitS);
+      if (nextS === null) {
+        agent.speed = Math.max(0, agent.speed - 9 * dt);
+        noteLaneWait(agent, curS, minBackS, waitingAtRed || waitAtCrossing, true);
+        continue;
+      }
       if (nextS < limitS) {
         const canWalkerAdvanceLaneStep = (
           candX: number,
@@ -5815,10 +6003,11 @@ export function createLifeSimulation(
             pendingCommit = true;
           } else {
             let blockedBySignalStep = false;
-            if (commitS > curS + 1e-4) {
-              samplePieceChain(lane.pieces, commitS, pose);
+            const approachS =
+              commitS > curS + 1e-4 ? sampleMovement(agent, lane, curS, commitS) : null;
+            if (approachS !== null) {
               const heading = stepHeading(agent.rotation, pose.angle, walker);
-              const surf = resolveAgentSurface(agent.kind, MODE_LANE, dId, commitS, pose.x, pose.z);
+              const surf = movementSurface;
               const laneStepSignalAllowed = canWalkerAdvanceLaneStep(pose.x, pose.z, heading);
               blockedBySignalStep = !laneStepSignalAllowed;
               if (
@@ -5827,7 +6016,7 @@ export function createLifeSimulation(
                   agent.kind,
                   lane,
                   curS,
-                  commitS,
+                  approachS,
                   agent.rotation,
                   heading,
                   laneRoadY,
@@ -5847,7 +6036,7 @@ export function createLifeSimulation(
                   agent,
                   MODE_LANE,
                   dId,
-                  commitS,
+                  approachS,
                   pose.x,
                   pose.z,
                   heading,
@@ -5859,23 +6048,19 @@ export function createLifeSimulation(
                 if (walker && (slotPostCrossNode[id]! >= 0 || extraPostCrossNodes.has(id))) {
                   refreshPostCrosswalkOccupancy(agent);
                 }
-                if (walker && !activeLink) {
-                  recordWalkerLaneSignalOccupancy(agent, lane.fromNode, lane.toNode);
-                } else {
-                  if (walker && signalNode[lane.toNode]) {
-                    const liveMask = walkerOnOwnNodeCarriagewayMask(agent, lane.toNode);
-                    if (liveMask !== 0) {
-                      activeCrosswalkAxisMask[lane.toNode] =
-                        activeCrosswalkAxisMask[lane.toNode]! | liveMask;
-                    }
+                if (walker && signalNode[lane.toNode]) {
+                  const liveMask = walkerOnOwnNodeCarriagewayMask(agent, lane.toNode);
+                  if (liveMask !== 0) {
+                    activeCrosswalkAxisMask[lane.toNode] =
+                      activeCrosswalkAxisMask[lane.toNode]! | liveMask;
                   }
-                  if (walker && signalNode[lane.fromNode] && lane.fromNode !== lane.toNode) {
-                    const liveFromMask = walkerOnOwnNodeCarriagewayMask(agent, lane.fromNode);
-                    if (liveFromMask !== 0) {
-                      addPostCrosswalkNode(id, lane.fromNode);
-                      activeCrosswalkAxisMask[lane.fromNode] =
-                        activeCrosswalkAxisMask[lane.fromNode]! | liveFromMask;
-                    }
+                }
+                if (walker && signalNode[lane.fromNode] && lane.fromNode !== lane.toNode) {
+                  const liveFromMask = walkerOnOwnNodeCarriagewayMask(agent, lane.fromNode);
+                  if (liveFromMask !== 0) {
+                    addPostCrosswalkNode(id, lane.fromNode);
+                    activeCrosswalkAxisMask[lane.fromNode] =
+                      activeCrosswalkAxisMask[lane.fromNode]! | liveFromMask;
                   }
                 }
               }
@@ -5891,7 +6076,6 @@ export function createLifeSimulation(
             continue;
           }
         }
-        samplePieceChain(lane.pieces, nextS, pose);
         const heading = stepHeading(agent.rotation, pose.angle, walker);
         if (!canWalkerAdvanceLaneStep(pose.x, pose.z, heading)) {
           if (committed) {
@@ -5903,7 +6087,7 @@ export function createLifeSimulation(
           noteLaneWait(agent, curS, minBackS, true, false);
           continue;
         }
-        const surf = resolveAgentSurface(agent.kind, MODE_LANE, dId, nextS, pose.x, pose.z);
+        const surf = movementSurface;
         if (
           isElevatedLaneIntervalSupported(
             agent.kind,
@@ -5979,7 +6163,6 @@ export function createLifeSimulation(
 
       // Reached limitS
       if (lane.isPerimeterExit) {
-        samplePieceChain(lane.pieces, lane.exitS, pose);
         const heading = stepHeading(agent.rotation, pose.angle, walker);
         if (
           walker &&
@@ -6000,14 +6183,7 @@ export function createLifeSimulation(
           noteLaneWait(agent, curS, minBackS, true, false);
           continue;
         }
-        const surf = resolveAgentSurface(
-          agent.kind,
-          MODE_EXIT_FADE,
-          dId,
-          lane.exitS,
-          pose.x,
-          pose.z,
-        );
+        const surf = movementSurface;
         if (
           isElevatedLaneIntervalSupported(
             agent.kind,
@@ -6082,17 +6258,22 @@ export function createLifeSimulation(
         continue;
       }
 
-      const rem = nextS - limitS;
       const conn = routing.connectors[activeLink.connectorId]!;
       const nextLane = kr.lanes[activeLink.toDId]!;
+      const rem = sampleMovement(agent, conn, 0, nextS - limitS);
+      if (rem === null) {
+        agent.speed = Math.max(0, agent.speed - 9 * dt);
+        noteLaneWait(agent, curS, minBackS, waitAtCrossing, true);
+        continue;
+      }
       if (rem < conn.length) {
-        samplePieceChain(conn.pieces, rem, pose);
         const heading = stepHeading(agent.rotation, pose.angle, walker);
         const curRoadMask = walker ? walkerOnCarriagewayMask(agent, lane.toNode) : 0;
         const remDeck = resolveConnectorExpectedDeck(
           conn.fromEdgeId,
           conn.toEdgeId,
           conn.length > 0 ? rem / conn.length : 0,
+          connStepDeckOut,
         );
         const entryMask = walker
           ? walkerPoseCarriagewayMask(
@@ -6165,17 +6346,8 @@ export function createLifeSimulation(
           noteLaneWait(agent, curS, minBackS, true, false);
           continue;
         }
-        const surf = resolveAgentSurface(
-          agent.kind,
-          MODE_CONN,
-          dId,
-          rem,
-          pose.x,
-          pose.z,
-          activeLink.connectorId,
-          activeLink.toDId,
-        );
-        const totalStep = Math.max(1e-6, nextS - curS);
+        const surf = movementSurface;
+        const totalStep = Math.max(1e-6, limitS - curS + rem);
         const headingAtLimit = wrapAngle(
           agent.rotation + wrapAngle(heading - agent.rotation) * ((limitS - curS) / totalStep),
         );
@@ -6190,7 +6362,14 @@ export function createLifeSimulation(
             laneRoadY,
             laneLayer,
           ) &&
-          isElevatedConnectorIntervalSupported(agent.kind, conn, 0, rem, headingAtLimit, heading) &&
+          isElevatedConnectorIntervalSupported(
+            agent.kind,
+            activeLink.connectorId,
+            0,
+            rem,
+            headingAtLimit,
+            heading,
+          ) &&
           safeAt(
             pose.x,
             pose.z,
@@ -6396,7 +6575,7 @@ export function createLifeSimulation(
           ) ||
           !isElevatedConnectorIntervalSupported(
             agent.kind,
-            conn,
+            activeLink.connectorId,
             0,
             conn.length,
             headingAtLimit,
@@ -6442,9 +6621,7 @@ export function createLifeSimulation(
     },
     update(dt, settings = {}) {
       if (disposed) return;
-      const nextIncludeEstimatedSidewalks = !settings.hideEstimatedSidewalks;
-      const estimatedSidewalksChanged = nextIncludeEstimatedSidewalks !== includeEstimatedSidewalks;
-      includeEstimatedSidewalks = nextIncludeEstimatedSidewalks;
+      includeEstimatedSidewalks = !settings.hideEstimatedSidewalks;
       const prevRouting = routing;
       const targetBundle = !includeEstimatedSidewalks
         ? (confidenceBundle ??= buildRoutingBundle(createWorldSafePose(world, null), false))
@@ -6470,261 +6647,148 @@ export function createLifeSimulation(
       if (tier !== populatedTier || (density > 0 && agents.length === 0)) {
         diagnostics.tier = tier;
         populate(tier);
+      } else if (
+        routingChanged &&
+        density > 0 &&
+        unplacedPedestrians.length > 0 &&
+        routing.forKind("pedestrian").spawnableDIds.length > 0
+      ) {
+        const survivorCount = agents.length;
+        let survivor = 0;
+        let rank = 0;
+        for (const agent of unplacedPedestrians) {
+          // A deferred ID counts the retained slots preceding that roster request.
+          while (survivor < agent.id) slotRosterRank[survivor++] = rank++;
+          agent.id = agents.length;
+          slotRosterRank[agent.id] = rank++;
+          deactivateAgent(agent);
+          agents.push(agent);
+        }
+        while (survivor < survivorCount) slotRosterRank[survivor++] = rank++;
+        unplacedPedestrians.length = 0;
       }
       if (density === 0) agents.length = 0;
-      const isWalkerCurrentPoseSupported = (
-        agent: LifeAgent,
-        expectedRoadY: number,
-        expectedLayer: number,
-        onConnector: boolean,
-      ): boolean =>
-        !isRaisedRoadDeck(expectedLayer, expectedRoadY) ||
-        isElevatedStepSupported(
-          agent.kind,
-          agent.x,
-          agent.z,
-          agent.rotation,
-          agent.x,
-          agent.z,
-          agent.rotation,
-          expectedRoadY,
-          expectedLayer,
-          onConnector,
-        );
-      if (estimatedSidewalksChanged || routingChanged) {
+      if (routingChanged) {
         for (const agent of agents) {
           if (!agent.active) continue;
-          const id = agent.id;
-          const walker = isWalkerKind(agent.kind);
+          const { id, kind, x, z, rotation } = agent;
           const mode = slotMode[id]!;
           const dId = slotDId[id]!;
-          const connId = slotConnId[id]!;
-          const targetDId = slotTargetDId[id]!;
-          if (routingChanged) {
-            if (mode === MODE_CONN) {
-              const prevConn = connId >= 0 ? prevRouting.connectors[connId] : undefined;
-              if (!prevConn || dCount === 0) {
-                deactivateAgent(agent);
-                continue;
-              }
-              const frac = prevConn.length > 0 ? slotS[id]! / prevConn.length : 0;
-              const stepDeck = resolveConnectorExpectedDeck(
-                prevConn.fromEdgeId,
-                prevConn.toEdgeId,
-                frac,
-              );
-              const curSurf = resolveSurfaceAtDeck(
-                agent.kind,
-                prevConn.fromEdgeId,
-                prevConn.toEdgeId,
-                frac,
-                agent.x,
-                agent.z,
-              );
-              const list = routing.forKind(agent.kind).transitions[dId] ?? [];
-              let matchedIdx = -1;
-              const prevStartX = prevConn.pieces[0]?.p0x ?? prevConn.pts[0] ?? 0;
-              const prevStartZ = prevConn.pieces[0]?.p0z ?? prevConn.pts[1] ?? 0;
-              for (let idx = 0; idx < list.length; idx += 1) {
-                const candidateLink = list[idx]!;
-                if (candidateLink.toDId !== targetDId) continue;
-                const candConn = routing.connectors[candidateLink.connectorId];
-                const candStartX = candConn ? (candConn.pieces[0]?.p0x ?? candConn.pts[0] ?? 0) : 0;
-                const candStartZ = candConn ? (candConn.pieces[0]?.p0z ?? candConn.pts[1] ?? 0) : 0;
-                if (
-                  candConn &&
-                  Math.abs(candConn.length - prevConn.length) <= 1e-3 &&
-                  Math.hypot(candStartX - prevStartX, candStartZ - prevStartZ) <= 1e-3 &&
-                  Math.hypot(candConn.endX - prevConn.endX, candConn.endZ - prevConn.endZ) <= 1e-3
-                ) {
-                  matchedIdx = idx;
-                  break;
-                }
-              }
-              const matchedLink = matchedIdx >= 0 ? list[matchedIdx]! : undefined;
-              if (
-                !matchedLink ||
-                !safeAt(
-                  agent.x,
-                  agent.z,
-                  agent.rotation,
-                  agent.kind,
-                  curSurf.deckY,
-                  walker ? curSurf.agentY : undefined,
-                ) ||
-                (walker &&
-                  !includeEstimatedSidewalks &&
-                  (!isWalkerCurrentPoseSupported(
-                    agent,
-                    stepDeck.expectedRoadY,
-                    stepDeck.expectedLayer,
-                    true,
-                  ) ||
-                    !isWalkerLaneSupported(agent.kind, targetDId) ||
-                    !isWalkerConnSupported(agent.kind, matchedLink.connectorId)))
-              ) {
-                deactivateAgent(agent);
-                continue;
-              }
-              const newConn = routing.connectors[matchedLink.connectorId]!;
-              slotConnId[id] = matchedLink.connectorId;
-              slotPlannedLink[id] = matchedIdx;
-              agent.committedConnectorLength = newConn.length;
-              agent.committedConnectorCrosswalk = walker
-                ? isCrosswalkConnector(agent.kind, matchedLink.connectorId, slotConnNode[id]!)
-                : false;
-              agent.y = curSurf.agentY;
-              continue;
-            }
-            if (mode === MODE_LANE) {
-              const stepDeck = resolveConnectorExpectedDeck(dId >> 1, -1, 0);
-              const curSurf = resolveAgentSurface(
-                agent.kind,
-                MODE_LANE,
-                dId,
-                slotS[id]!,
-                agent.x,
-                agent.z,
-              );
-              const kr = dCount > 0 ? routing.forKind(agent.kind) : null;
-              const lane = kr ? kr.lanes[dId] : undefined;
-              const laneSuitable =
-                !kr ||
-                (kr.suitableDir[dId] === 1 &&
-                  lane !== undefined &&
-                  (samplePieceChain(lane.pieces, slotS[id]!, pose),
-                  Math.hypot(pose.x - agent.x, pose.z - agent.z) <= 0.05));
-              if (
-                !laneSuitable ||
-                !safeAt(
-                  agent.x,
-                  agent.z,
-                  agent.rotation,
-                  agent.kind,
-                  curSurf.deckY,
-                  walker ? curSurf.agentY : undefined,
-                ) ||
-                (walker &&
-                  !includeEstimatedSidewalks &&
-                  (!isWalkerCurrentPoseSupported(
-                    agent,
-                    stepDeck.expectedRoadY,
-                    stepDeck.expectedLayer,
-                    false,
-                  ) ||
-                    (dCount > 0 && !isWalkerLaneSupported(agent.kind, dId))))
-              ) {
-                deactivateAgent(agent);
-                continue;
-              }
-              if (slotConnNode[id]! >= 0) {
-                clearCommittedJunction(agent);
-              }
-              if (dCount > 0 && lane) {
-                setPlannedLink(
-                  agent,
-                  dId,
-                  agent.kind === "vendor" || lane.isPerimeterExit
-                    ? -1
-                    : chooseLinkIndex(agent, dId),
-                );
-              }
-              agent.y = curSurf.agentY;
-              continue;
-            }
-            const stepDeck = resolveConnectorExpectedDeck(dId >> 1, -1, 0);
-            const curSurf = resolveAgentSurface(
-              agent.kind,
-              mode,
-              dId,
-              slotS[id]!,
-              agent.x,
-              agent.z,
-            );
-            const kr = dCount > 0 ? routing.forKind(agent.kind) : null;
-            const lane = kr ? kr.lanes[dId] : undefined;
-            const laneSuitable =
-              !kr ||
-              (kr.suitableDir[dId] === 1 &&
-                lane !== undefined &&
-                (samplePieceChain(lane.pieces, slotS[id]!, pose),
-                Math.hypot(pose.x - agent.x, pose.z - agent.z) <= 0.05));
-            if (
-              !laneSuitable ||
-              !safeAt(
-                agent.x,
-                agent.z,
-                agent.rotation,
-                agent.kind,
-                curSurf.deckY,
-                walker ? curSurf.agentY : undefined,
-              ) ||
-              (walker &&
-                !includeEstimatedSidewalks &&
-                (!isWalkerCurrentPoseSupported(
-                  agent,
-                  stepDeck.expectedRoadY,
-                  stepDeck.expectedLayer,
-                  false,
-                ) ||
-                  (dCount > 0 && !isWalkerLaneSupported(agent.kind, dId))))
-            ) {
-              deactivateAgent(agent);
-              continue;
-            }
-            agent.y = curSurf.agentY;
-            continue;
-          }
-          if (!walker) continue;
-          if (!includeEstimatedSidewalks) {
-            const deck = walkerDeckForAgent(agent);
-            const poseSupported = isWalkerCurrentPoseSupported(
-              agent,
-              deck.expectedRoadY,
-              deck.expectedLayer,
-              mode === MODE_CONN,
-            );
-            const routeSupported =
-              mode === MODE_CONN
-                ? connId >= 0 &&
-                  targetDId >= 0 &&
-                  isWalkerLaneSupported(agent.kind, targetDId) &&
-                  isWalkerConnSupported(agent.kind, connId)
-                : dCount === 0 || isWalkerLaneSupported(agent.kind, dId);
-            if (!poseSupported || !routeSupported) {
-              deactivateAgent(agent);
-              continue;
-            }
-            if (mode === MODE_LANE && dCount > 0) {
-              const list = routing.forKind(agent.kind).transitions[dId]!;
-              const linkIdx = slotPlannedLink[id]!;
-              if (
-                linkIdx >= 0 &&
-                linkIdx < list.length &&
-                !isWalkerTransitionSupported(agent.kind, list[linkIdx]!)
-              ) {
-                clearCommittedJunction(agent);
-                setPlannedLink(agent, dId, chooseLinkIndex(agent, dId));
-              }
-            }
-          }
-          const nextSurf = resolveAgentSurface(
-            agent.kind,
-            mode,
-            dId,
-            slotS[id]!,
-            agent.x,
-            agent.z,
-            connId,
-            targetDId,
-          );
+          const onConnector = mode === MODE_CONN;
+          const routeDId = onConnector ? slotTargetDId[id]! : dId;
+          const kr = routing.forKind(kind);
+          const lane = kr.lanes[routeDId];
+          const walker = isWalkerKind(kind);
           if (
-            !safeAt(agent.x, agent.z, agent.rotation, agent.kind, nextSurf.deckY, nextSurf.agentY)
+            !lane ||
+            kr.suitableDir[routeDId] !== 1 ||
+            ((!walker || onConnector) &&
+              mode !== MODE_EXIT_FADE &&
+              !lane.isPerimeterExit &&
+              kr.continuable[routeDId] !== 1) ||
+            !isWalkerLaneSupported(kind, routeDId)
           ) {
             deactivateAgent(agent);
             continue;
           }
-          agent.y = nextSurf.agentY;
+
+          if (onConnector) {
+            const previous = prevRouting.connectors[slotConnId[id]!];
+            if (!previous) {
+              deactivateAgent(agent);
+              continue;
+            }
+            const links = kr.transitions[dId]!;
+            const previousStart = previous.pieces[0]!;
+            let matchedIdx = -1;
+            for (let idx = 0; idx < links.length; idx++) {
+              const candidate = links[idx]!;
+              if (candidate.toDId !== routeDId) continue;
+              const connector = routing.connectors[candidate.connectorId]!;
+              const start = connector.pieces[0]!;
+              if (
+                Math.abs(connector.length - previous.length) <= 1e-3 &&
+                Math.hypot(start.p0x - previousStart.p0x, start.p0z - previousStart.p0z) <= 1e-3 &&
+                Math.hypot(connector.endX - previous.endX, connector.endZ - previous.endZ) <= 1e-3
+              ) {
+                matchedIdx = idx;
+                break;
+              }
+            }
+            const matched = matchedIdx >= 0 ? links[matchedIdx] : undefined;
+            if (!matched || (walker && !isWalkerConnSupported(kind, matched.connectorId))) {
+              deactivateAgent(agent);
+              continue;
+            }
+            slotConnId[id] = matched.connectorId;
+            slotTargetS[id] = matched.entryS;
+            setPlannedLink(agent, dId, matchedIdx);
+            agent.committedConnectorLength = routing.connectors[matched.connectorId]!.length;
+            agent.committedConnectorCrosswalk =
+              walker && isCrosswalkConnector(kind, matched.connectorId, slotConnNode[id]!);
+          } else {
+            samplePieceChain(lane.pieces, slotS[id]!, pose);
+            const aligned = Math.hypot(pose.x - x, pose.z - z) <= 0.05;
+            if (!aligned) {
+              deactivateAgent(agent);
+              continue;
+            }
+            if (mode === MODE_LANE) {
+              if (slotConnNode[id]! >= 0) clearCommittedJunction(agent);
+              const needsLink = kind !== "vendor" && !lane.isPerimeterExit;
+              const index = needsLink && kr.continuable[dId] ? chooseLinkIndex(agent, dId) : -1;
+              const departureS = lane.isPerimeterExit
+                ? lane.exitS
+                : kr.transitions[dId]![index]?.fromS;
+              if (
+                walker &&
+                kind !== "vendor" &&
+                (departureS === undefined || slotS[id]! > departureS + 1e-6)
+              ) {
+                setPlannedLink(agent, dId, -1);
+                slotMode[id] = MODE_EXIT_FADE;
+                agent.ending = true;
+              } else {
+                setPlannedLink(agent, dId, index);
+              }
+            }
+          }
+
+          const surface = resolveAgentSurface(
+            kind,
+            mode,
+            dId,
+            slotS[id]!,
+            x,
+            z,
+            slotConnId[id]!,
+            slotTargetDId[id]!,
+          );
+          if (!safeAt(x, z, rotation, kind, surface.deckY, walker ? surface.agentY : undefined)) {
+            deactivateAgent(agent);
+            continue;
+          }
+          if (walker && !includeEstimatedSidewalks) {
+            const deck = walkerDeckForAgent(agent);
+            if (
+              !isElevatedStepSupported(
+                kind,
+                x,
+                z,
+                rotation,
+                x,
+                z,
+                rotation,
+                deck.expectedRoadY,
+                deck.expectedLayer,
+                onConnector,
+              )
+            ) {
+              deactivateAgent(agent);
+              continue;
+            }
+          }
+          agent.y = surface.agentY;
         }
       }
       diagnostics.fps = fps;
@@ -6752,6 +6816,7 @@ export function createLifeSimulation(
     dispose() {
       disposed = true;
       agents.length = 0;
+      unplacedPedestrians.length = 0;
       slotMode.fill(MODE_DORMANT);
       slotConnNode.fill(-1);
       slotConnId.fill(-1);

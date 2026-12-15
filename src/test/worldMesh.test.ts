@@ -19,6 +19,7 @@ import {
   getCachedStructureSidewalks,
   isElevatedFootprintStepSupported,
   isElevatedSegmentContinuouslySupported,
+  isInterpolatedFootprintSupported,
   offsetPolyline,
   planProceduralStreetTrim,
   planRaisedSidewalks,
@@ -34,9 +35,10 @@ import {
   sampleRaisedSidewalkElevation,
   sampleRoadCarriagewayAxes,
   sampleRoadSurfaceElevation,
+  sampleWalkerSupportSurface,
   SIDEWALK_CURB_WIDTH_METRES,
   SIDEWALK_RISE_METRES,
-  WORLD_GROUND_SURFACE_Y,
+  groundSurfaceElevation,
   type RaisedSidewalkPlan,
 } from "@/engine/world/streetStyling";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
@@ -361,6 +363,48 @@ function staticLayerMeshes(bundle: ReturnType<typeof buildWorldMeshes>) {
   }
   return { render, proxies, merged };
 }
+
+describe("pitched roof geometry", () => {
+  it.each([
+    [8, 4],
+    [4, 8],
+  ])("joins both ends to the slopes for a %d by %d roof", (width, depth) => {
+    const fixture = mergeFixture();
+    const building = fixture.buildings[0]!;
+    building.geometry = {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [width, 0],
+          [width, depth],
+          [0, depth],
+          [0, 0],
+        ],
+      ],
+    };
+    building.roofType = "gabled";
+    building.roofHeight = 2;
+    const { factory, dispose } = sharedMaterialFactory();
+    const bundle = buildWorldMeshes(fixture, factory);
+    try {
+      const roof = bundle.group.getObjectByName("roof:merge-building-a") as THREE.Mesh;
+      const positions = roof.geometry.getAttribute("position");
+      const normals = roof.geometry.getAttribute("normal");
+      const heights = new Map<string, number>();
+      for (let i = 0; i < positions.count; i++) {
+        const key = [positions.getX(i), positions.getZ(i)].join(",");
+        if (heights.has(key)) expect(positions.getY(i)).toBe(heights.get(key));
+        heights.set(key, positions.getY(i));
+      }
+      expect([...heights.values()].sort()).toEqual([6, 6, 6, 6, 8, 8]);
+      for (let i = 0; i < positions.count; i++) expect(normals.getY(i)).toBeGreaterThan(0);
+    } finally {
+      bundle.dispose();
+      dispose();
+    }
+  });
+});
 
 describe("static mesh merge by material", () => {
   it("emits one visible mesh per merged material and keeps source vertex totals", () => {
@@ -1179,7 +1223,7 @@ describe("static mesh merge by material", () => {
     materials.forEach((material) => material.dispose());
   });
 
-  it("unifies explicit and inferred raised sidewalks into one vertex-colored mesh without double-rendering", () => {
+  it("batches explicit and inferred raised sidewalks separately without double-rendering", () => {
     const canonicalPlan = planRaisedSidewalks(HOME_NEIGHBORHOOD);
     expect(canonicalPlan.runs).toHaveLength(404);
     expect(canonicalPlan.countsByOrigin).toEqual({ source: 0, estimated_procedural: 404 });
@@ -1525,6 +1569,11 @@ describe("static mesh merge by material", () => {
       const selectedProxyMat = sourcePickProxy.material as THREE.MeshStandardMaterial;
       expect(selectedProxyMat.emissive.getHexString()).toBe("c99422");
       expect(selectedProxyMat.polygonOffset).toBe(true);
+      const dryColor = selectedProxyMat.color.getHexString();
+      bundle.setRoadWet(true);
+      expect(selectedProxyMat.color.getHexString()).toBe("989b96");
+      bundle.setRoadWet(false);
+      expect(selectedProxyMat.color.getHexString()).toBe(dryColor);
       expect(
         (sourcePickProxy2.material as THREE.MeshStandardMaterial).emissive.getHexString(),
       ).toBe("000000");
@@ -1596,7 +1645,7 @@ describe("static mesh merge by material", () => {
     materials.forEach((material) => material.dispose());
   });
 
-  it("renders estimated urban infill in at most two non-pickable positive-determinant batches and updates walker heights", () => {
+  it("renders estimated urban infill in at most two non-pickable positive-determinant instanced batches with reversible facade detail", () => {
     const materials = new Map<string, THREE.MeshStandardMaterial>();
     const factory = (color: string, roughness = 0.82, metalness = 0) => {
       const key = `${color}:${roughness}:${metalness}`;
@@ -1619,6 +1668,30 @@ describe("static mesh merge by material", () => {
       facadePlan,
       infillPlan,
     );
+
+    const windows = bundle.group.getObjectByName("night-building-windows") as THREE.InstancedMesh;
+    const allWindows = windows.count;
+    bundle.setAtmospherePresentation("dry", true);
+    bundle.setConfidenceVisible(true);
+    expect(windows.count).toBeLessThan(allWindows);
+    expect(windows.count).toBeGreaterThan(0);
+    const sourcedWindows = windows.count;
+    bundle.setAtmospherePresentation("dry", false);
+    bundle.setAtmospherePresentation("dry", true);
+    expect(windows.count).toBe(sourcedWindows);
+    bundle.setConfidenceVisible(false);
+    expect(windows.count).toBe(allWindows);
+
+    const covered = staticLayerMeshes(bundle).proxies.filter(
+      (mesh) => mesh.userData["coveredByMassing"],
+    );
+    expect(covered.length).toBeGreaterThan(0);
+    bundle.setSelectedFeature(HOME_NEIGHBORHOOD.roads[0]!.localId);
+    expect(covered.some((mesh) => mesh.layers.isEnabled(0))).toBe(false);
+    bundle.setConfidenceVisible(true);
+    expect(covered.every((mesh) => mesh.layers.isEnabled(0))).toBe(true);
+    bundle.setSelectedFeature(null);
+    bundle.setConfidenceVisible(false);
 
     const infillGroup = bundle.layers.buildings.getObjectByName("estimated-urban-infill");
     expect(infillGroup).toBeTruthy();
@@ -1667,7 +1740,9 @@ describe("static mesh merge by material", () => {
     bundle.dispose();
     for (const spy of disposeSpies) expect(spy).toHaveBeenCalledTimes(1);
     materials.forEach((material) => material.dispose());
+  });
 
+  it("keeps walkers on sidewalks and crossings and vehicles on their own road surface", () => {
     const walkWorld: WorldData = {
       manifest: { ...structuredClone(SYNTHETIC_NEIGHBORHOOD.manifest), isSynthetic: true },
       roads: [
@@ -1753,7 +1828,7 @@ describe("static mesh merge by material", () => {
     sim.dispose();
   });
 
-  it("checks full curb-to-back obstacle and continuation clearances, departure ramps, bridge sidewalks, and barycentric ramp sampling", () => {
+  describe("curb-to-back clearance, ramps and bridge sidewalks", () => {
     const mkRoad = (
       id: string,
       pts: [number, number][],
@@ -1778,1589 +1853,1638 @@ describe("static mesh merge by material", () => {
       lots: [],
     });
 
-    // 1. Building occupying 5–20 mm beyond carriageway edge must block the overlapping sidewalk slice
-    const nearCurbFootprint: Building = {
-      localId: "curb-sliver-building",
-      geometry: {
-        type: "Polygon",
-        coordinates: [
-          [
-            [-1, 5.005],
-            [1, 5.005],
-            [1, 5.02],
-            [-1, 5.02],
-            [-1, 5.005],
-          ],
-        ],
-      },
-      footprintKind: "footprint",
-      wallHeight: 4,
-      roofType: "flat",
-      provenance: syntheticProvenance,
-    };
-    const curbBlockPlan = planRaisedSidewalks(
-      mkWorld(
-        [
-          mkRoad("curb-road", [
-            [-12, 0],
-            [12, 0],
-          ]),
-        ],
-        [nearCurbFootprint],
-      ),
-    );
-    const affectedCurbRuns = curbBlockPlan.runs
-      .filter((r) => r.side === 1)
-      .sort((a, b) => a.points[0]!.inner[0] - b.points[0]!.inner[0]);
-    expect(affectedCurbRuns).toHaveLength(2);
-    expect(affectedCurbRuns[0]!.points.at(-1)!.inner[0]).toBeLessThanOrEqual(-1 + 1e-3);
-    expect(affectedCurbRuns[1]!.points[0]!.inner[0]).toBeGreaterThanOrEqual(1 - 1e-3);
-    expect(curbBlockPlan.runs.filter((r) => r.side === -1)).toHaveLength(1);
-    for (const run of curbBlockPlan.runs) {
-      for (let i = 0; i < run.points.length - 1; i += 1) {
-        const a = run.points[i]!;
-        const b = run.points[i + 1]!;
-        const quad = {
-          type: "Polygon" as const,
-          coordinates: [
-            [
-              [a.inner[0], a.inner[1]],
-              [b.inner[0], b.inner[1]],
-              [b.outer[0], b.outer[1]],
-              [a.outer[0], a.outer[1]],
-              [a.inner[0], a.inner[1]],
-            ],
-          ] as [number, number][][],
-        };
-        expect(surfaceIntersects(quad, nearCurbFootprint.geometry)).toBe(false);
-      }
-    }
-
-    // 2. Smooth 30-degree same-width continuation clips inside overlapping sidewalk
-    const angle30 = (30 * Math.PI) / 180;
-    const smoothWorld = mkWorld([
-      mkRoad("seg-a", [
-        [-20, 0],
-        [0, 0],
-      ]),
-      mkRoad("seg-b", [
-        [0, 0],
-        [Math.cos(angle30) * 20, Math.sin(angle30) * 20],
-      ]),
-    ]);
-    const smoothPlan = planRaisedSidewalks(smoothWorld);
-    const segBPoly = {
-      type: "Polygon" as const,
-      coordinates: [
-        [
-          [Math.sin(angle30) * 5, -Math.cos(angle30) * 5] as [number, number],
-          [
-            Math.cos(angle30) * 20 + Math.sin(angle30) * 5,
-            Math.sin(angle30) * 20 - Math.cos(angle30) * 5,
-          ] as [number, number],
-          [
-            Math.cos(angle30) * 20 - Math.sin(angle30) * 5,
-            Math.sin(angle30) * 20 + Math.cos(angle30) * 5,
-          ] as [number, number],
-          [-Math.sin(angle30) * 5, Math.cos(angle30) * 5] as [number, number],
-          [Math.sin(angle30) * 5, -Math.cos(angle30) * 5] as [number, number],
-        ],
-      ],
-    };
-    const segARuns = smoothPlan.runs.filter((r) => r.roadId === "seg-a");
-    expect(segARuns).toHaveLength(2);
-    const insideSegARun = segARuns.find((r) => r.side === 1)!;
-    expect(insideSegARun).toBeDefined();
-    expect(insideSegARun.points[0]!.inner[0]).toBeCloseTo(-20, 3);
-    expect(insideSegARun.points.at(-1)!.inner[0]).toBeLessThan(-0.5);
-    for (const run of segARuns) {
-      for (let i = 0; i < run.points.length - 1; i += 1) {
-        const p0 = run.points[i]!;
-        const p1 = run.points[i + 1]!;
-        const mid: [number, number] = [
-          (p0.inner[0] + p1.inner[0] + p0.outer[0] + p1.outer[0]) * 0.25,
-          (p0.inner[1] + p1.inner[1] + p0.outer[1] + p1.outer[1]) * 0.25,
-        ];
-        expect(pointInPolygon(mid, segBPoly)).toBe(false);
-      }
-    }
-
-    // 3. Interior crossing produces ramps on BOTH approach (endRampMetres) and departure (startRampMetres)
-    const interiorCrossPlan = planRaisedSidewalks(
-      mkWorld([
-        mkRoad("trunk", [
-          [-20, 0],
-          [20, 0],
-        ]),
-        mkRoad(
-          "cross",
-          [
-            [0, -15],
-            [0, 15],
-          ],
-          { roadClass: "secondary", carriagewayWidth: 8 },
-        ),
-      ]),
-    );
-    for (const side of [-1, 1] as const) {
-      const trunkRuns = interiorCrossPlan.runs
-        .filter((r) => r.roadId === "trunk" && r.side === side)
-        .sort((a, b) => a.points[0]!.inner[0] - b.points[0]!.inner[0]);
-      expect(trunkRuns).toHaveLength(2);
-      expect(trunkRuns[0]!.endRampMetres).toBeGreaterThan(0);
-      expect(trunkRuns[1]!.startRampMetres).toBeGreaterThan(0);
-      expect(trunkRuns[0]!.points.at(-1)!.inner[0]).toBeLessThanOrEqual(-4);
-      expect(trunkRuns[0]!.points.at(-1)!.inner[0]).toBeCloseTo(-4, 2);
-      expect(trunkRuns[1]!.points[0]!.inner[0]).toBeGreaterThanOrEqual(4);
-      expect(trunkRuns[1]!.points[0]!.inner[0]).toBeCloseTo(4, 2);
-    }
-    const bareTrunkCrossPlan = planRaisedSidewalks(
-      mkWorld([
-        mkRoad(
-          "trunk",
-          [
-            [-20, 0],
-            [20, 0],
-          ],
-          { sidewalkWidths: [0, 0] },
-        ),
-        mkRoad(
-          "cross",
-          [
-            [0, -15],
-            [0, 15],
-          ],
-          { roadClass: "secondary", carriagewayWidth: 8 },
-        ),
-      ]),
-    );
-    for (const crossSide of [-1, 1] as const) {
-      const crossRuns = bareTrunkCrossPlan.runs
-        .filter((r) => r.roadId === "cross" && r.side === crossSide)
-        .sort((a, b) => a.points[0]!.inner[1] - b.points[0]!.inner[1]);
-      expect(crossRuns).toHaveLength(2);
-      expect(crossRuns[0]!.endRampMetres).toBeGreaterThan(0);
-      expect(crossRuns[1]!.startRampMetres).toBeGreaterThan(0);
-      expect(crossRuns[0]!.points.at(-1)!.inner[1]).toBeLessThanOrEqual(-5);
-      expect(crossRuns[0]!.points.at(-1)!.inner[1]).toBeCloseTo(-5, 2);
-      expect(crossRuns[1]!.points[0]!.inner[1]).toBeGreaterThanOrEqual(5);
-      expect(crossRuns[1]!.points[0]!.inner[1]).toBeCloseTo(5, 2);
-    }
-
-    // 4. Barycentric ramp height matches rendered triangles across skewed ramp width + strict exterior/outer behavior
-    const bentCrossRoad = mkRoad(
-      "bent-cross",
-      [
-        [-10, -12],
-        [-10, 12],
-      ],
-      { roadClass: "alley", carriagewayWidth: 6 },
-    );
-    const bentWorld = mkWorld([
-      mkRoad("bent-road", [
-        [-10, 0],
-        [0, 0],
-        [8, 6],
-      ]),
-      bentCrossRoad,
-    ]);
-    const bentPlan = planRaisedSidewalks(bentWorld);
-    const bentIndex = createRaisedSidewalkElevationIndex(bentPlan);
-    const rampedRun = bentPlan.runs.find((r) => r.roadId === "bent-road" && r.startRampMetres > 0);
-    expect(rampedRun).toBeDefined();
-    const p0 = rampedRun!.points[0]!;
-    const p1 = rampedRun!.points[1]!;
-    expect(
-      sampleRaisedSidewalkElevation(
-        bentIndex,
-        (p0.curb[0] + p1.outer[0]) * 0.5,
-        (p0.curb[1] + p1.outer[1]) * 0.5,
-      ),
-    ).toBeCloseTo((p0.topY + p1.topY) * 0.5, 4);
-    expect(
-      sampleRaisedSidewalkElevation(
-        bentIndex,
-        (p0.curb[0] + p1.curb[0] + p1.outer[0]) / 3,
-        (p0.curb[1] + p1.curb[1] + p1.outer[1]) / 3,
-      ),
-    ).toBeCloseTo((p0.topY + 2 * p1.topY) / 3, 4);
-    expect(
-      sampleRaisedSidewalkElevation(
-        bentIndex,
-        (p0.curb[0] + p1.outer[0] + p0.outer[0]) / 3,
-        (p0.curb[1] + p1.outer[1] + p0.outer[1]) / 3,
-      ),
-    ).toBeCloseTo((2 * p0.topY + p1.topY) / 3, 4);
-    expect(sampleRaisedSidewalkElevation(bentIndex, p0.curb[0], p0.curb[1])).toBeCloseTo(
-      roadSurfaceRenderElevation(bentCrossRoad) + 0.002,
-      4,
-    );
-    const dx = p1.inner[0] - p0.inner[0];
-    const dz = p1.inner[1] - p0.inner[1];
-    const dLen = Math.hypot(dx, dz);
-    const pastToeX = p0.curb[0] - (dx / dLen) * 0.2;
-    const pastToeZ = p0.curb[1] - (dz / dLen) * 0.2;
-    expect(sampleRaisedSidewalkElevation(bentIndex, pastToeX, pastToeZ)).toBeNull();
-    // 5 cm vs 15 cm outside outer deck edge on an isolated road free of intersecting sidewalks
-    const isoPlan = planRaisedSidewalks(
-      mkWorld([
-        mkRoad("iso-road", [
-          [-20, 0],
-          [20, 0],
-        ]),
-      ]),
-    );
-    const isoIndex = createRaisedSidewalkElevationIndex(isoPlan);
-    const isoRun = isoPlan.runs[0]!;
-    const deckIdx = Math.min(2, isoRun.points.length - 1);
-    const dA = isoRun.points[deckIdx - 1]!;
-    const dB = isoRun.points[deckIdx]!;
-    const outMidX = (dA.outer[0] + dB.outer[0]) * 0.5;
-    const outMidZ = (dA.outer[1] + dB.outer[1]) * 0.5;
-    const inMidX = (dA.inner[0] + dB.inner[0]) * 0.5;
-    const inMidZ = (dA.inner[1] + dB.inner[1]) * 0.5;
-    const ox = outMidX - inMidX;
-    const oz = outMidZ - inMidZ;
-    const oLen = Math.hypot(ox, oz);
-    expect(
-      sampleRaisedSidewalkElevation(
-        isoIndex,
-        outMidX + (ox / oLen) * 0.05,
-        outMidZ + (oz / oLen) * 0.05,
-      ),
-    ).toBeNull();
-    expect(
-      sampleRaisedSidewalkElevation(
-        isoIndex,
-        outMidX - (ox / oLen) * 0.05,
-        outMidZ - (oz / oLen) * 0.05,
-      ),
-    ).toBeCloseTo(isoRun.deckTopY, 4);
-    expect(
-      sampleRaisedSidewalkElevation(
-        isoIndex,
-        outMidX + (ox / oLen) * 0.15,
-        outMidZ + (oz / oLen) * 0.15,
-      ),
-    ).toBeNull();
-
-    // 4b. Skewed ramp BufferGeometry stores exact per-triangle geometric normals
-    const bentMat = new THREE.MeshStandardMaterial();
-    const bentBundle = buildWorldMeshes(bentWorld, () => bentMat);
-    const bentMesh = bentBundle.layers.roads.getObjectByName("raised-sidewalks:mesh") as THREE.Mesh;
-    const bentPos = bentMesh.geometry.getAttribute("position");
-    const bentNorm = bentMesh.geometry.getAttribute("normal");
-    expect(bentPos.count).toBeGreaterThan(0);
-    for (let i = 0; i < bentPos.count; i += 3) {
-      const ax = bentPos.getX(i);
-      const ay = bentPos.getY(i);
-      const az = bentPos.getZ(i);
-      const bx = bentPos.getX(i + 1);
-      const by = bentPos.getY(i + 1);
-      const bz = bentPos.getZ(i + 1);
-      const cx = bentPos.getX(i + 2);
-      const cy = bentPos.getY(i + 2);
-      const cz = bentPos.getZ(i + 2);
-      const e1x = bx - ax;
-      const e1y = by - ay;
-      const e1z = bz - az;
-      const e2x = cx - ax;
-      const e2y = cy - ay;
-      const e2z = cz - az;
-      const fx = e1y * e2z - e1z * e2y;
-      const fy = e1z * e2x - e1x * e2z;
-      const fz = e1x * e2y - e1y * e2x;
-      const flen = Math.hypot(fx, fy, fz);
-      if (flen <= 1e-8) continue;
-      for (let v = 0; v < 3; v += 1) {
-        const dot =
-          (fx * bentNorm.getX(i + v) + fy * bentNorm.getY(i + v) + fz * bentNorm.getZ(i + v)) /
-          flen;
-        expect(dot).toBeGreaterThan(0.9999);
-      }
-    }
-    bentBundle.dispose();
-    bentMat.dispose();
-
-    // 4c. Crossing sidewalks never overlap at shared corners like (6.5, 6.5)
-    const crossMat = new THREE.MeshStandardMaterial();
-    const crossWorld = mkWorld([
-      mkRoad(
-        "cross-ew",
-        [
-          [-15, 0],
-          [15, 0],
-        ],
-        { sidewalkWidths: [2, 2] },
-      ),
-      mkRoad(
-        "cross-ns",
-        [
-          [0, -15],
-          [0, 15],
-        ],
-        { sidewalkWidths: [2, 2] },
-      ),
-    ]);
-    const crossPlan = planRaisedSidewalks(crossWorld);
-    expect(crossPlan.runs.some((r) => r.roadId === "cross-ew")).toBe(true);
-    expect(crossPlan.runs.some((r) => r.roadId === "cross-ns")).toBe(true);
-    for (const roadId of ["cross-ew", "cross-ns"] as const) {
-      const axisIdx = roadId === "cross-ew" ? 0 : 1;
-      for (const side of [-1, 1] as const) {
-        const sideRuns = crossPlan.runs
-          .filter((r) => r.roadId === roadId && r.side === side)
-          .sort((a, b) => a.points[0]!.inner[axisIdx] - b.points[0]!.inner[axisIdx]);
-        expect(sideRuns.length).toBeGreaterThanOrEqual(2);
-        if (roadId === "cross-ew") {
-          expect(sideRuns[0]!.endRampMetres).toBeGreaterThan(0);
-          expect(sideRuns[sideRuns.length - 1]!.startRampMetres).toBeGreaterThan(0);
-        } else {
-          expect(sideRuns[0]!.endRampMetres).toBeGreaterThan(0);
-          expect(sideRuns[0]!.points.at(-1)!.seamProfile).toBeDefined();
-          expect(sideRuns[sideRuns.length - 1]!.startRampMetres).toBeGreaterThan(0);
-          expect(sideRuns[sideRuns.length - 1]!.points[0]!.seamProfile).toBeDefined();
-        }
-      }
-    }
-    const crossBundle = buildWorldMeshes(crossWorld, () => crossMat);
-    const crossMesh = crossBundle.layers.roads.getObjectByName(
-      "raised-sidewalks:source",
-    ) as THREE.Mesh;
-    const crossPos = crossMesh.geometry.getAttribute("position");
-    const crossNorm = crossMesh.geometry.getAttribute("normal");
-    const topTris: Array<{
-      a: [number, number];
-      ay: number;
-      b: [number, number];
-      by: number;
-      c: [number, number];
-      cy: number;
-      cenZ: number;
-      poly: { type: "Polygon"; coordinates: [number, number][][] };
-      bounds: ReturnType<typeof surfaceBounds>;
-    }> = [];
-    let cornerCoverageCount = 0;
-    for (let i = 0; i < crossPos.count; i += 3) {
-      if (crossNorm.getY(i) <= 0.5) continue;
-      const a: [number, number] = [crossPos.getX(i), crossPos.getZ(i)];
-      const b: [number, number] = [crossPos.getX(i + 1), crossPos.getZ(i + 1)];
-      const c: [number, number] = [crossPos.getX(i + 2), crossPos.getZ(i + 2)];
-      const ay = crossPos.getY(i);
-      const by = crossPos.getY(i + 1);
-      const cy = crossPos.getY(i + 2);
-      const poly = { type: "Polygon" as const, coordinates: [[a, b, c, a]] };
-      if (pointInPolygon([6.5, 6.5], poly)) cornerCoverageCount += 1;
-      topTris.push({
-        a,
-        ay,
-        b,
-        by,
-        c,
-        cy,
-        cenZ: (a[1] + b[1] + c[1]) / 3,
-        poly,
-        bounds: surfaceBounds(poly),
-      });
-    }
-    const sampleTriY = (
-      px: number,
-      pz: number,
-      pred: (tri: (typeof topTris)[number]) => boolean,
-    ): number | null => {
-      for (const t of topTris) {
-        if (!pred(t)) continue;
-        const v0x = t.b[0] - t.a[0];
-        const v0z = t.b[1] - t.a[1];
-        const v1x = t.c[0] - t.a[0];
-        const v1z = t.c[1] - t.a[1];
-        const denom = v0x * v1z - v1x * v0z;
-        if (Math.abs(denom) <= 1e-9) continue;
-        const v2x = px - t.a[0];
-        const v2z = pz - t.a[1];
-        const u = (v2x * v1z - v1x * v2z) / denom;
-        const v = (v0x * v2z - v2x * v0z) / denom;
-        const w = 1 - u - v;
-        if (u >= -1e-6 && v >= -1e-6 && w >= -1e-6) {
-          return w * t.ay + u * t.by + v * t.cy;
-        }
-      }
-      return null;
-    };
-    for (const zSign of [-1, 1] as const) {
-      for (const xAbs of [5.05, 5.18, 5.3, 5.6, 6.2, 6.95]) {
-        for (const xSign of [-1, 1] as const) {
-          const sx = xSign * xAbs;
-          const yEw = sampleTriY(sx, zSign * 6.995, (t) => Math.abs(t.cenZ) < 7);
-          const yNs = sampleTriY(sx, zSign * 7.005, (t) => Math.abs(t.cenZ) > 7);
-          expect(yEw).not.toBeNull();
-          expect(yNs).not.toBeNull();
-          expect(Math.abs(yEw! - yNs!)).toBeLessThan(0.002);
-        }
-      }
-    }
-    expect(cornerCoverageCount).toBeLessThanOrEqual(1);
-    for (let i = 0; i < topTris.length; i += 1) {
-      for (let j = i + 1; j < topTris.length; j += 1) {
-        const a = topTris[i]!;
-        const b = topTris[j]!;
-        if (
-          a.bounds.maxX <= b.bounds.minX ||
-          b.bounds.maxX <= a.bounds.minX ||
-          a.bounds.maxZ <= b.bounds.minZ ||
-          b.bounds.maxZ <= a.bounds.minZ
-        ) {
-          continue;
-        }
-        expect(polygonsHaveAreaOverlap(a.poly, b.poly)).toBe(false);
-      }
-    }
-    crossBundle.dispose();
-    crossMat.dispose();
-
-    // 4d. Simulated walkers on residential roads stay strictly on the rendered sidewalk deck
-    const resWorld = mkWorld([
-      mkRoad(
-        "res-walk",
-        [
-          [-60, 0],
-          [60, 0],
-        ],
-        { roadClass: "residential", carriagewayWidth: 8 },
-      ),
-    ]);
-    const resPlan = planRaisedSidewalks(resWorld);
-    const resIndex = createRaisedSidewalkElevationIndex(resPlan);
-    const resSim = createLifeSimulation(resWorld, 19, {
-      motorbikeToCarRatio: 1,
-      pedestriansPer100m: 8,
-    });
-    for (let step = 0; step < 90; step += 1) {
-      resSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
-    }
-    const activeWalkers = resSim.agents.filter(
-      (a) => a.active && a.kind === "pedestrian" && a.junction === -1 && Math.abs(a.x) < 40,
-    );
-    expect(activeWalkers.length).toBeGreaterThan(0);
-    for (const w of activeWalkers) {
-      const sampled = sampleRaisedSidewalkElevation(resIndex, w.x, w.z);
-      expect(sampled).not.toBeNull();
-      expect(w.y).toBeCloseTo(sampled!, 4);
-    }
-    resSim.dispose();
-
-    // 4e. Pinched narrow-tier sidewalk routes walkers onto the actual 0.8 m emitted deck inside buildings
-    const pinchedBuildings: Building[] = [
-      {
-        localId: "pinch-frontage",
+    it("preserves curb clearance and smooth road continuations", () => {
+      // 1. Building occupying 5–20 mm beyond carriageway edge must block the overlapping sidewalk slice
+      const nearCurbFootprint: Building = {
+        localId: "curb-sliver-building",
         geometry: {
           type: "Polygon",
           coordinates: [
             [
-              [-65, 5.0],
-              [65, 5.0],
-              [65, 8.5],
-              [-65, 8.5],
-              [-65, 5.0],
+              [-1, 5.005],
+              [1, 5.005],
+              [1, 5.02],
+              [-1, 5.02],
+              [-1, 5.005],
             ],
           ],
         },
         footprintKind: "footprint",
-        wallHeight: 6,
+        wallHeight: 4,
         roofType: "flat",
         provenance: syntheticProvenance,
-      },
-    ];
-    const pinchedWorld = mkWorld(
-      [
+      };
+      const curbBlockPlan = planRaisedSidewalks(
+        mkWorld(
+          [
+            mkRoad("curb-road", [
+              [-12, 0],
+              [12, 0],
+            ]),
+          ],
+          [nearCurbFootprint],
+        ),
+      );
+      const affectedCurbRuns = curbBlockPlan.runs
+        .filter((r) => r.side === 1)
+        .sort((a, b) => a.points[0]!.inner[0] - b.points[0]!.inner[0]);
+      expect(affectedCurbRuns).toHaveLength(2);
+      expect(affectedCurbRuns[0]!.points.at(-1)!.inner[0]).toBeLessThanOrEqual(-1 + 1e-3);
+      expect(affectedCurbRuns[1]!.points[0]!.inner[0]).toBeGreaterThanOrEqual(1 - 1e-3);
+      expect(curbBlockPlan.runs.filter((r) => r.side === -1)).toHaveLength(1);
+      for (const run of curbBlockPlan.runs) {
+        for (let i = 0; i < run.points.length - 1; i += 1) {
+          const a = run.points[i]!;
+          const b = run.points[i + 1]!;
+          const quad = {
+            type: "Polygon" as const,
+            coordinates: [
+              [
+                [a.inner[0], a.inner[1]],
+                [b.inner[0], b.inner[1]],
+                [b.outer[0], b.outer[1]],
+                [a.outer[0], a.outer[1]],
+                [a.inner[0], a.inner[1]],
+              ],
+            ] as [number, number][][],
+          };
+          expect(surfaceIntersects(quad, nearCurbFootprint.geometry)).toBe(false);
+        }
+      }
+
+      // 2. Smooth 30-degree same-width continuation clips inside overlapping sidewalk
+      const angle30 = (30 * Math.PI) / 180;
+      const smoothWorld = mkWorld([
+        mkRoad("seg-a", [
+          [-20, 0],
+          [0, 0],
+        ]),
+        mkRoad("seg-b", [
+          [0, 0],
+          [Math.cos(angle30) * 20, Math.sin(angle30) * 20],
+        ]),
+      ]);
+      const smoothPlan = planRaisedSidewalks(smoothWorld);
+      const segBPoly = {
+        type: "Polygon" as const,
+        coordinates: [
+          [
+            [Math.sin(angle30) * 5, -Math.cos(angle30) * 5] as [number, number],
+            [
+              Math.cos(angle30) * 20 + Math.sin(angle30) * 5,
+              Math.sin(angle30) * 20 - Math.cos(angle30) * 5,
+            ] as [number, number],
+            [
+              Math.cos(angle30) * 20 - Math.sin(angle30) * 5,
+              Math.sin(angle30) * 20 + Math.cos(angle30) * 5,
+            ] as [number, number],
+            [-Math.sin(angle30) * 5, Math.cos(angle30) * 5] as [number, number],
+            [Math.sin(angle30) * 5, -Math.cos(angle30) * 5] as [number, number],
+          ],
+        ],
+      };
+      const segARuns = smoothPlan.runs.filter((r) => r.roadId === "seg-a");
+      expect(segARuns).toHaveLength(2);
+      const insideSegARun = segARuns.find((r) => r.side === 1)!;
+      expect(insideSegARun).toBeDefined();
+      expect(insideSegARun.points[0]!.inner[0]).toBeCloseTo(-20, 3);
+      expect(insideSegARun.points.at(-1)!.inner[0]).toBeLessThan(-0.5);
+      for (const run of segARuns) {
+        for (let i = 0; i < run.points.length - 1; i += 1) {
+          const p0 = run.points[i]!;
+          const p1 = run.points[i + 1]!;
+          const mid: [number, number] = [
+            (p0.inner[0] + p1.inner[0] + p0.outer[0] + p1.outer[0]) * 0.25,
+            (p0.inner[1] + p1.inner[1] + p0.outer[1] + p1.outer[1]) * 0.25,
+          ];
+          expect(pointInPolygon(mid, segBPoly)).toBe(false);
+        }
+      }
+    }, 15_000);
+
+    it("matches ramp elevations to the rendered sidewalk and its outer edge", () => {
+      // 3. Interior crossing produces ramps on BOTH approach (endRampMetres) and departure (startRampMetres)
+      const interiorCrossPlan = planRaisedSidewalks(
+        mkWorld([
+          mkRoad("trunk", [
+            [-20, 0],
+            [20, 0],
+          ]),
+          mkRoad(
+            "cross",
+            [
+              [0, -15],
+              [0, 15],
+            ],
+            { roadClass: "secondary", carriagewayWidth: 8 },
+          ),
+        ]),
+      );
+      for (const side of [-1, 1] as const) {
+        const trunkRuns = interiorCrossPlan.runs
+          .filter((r) => r.roadId === "trunk" && r.side === side)
+          .sort((a, b) => a.points[0]!.inner[0] - b.points[0]!.inner[0]);
+        expect(trunkRuns).toHaveLength(2);
+        expect(trunkRuns[0]!.endRampMetres).toBeGreaterThan(0);
+        expect(trunkRuns[1]!.startRampMetres).toBeGreaterThan(0);
+        expect(trunkRuns[0]!.points.at(-1)!.inner[0]).toBeLessThanOrEqual(-4);
+        expect(trunkRuns[0]!.points.at(-1)!.inner[0]).toBeCloseTo(-4, 2);
+        expect(trunkRuns[1]!.points[0]!.inner[0]).toBeGreaterThanOrEqual(4);
+        expect(trunkRuns[1]!.points[0]!.inner[0]).toBeCloseTo(4, 2);
+      }
+      const bareTrunkCrossPlan = planRaisedSidewalks(
+        mkWorld([
+          mkRoad(
+            "trunk",
+            [
+              [-20, 0],
+              [20, 0],
+            ],
+            { sidewalkWidths: [0, 0] },
+          ),
+          mkRoad(
+            "cross",
+            [
+              [0, -15],
+              [0, 15],
+            ],
+            { roadClass: "secondary", carriagewayWidth: 8 },
+          ),
+        ]),
+      );
+      for (const crossSide of [-1, 1] as const) {
+        const crossRuns = bareTrunkCrossPlan.runs
+          .filter((r) => r.roadId === "cross" && r.side === crossSide)
+          .sort((a, b) => a.points[0]!.inner[1] - b.points[0]!.inner[1]);
+        expect(crossRuns).toHaveLength(2);
+        expect(crossRuns[0]!.endRampMetres).toBeGreaterThan(0);
+        expect(crossRuns[1]!.startRampMetres).toBeGreaterThan(0);
+        expect(crossRuns[0]!.points.at(-1)!.inner[1]).toBeLessThanOrEqual(-5);
+        expect(crossRuns[0]!.points.at(-1)!.inner[1]).toBeCloseTo(-5, 2);
+        expect(crossRuns[1]!.points[0]!.inner[1]).toBeGreaterThanOrEqual(5);
+        expect(crossRuns[1]!.points[0]!.inner[1]).toBeCloseTo(5, 2);
+      }
+
+      // 4. Barycentric ramp height matches rendered triangles across skewed ramp width + strict exterior/outer behavior
+      const bentCrossRoad = mkRoad(
+        "bent-cross",
+        [
+          [-10, -12],
+          [-10, 12],
+        ],
+        { roadClass: "alley", carriagewayWidth: 6 },
+      );
+      const bentWorld = mkWorld([
+        mkRoad("bent-road", [
+          [-10, 0],
+          [0, 0],
+          [8, 6],
+        ]),
+        bentCrossRoad,
+      ]);
+      const bentPlan = planRaisedSidewalks(bentWorld);
+      const bentIndex = createRaisedSidewalkElevationIndex(bentPlan);
+      const rampedRun = bentPlan.runs.find(
+        (r) => r.roadId === "bent-road" && r.startRampMetres > 0,
+      );
+      expect(rampedRun).toBeDefined();
+      const p0 = rampedRun!.points[0]!;
+      const p1 = rampedRun!.points[1]!;
+      expect(
+        sampleRaisedSidewalkElevation(
+          bentIndex,
+          (p0.curb[0] + p1.outer[0]) * 0.5,
+          (p0.curb[1] + p1.outer[1]) * 0.5,
+        ),
+      ).toBeCloseTo((p0.topY + p1.topY) * 0.5, 4);
+      expect(
+        sampleRaisedSidewalkElevation(
+          bentIndex,
+          (p0.curb[0] + p1.curb[0] + p1.outer[0]) / 3,
+          (p0.curb[1] + p1.curb[1] + p1.outer[1]) / 3,
+        ),
+      ).toBeCloseTo((p0.topY + 2 * p1.topY) / 3, 4);
+      expect(
+        sampleRaisedSidewalkElevation(
+          bentIndex,
+          (p0.curb[0] + p1.outer[0] + p0.outer[0]) / 3,
+          (p0.curb[1] + p1.outer[1] + p0.outer[1]) / 3,
+        ),
+      ).toBeCloseTo((2 * p0.topY + p1.topY) / 3, 4);
+      expect(sampleRaisedSidewalkElevation(bentIndex, p0.curb[0], p0.curb[1])).toBeCloseTo(
+        roadSurfaceRenderElevation(bentCrossRoad) + 0.002,
+        4,
+      );
+      const dx = p1.inner[0] - p0.inner[0];
+      const dz = p1.inner[1] - p0.inner[1];
+      const dLen = Math.hypot(dx, dz);
+      const pastToeX = p0.curb[0] - (dx / dLen) * 0.2;
+      const pastToeZ = p0.curb[1] - (dz / dLen) * 0.2;
+      expect(sampleRaisedSidewalkElevation(bentIndex, pastToeX, pastToeZ)).toBeNull();
+      // 5 cm vs 15 cm outside outer deck edge on an isolated road free of intersecting sidewalks
+      const isoPlan = planRaisedSidewalks(
+        mkWorld([
+          mkRoad("iso-road", [
+            [-20, 0],
+            [20, 0],
+          ]),
+        ]),
+      );
+      const isoIndex = createRaisedSidewalkElevationIndex(isoPlan);
+      const isoRun = isoPlan.runs[0]!;
+      const deckIdx = Math.min(2, isoRun.points.length - 1);
+      const dA = isoRun.points[deckIdx - 1]!;
+      const dB = isoRun.points[deckIdx]!;
+      const outMidX = (dA.outer[0] + dB.outer[0]) * 0.5;
+      const outMidZ = (dA.outer[1] + dB.outer[1]) * 0.5;
+      const inMidX = (dA.inner[0] + dB.inner[0]) * 0.5;
+      const inMidZ = (dA.inner[1] + dB.inner[1]) * 0.5;
+      const ox = outMidX - inMidX;
+      const oz = outMidZ - inMidZ;
+      const oLen = Math.hypot(ox, oz);
+      expect(
+        sampleRaisedSidewalkElevation(
+          isoIndex,
+          outMidX + (ox / oLen) * 0.05,
+          outMidZ + (oz / oLen) * 0.05,
+        ),
+      ).toBeNull();
+      expect(
+        sampleRaisedSidewalkElevation(
+          isoIndex,
+          outMidX - (ox / oLen) * 0.05,
+          outMidZ - (oz / oLen) * 0.05,
+        ),
+      ).toBeCloseTo(isoRun.deckTopY, 4);
+      expect(
+        sampleRaisedSidewalkElevation(
+          isoIndex,
+          outMidX + (ox / oLen) * 0.15,
+          outMidZ + (oz / oLen) * 0.15,
+        ),
+      ).toBeNull();
+
+      // 4b. Skewed ramp BufferGeometry stores exact per-triangle geometric normals
+      const bentMat = new THREE.MeshStandardMaterial();
+      const bentBundle = buildWorldMeshes(bentWorld, () => bentMat);
+      const bentMesh = bentBundle.layers.roads.getObjectByName(
+        "raised-sidewalks:mesh",
+      ) as THREE.Mesh;
+      const bentPos = bentMesh.geometry.getAttribute("position");
+      const bentNorm = bentMesh.geometry.getAttribute("normal");
+      expect(bentPos.count).toBeGreaterThan(0);
+      for (let i = 0; i < bentPos.count; i += 3) {
+        const ax = bentPos.getX(i);
+        const ay = bentPos.getY(i);
+        const az = bentPos.getZ(i);
+        const bx = bentPos.getX(i + 1);
+        const by = bentPos.getY(i + 1);
+        const bz = bentPos.getZ(i + 1);
+        const cx = bentPos.getX(i + 2);
+        const cy = bentPos.getY(i + 2);
+        const cz = bentPos.getZ(i + 2);
+        const e1x = bx - ax;
+        const e1y = by - ay;
+        const e1z = bz - az;
+        const e2x = cx - ax;
+        const e2y = cy - ay;
+        const e2z = cz - az;
+        const fx = e1y * e2z - e1z * e2y;
+        const fy = e1z * e2x - e1x * e2z;
+        const fz = e1x * e2y - e1y * e2x;
+        const flen = Math.hypot(fx, fy, fz);
+        if (flen <= 1e-8) continue;
+        for (let v = 0; v < 3; v += 1) {
+          const dot =
+            (fx * bentNorm.getX(i + v) + fy * bentNorm.getY(i + v) + fz * bentNorm.getZ(i + v)) /
+            flen;
+          expect(dot).toBeGreaterThan(0.9999);
+        }
+      }
+      bentBundle.dispose();
+      bentMat.dispose();
+    }, 15_000);
+
+    it("covers crossing corners once and matches the sampled surface", () => {
+      // 4c. Crossing sidewalks never overlap at shared corners like (6.5, 6.5)
+      const crossMat = new THREE.MeshStandardMaterial();
+      const crossWorld = mkWorld([
         mkRoad(
-          "res-pinched",
+          "cross-ew",
+          [
+            [-15, 0],
+            [15, 0],
+          ],
+          { sidewalkWidths: [2, 2] },
+        ),
+        mkRoad(
+          "cross-ns",
+          [
+            [0, -15],
+            [0, 15],
+          ],
+          { sidewalkWidths: [2, 2] },
+        ),
+      ]);
+      const crossPlan = planRaisedSidewalks(crossWorld);
+      expect(crossPlan.runs.some((r) => r.roadId === "cross-ew")).toBe(true);
+      expect(crossPlan.runs.some((r) => r.roadId === "cross-ns")).toBe(true);
+      for (const roadId of ["cross-ew", "cross-ns"] as const) {
+        const axisIdx = roadId === "cross-ew" ? 0 : 1;
+        for (const side of [-1, 1] as const) {
+          const sideRuns = crossPlan.runs
+            .filter((r) => r.roadId === roadId && r.side === side)
+            .sort((a, b) => a.points[0]!.inner[axisIdx] - b.points[0]!.inner[axisIdx]);
+          expect(sideRuns.length).toBeGreaterThanOrEqual(2);
+          if (roadId === "cross-ew") {
+            expect(sideRuns[0]!.endRampMetres).toBeGreaterThan(0);
+            expect(sideRuns[sideRuns.length - 1]!.startRampMetres).toBeGreaterThan(0);
+          } else {
+            expect(sideRuns[0]!.endRampMetres).toBeGreaterThan(0);
+            expect(sideRuns[0]!.points.at(-1)!.seamProfile).toBeDefined();
+            expect(sideRuns[sideRuns.length - 1]!.startRampMetres).toBeGreaterThan(0);
+            expect(sideRuns[sideRuns.length - 1]!.points[0]!.seamProfile).toBeDefined();
+          }
+        }
+      }
+      const crossBundle = buildWorldMeshes(crossWorld, () => crossMat);
+      const crossMesh = crossBundle.layers.roads.getObjectByName(
+        "raised-sidewalks:source",
+      ) as THREE.Mesh;
+      const crossPos = crossMesh.geometry.getAttribute("position");
+      const crossNorm = crossMesh.geometry.getAttribute("normal");
+      const topTris: Array<{
+        a: [number, number];
+        ay: number;
+        b: [number, number];
+        by: number;
+        c: [number, number];
+        cy: number;
+        cenZ: number;
+        poly: { type: "Polygon"; coordinates: [number, number][][] };
+        bounds: ReturnType<typeof surfaceBounds>;
+      }> = [];
+      let cornerCoverageCount = 0;
+      for (let i = 0; i < crossPos.count; i += 3) {
+        if (crossNorm.getY(i) <= 0.5) continue;
+        const a: [number, number] = [crossPos.getX(i), crossPos.getZ(i)];
+        const b: [number, number] = [crossPos.getX(i + 1), crossPos.getZ(i + 1)];
+        const c: [number, number] = [crossPos.getX(i + 2), crossPos.getZ(i + 2)];
+        const ay = crossPos.getY(i);
+        const by = crossPos.getY(i + 1);
+        const cy = crossPos.getY(i + 2);
+        const poly = { type: "Polygon" as const, coordinates: [[a, b, c, a]] };
+        if (pointInPolygon([6.5, 6.5], poly)) cornerCoverageCount += 1;
+        topTris.push({
+          a,
+          ay,
+          b,
+          by,
+          c,
+          cy,
+          cenZ: (a[1] + b[1] + c[1]) / 3,
+          poly,
+          bounds: surfaceBounds(poly),
+        });
+      }
+      const sampleTriY = (
+        px: number,
+        pz: number,
+        pred: (tri: (typeof topTris)[number]) => boolean,
+      ): number | null => {
+        for (const t of topTris) {
+          if (!pred(t)) continue;
+          const v0x = t.b[0] - t.a[0];
+          const v0z = t.b[1] - t.a[1];
+          const v1x = t.c[0] - t.a[0];
+          const v1z = t.c[1] - t.a[1];
+          const denom = v0x * v1z - v1x * v0z;
+          if (Math.abs(denom) <= 1e-9) continue;
+          const v2x = px - t.a[0];
+          const v2z = pz - t.a[1];
+          const u = (v2x * v1z - v1x * v2z) / denom;
+          const v = (v0x * v2z - v2x * v0z) / denom;
+          const w = 1 - u - v;
+          if (u >= -1e-6 && v >= -1e-6 && w >= -1e-6) {
+            return w * t.ay + u * t.by + v * t.cy;
+          }
+        }
+        return null;
+      };
+      for (const zSign of [-1, 1] as const) {
+        for (const xAbs of [5.05, 5.18, 5.3, 5.6, 6.2, 6.95]) {
+          for (const xSign of [-1, 1] as const) {
+            const sx = xSign * xAbs;
+            const yEw = sampleTriY(sx, zSign * 6.995, (t) => Math.abs(t.cenZ) < 7);
+            const yNs = sampleTriY(sx, zSign * 7.005, (t) => Math.abs(t.cenZ) > 7);
+            expect(yEw).not.toBeNull();
+            expect(yNs).not.toBeNull();
+            expect(Math.abs(yEw! - yNs!)).toBeLessThan(0.002);
+          }
+        }
+      }
+      expect(cornerCoverageCount).toBeLessThanOrEqual(1);
+      for (let i = 0; i < topTris.length; i += 1) {
+        for (let j = i + 1; j < topTris.length; j += 1) {
+          const a = topTris[i]!;
+          const b = topTris[j]!;
+          if (
+            a.bounds.maxX <= b.bounds.minX ||
+            b.bounds.maxX <= a.bounds.minX ||
+            a.bounds.maxZ <= b.bounds.minZ ||
+            b.bounds.maxZ <= a.bounds.minZ
+          ) {
+            continue;
+          }
+          expect(polygonsHaveAreaOverlap(a.poly, b.poly)).toBe(false);
+        }
+      }
+      crossBundle.dispose();
+      crossMat.dispose();
+    }, 15_000);
+
+    it("keeps residential and narrow-road walkers on the rendered sidewalk", () => {
+      // 4d. Simulated walkers on residential roads stay strictly on the rendered sidewalk deck
+      const resWorld = mkWorld([
+        mkRoad(
+          "res-walk",
           [
             [-60, 0],
             [60, 0],
           ],
           { roadClass: "residential", carriagewayWidth: 8 },
         ),
-      ],
-      pinchedBuildings,
-    );
-    const pinchedPlan = planRaisedSidewalks(pinchedWorld);
-    const pinchedSideRuns = pinchedPlan.runs.filter(
-      (r) => r.roadId === "res-pinched" && r.side === 1,
-    );
-    expect(pinchedSideRuns.length).toBeGreaterThan(0);
-    expect(pinchedSideRuns.every((r) => r.width === 0.8)).toBe(true);
-    const pinchedIndex = createRaisedSidewalkElevationIndex(pinchedPlan);
-    const pinchedSim = createLifeSimulation(pinchedWorld, 23, {
-      motorbikeToCarRatio: 1,
-      pedestriansPer100m: 8,
-    });
-    for (let step = 0; step < 90; step += 1) {
-      pinchedSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
-    }
-    const pinchedSideWalkers = pinchedSim.agents.filter(
-      (a) =>
-        a.active && a.kind === "pedestrian" && a.junction === -1 && Math.abs(a.x) < 40 && a.z > 0,
-    );
-    expect(pinchedSideWalkers.length).toBeGreaterThan(0);
-    for (const w of pinchedSideWalkers) {
-      const sampled = sampleRaisedSidewalkElevation(pinchedIndex, w.x, w.z);
-      expect(sampled).not.toBeNull();
-      expect(w.y).toBeCloseTo(sampled!, 4);
-    }
-    pinchedSim.dispose();
-
-    // 4f. Partial-sidewalk mid-block encroachment gap stays connected while dropping cleanly to ground height
-    const gapBuildingPoly = {
-      type: "Polygon" as const,
-      coordinates: [
-        [
-          [-10, 5.2] as [number, number],
-          [10, 5.2] as [number, number],
-          [10, 9.0] as [number, number],
-          [-10, 9.0] as [number, number],
-          [-10, 5.2] as [number, number],
-        ],
-      ],
-    };
-    const gapBuilding: Building = {
-      localId: "gap-clip-building",
-      geometry: gapBuildingPoly,
-      footprintKind: "footprint",
-      wallHeight: 6,
-      roofType: "flat",
-      provenance: syntheticProvenance,
-    };
-    const gapRoad = mkRoad(
-      "gap-road",
-      [
-        [-60, 0],
-        [60, 0],
-      ],
-      { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
-    );
-    const gapWorld = mkWorld([gapRoad], [gapBuilding]);
-    const gapPlan = planRaisedSidewalks(gapWorld);
-    const gapNorthRuns = gapPlan.runs.filter((r) => r.roadId === "gap-road" && r.side === 1);
-    expect(gapNorthRuns.length).toBeGreaterThanOrEqual(2);
-    const gapDeckTopY = gapNorthRuns[0]!.deckTopY;
-    const gapIndex = createRaisedSidewalkElevationIndex(gapPlan);
-    expect(sampleRaisedSidewalkElevation(gapIndex, 0, 4.75)).toBeNull();
-
-    const gapGroundY = WORLD_GROUND_SURFACE_Y + 0.004;
-    const gapSim = createLifeSimulation(gapWorld, 29, {
-      motorbikeToCarRatio: 1,
-      pedestriansPer100m: 14,
-    });
-    let onDeckSamples = 0;
-    let inGapSamples = 0;
-    for (let step = 0; step < 2400; step += 1) {
-      gapSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
-      for (const w of gapSim.agents) {
-        if (!w.active || w.kind !== "pedestrian" || w.junction !== -1 || w.z <= 0) continue;
-        assert.equal(pointInPolygon([w.x, w.z], gapBuildingPoly), false);
-        const sampled = sampleRaisedSidewalkElevation(gapIndex, w.x, w.z);
-        if (Math.abs(w.x) > 15 && Math.abs(w.x) < 45) {
-          assert.notEqual(sampled, null);
-          assert.ok(
-            Math.abs(w.y - sampled!) < 10 ** -4 / 2,
-            "Walker height differs from the sampled deck",
-          );
-          onDeckSamples += 1;
-        } else if (Math.abs(w.x) < 6) {
-          assert.equal(sampled, null);
-          assert.ok(
-            Math.abs(w.y - gapGroundY) < 10 ** -4 / 2,
-            "Walker height differs from the sampled deck",
-          );
-          assert.ok(w.y < gapDeckTopY - 0.05);
-          inGapSamples += 1;
-        }
+      ]);
+      const resPlan = planRaisedSidewalks(resWorld);
+      const resIndex = createRaisedSidewalkElevationIndex(resPlan);
+      const resSim = createLifeSimulation(resWorld, 19, {
+        motorbikeToCarRatio: 1,
+        pedestriansPer100m: 8,
+      });
+      for (let step = 0; step < 90; step += 1) {
+        resSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
       }
-    }
-    expect(onDeckSamples).toBeGreaterThan(0);
-    expect(inGapSamples).toBeGreaterThan(0);
-    gapSim.dispose();
-
-    // Elevated counterpart: an elevated road with a clipped sidewalk gap must not float walkers across unsupported air outside the carriageway
-    const elevGapRoad = mkRoad(
-      "elev-gap-road",
-      [
-        [-60, 0],
-        [60, 0],
-      ],
-      {
-        carriagewayWidth: 8,
-        sidewalkWidths: [1.5, 1.5],
-        structure: "surface",
-        elevationLayer: 1,
-        baseElevation: 10,
-      },
-    );
-    const elevGapBuilding: Building = {
-      localId: "elev-gap-clip-building",
-      geometry: gapBuildingPoly,
-      footprintKind: "footprint",
-      wallHeight: 15,
-      roofType: "flat",
-      provenance: syntheticProvenance,
-    };
-    const elevGapWorld = mkWorld([elevGapRoad], [elevGapBuilding]);
-    const elevGapPlan = planRaisedSidewalks(elevGapWorld);
-    const elevNorthRuns = elevGapPlan.runs.filter(
-      (r) => r.roadId === "elev-gap-road" && r.side === 1,
-    );
-    const elevSouthRuns = elevGapPlan.runs.filter(
-      (r) => r.roadId === "elev-gap-road" && r.side === -1,
-    );
-    expect(elevNorthRuns.length).toBeGreaterThanOrEqual(2);
-    expect(elevSouthRuns).toHaveLength(1);
-    const elevGapIndex = createRaisedSidewalkElevationIndex(elevGapPlan);
-    const elevGapRoadY = roadSurfaceRenderElevation(elevGapRoad);
-    expect(sampleRaisedSidewalkElevation(elevGapIndex, 0, 4.75, elevGapRoadY, 1)).toBeNull();
-
-    const elevGapSim = createLifeSimulation(elevGapWorld, 31, {
-      motorbikeToCarRatio: 1,
-      pedestriansPer100m: 14,
-    });
-    let elevNorthWalkers = 0;
-    let elevSouthOnDeckSamples = 0;
-    for (let step = 0; step < 2400; step += 1) {
-      elevGapSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
-      for (const w of elevGapSim.agents) {
-        if (!w.active || w.kind !== "pedestrian" || w.junction !== -1) continue;
-        if (w.z > 0) {
-          elevNorthWalkers += 1;
-        } else {
-          const sampled = sampleRaisedSidewalkElevation(elevGapIndex, w.x, w.z, elevGapRoadY, 1);
-          assert.notEqual(sampled, null);
-          assert.ok(
-            Math.abs(w.y - elevSouthRuns[0]!.deckTopY) < 10 ** -4 / 2,
-            "Walker height differs from the sampled deck",
-          );
-          elevSouthOnDeckSamples += 1;
-        }
-      }
-    }
-    expect(elevNorthWalkers).toBe(0);
-    expect(elevSouthOnDeckSamples).toBeGreaterThan(0);
-    elevGapSim.dispose();
-
-    // 4g. Vertical deck filtering keeps ground-road walkers below an elevated surface overpass at ground height
-    const groundRoad = mkRoad(
-      "elev-ground",
-      [
-        [-60, 0],
-        [60, 0],
-      ],
-      { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5], elevationLayer: 0 },
-    );
-    const upperSurfaceRoad = mkRoad(
-      "elev-upper-surface",
-      [
-        [-20, 9.5],
-        [20, 9.5],
-      ],
-      {
-        carriagewayWidth: 8,
-        sidewalkWidths: [1.5, 1.5],
-        structure: "surface",
-        elevationLayer: 1,
-        baseElevation: 5.2,
-      },
-    );
-    const layeredWorld = mkWorld([groundRoad, upperSurfaceRoad]);
-    const layeredPlan = planRaisedSidewalks(layeredWorld);
-    const layeredIndex = createRaisedSidewalkElevationIndex(layeredPlan);
-    const groundRoadY = roadSurfaceRenderElevation(groundRoad);
-    const upperRoadY = roadSurfaceRenderElevation(upperSurfaceRoad);
-    expect(sampleRaisedSidewalkElevation(layeredIndex, 0, 4.75)).toBeCloseTo(
-      upperRoadY + SIDEWALK_RISE_METRES,
-      3,
-    );
-    expect(sampleRaisedSidewalkElevation(layeredIndex, 0, 4.75, groundRoadY)).toBeCloseTo(
-      groundRoadY + SIDEWALK_RISE_METRES,
-      3,
-    );
-    expect(sampleRaisedSidewalkElevation(layeredIndex, 0, 4.75, upperRoadY)).toBeCloseTo(
-      upperRoadY + SIDEWALK_RISE_METRES,
-      3,
-    );
-
-    const layeredSim = createLifeSimulation(layeredWorld, 37, {
-      motorbikeToCarRatio: 1,
-      pedestriansPer100m: 14,
-    });
-    const groundEdgeIds = new Set(
-      layeredSim.graph.edges.filter((e) => e.roadId === "elev-ground").map((e) => e.id),
-    );
-    let groundUnderUpperSamples = 0;
-    for (let step = 0; step < 2400; step += 1) {
-      layeredSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
-      for (const w of layeredSim.agents) {
-        if (
-          !w.active ||
-          w.kind !== "pedestrian" ||
-          w.junction !== -1 ||
-          !groundEdgeIds.has(w.edge) ||
-          w.z <= 0
-        ) {
-          continue;
-        }
-        if (Math.abs(w.x) < 15) {
-          assert.ok(w.y < 0.5);
-          assert.ok(
-            Math.abs(w.y - (groundRoadY + SIDEWALK_RISE_METRES)) < 10 ** -3 / 2,
-            "Walker height differs from the sampled deck",
-          );
-          groundUnderUpperSamples += 1;
-        }
-      }
-    }
-    expect(groundUnderUpperSamples).toBeGreaterThan(0);
-    layeredSim.dispose();
-
-    // Coincident 0.4 m sidewalks suppress overlap; touching edges retain layer-aware sampling
-    const closeGroundRoad = mkRoad(
-      "close-ground",
-      [
-        [-60, 0],
-        [60, 0],
-      ],
-      { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5], elevationLayer: 0, baseElevation: 0.02 },
-    );
-    const closeOverlapUpperRoad = mkRoad(
-      "close-overlap-upper",
-      [
-        [-60, 9.5],
-        [60, 9.5],
-      ],
-      {
-        carriagewayWidth: 8,
-        sidewalkWidths: [1.5, 1.5],
-        structure: "surface",
-        elevationLayer: 1,
-        baseElevation: 0.42,
-      },
-    );
-    const closeOverlapPlan = planRaisedSidewalks(mkWorld([closeGroundRoad, closeOverlapUpperRoad]));
-    expect(
-      closeOverlapPlan.runs.filter(
-        (r) => r.roadId === "close-ground" && r.side === 1 && r.elevationLayer === 0,
-      ),
-    ).toHaveLength(1);
-    expect(
-      closeOverlapPlan.runs.filter(
-        (r) => r.roadId === "close-overlap-upper" && r.side === -1 && r.elevationLayer === 1,
-      ),
-    ).toHaveLength(0);
-    const closeUpperRoad = mkRoad(
-      "close-upper",
-      [
-        [-60, 11],
-        [60, 11],
-      ],
-      {
-        carriagewayWidth: 8,
-        sidewalkWidths: [1.5, 1.5],
-        structure: "surface",
-        elevationLayer: 1,
-        baseElevation: 0.42,
-      },
-    );
-    const closeUpperCrossing = mkRoad(
-      "close-upper-cross",
-      [
-        [0, -10],
-        [0, 20],
-      ],
-      {
-        carriagewayWidth: 6,
-        sidewalkWidths: [0, 0],
-        structure: "surface",
-        elevationLayer: 1,
-        baseElevation: 0.42,
-      },
-    );
-    const closeWorld = mkWorld([closeGroundRoad, closeUpperRoad]);
-    const closePlan = planRaisedSidewalks(closeWorld);
-    const closeGroundNorth = closePlan.runs.filter(
-      (r) => r.roadId === "close-ground" && r.side === 1 && r.elevationLayer === 0,
-    );
-    const closeUpperSouth = closePlan.runs.filter(
-      (r) => r.roadId === "close-upper" && r.side === -1 && r.elevationLayer === 1,
-    );
-    expect(closeGroundNorth).toHaveLength(1);
-    expect(closeUpperSouth).toHaveLength(1);
-    expect(closeGroundNorth[0]!.bounds.minX).toBeLessThanOrEqual(-59);
-    expect(closeGroundNorth[0]!.bounds.maxX).toBeGreaterThanOrEqual(59);
-    expect(closeUpperSouth[0]!.bounds.minX).toBeLessThanOrEqual(-19);
-    expect(closeUpperSouth[0]!.bounds.maxX).toBeGreaterThanOrEqual(19);
-
-    const closeIndex = createRaisedSidewalkElevationIndex(closePlan);
-    expect(sampleRaisedSidewalkElevation(closeIndex, 0, 5.5)).toBeCloseTo(
-      0.42 + SIDEWALK_RISE_METRES,
-      3,
-    );
-    expect(sampleRaisedSidewalkElevation(closeIndex, 0, 5.5, 0.02)).toBeCloseTo(
-      0.02 + SIDEWALK_RISE_METRES,
-      3,
-    );
-    expect(sampleRaisedSidewalkElevation(closeIndex, 0, 5.5, undefined, 0)).toBeCloseTo(
-      0.02 + SIDEWALK_RISE_METRES,
-      3,
-    );
-    expect(sampleRaisedSidewalkElevation(closeIndex, 0, 5.5, 0.02, 0)).toBeCloseTo(
-      0.02 + SIDEWALK_RISE_METRES,
-      3,
-    );
-    expect(sampleRaisedSidewalkElevation(closeIndex, 0, 5.5, 0.42, 1)).toBeCloseTo(
-      0.42 + SIDEWALK_RISE_METRES,
-      3,
-    );
-
-    const closeSurfaceIndex = createRoadSurfaceIndex(
-      mkWorld([closeGroundRoad, closeUpperCrossing]),
-    );
-    expect(sampleRoadSurfaceElevation(closeSurfaceIndex, 0, 0)).toBeCloseTo(0.42, 3);
-    expect(sampleRoadSurfaceElevation(closeSurfaceIndex, 0, 0, 0.02)).toBeCloseTo(0.02, 3);
-    expect(sampleRoadSurfaceElevation(closeSurfaceIndex, 0, 0, 0.02, 0)).toBeCloseTo(0.02, 3);
-    expect(sampleRoadSurfaceElevation(closeSurfaceIndex, 0, 0, 0.42, 1)).toBeCloseTo(0.42, 3);
-
-    const closeSim = createLifeSimulation(closeWorld, 41, {
-      motorbikeToCarRatio: 1,
-      pedestriansPer100m: 14,
-    });
-    const closeGroundEdges = new Set(
-      closeSim.graph.edges.filter((e) => e.roadId === "close-ground").map((e) => e.id),
-    );
-    const closeUpperEdges = new Set(
-      closeSim.graph.edges.filter((e) => e.roadId === "close-upper").map((e) => e.id),
-    );
-    let closeGroundSamples = 0;
-    let closeUpperSamples = 0;
-    for (let step = 0; step < 2400; step += 1) {
-      closeSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
-      for (const w of closeSim.agents) {
-        if (!w.active || w.kind !== "pedestrian" || w.junction !== -1 || Math.abs(w.x) >= 15) {
-          continue;
-        }
-        if (closeGroundEdges.has(w.edge) && w.z > 0) {
-          assert.ok(
-            Math.abs(w.y - (0.02 + SIDEWALK_RISE_METRES)) < 10 ** -3 / 2,
-            "Walker height differs from the sampled deck",
-          );
-          closeGroundSamples += 1;
-        } else if (closeUpperEdges.has(w.edge) && w.z < 11) {
-          assert.ok(
-            Math.abs(w.y - (0.42 + SIDEWALK_RISE_METRES)) < 10 ** -3 / 2,
-            "Walker height differs from the sampled deck",
-          );
-          closeUpperSamples += 1;
-        }
-      }
-    }
-    expect(closeGroundSamples).toBeGreaterThan(0);
-    expect(closeUpperSamples).toBeGreaterThan(0);
-    closeSim.dispose();
-
-    // Low bridge crossing (baseElevation 0.10) clips surface sidewalks against both bridge carriageway and explicit bridge sidewalks; high bridge leaves them unbroken
-    const lowBridgeSurfRoad = mkRoad(
-      "bridge-clip-surf",
-      [
-        [-30, 0],
-        [30, 0],
-      ],
-      { carriagewayWidth: 6, sidewalkWidths: [1.5, 1.5], elevationLayer: 0, baseElevation: 0.02 },
-    );
-    const lowBridgeCross = mkRoad(
-      "low-bridge-cross",
-      [
-        [0, -20],
-        [0, 20],
-      ],
-      {
-        carriagewayWidth: 6,
-        sidewalkWidths: [1.2, 1.2],
-        structure: "bridge",
-        elevationLayer: 1,
-        baseElevation: 0.1,
-      },
-    );
-    const lowBridgePlan = planRaisedSidewalks(mkWorld([lowBridgeSurfRoad, lowBridgeCross]));
-    expect(lowBridgePlan.runs.every((r) => r.roadId === "bridge-clip-surf")).toBe(true);
-    for (const side of [1, -1] as const) {
-      expect(
-        lowBridgePlan.runs.filter((r) => r.roadId === "bridge-clip-surf" && r.side === side).length,
-      ).toBeGreaterThanOrEqual(2);
-    }
-    const bridgeFootprintPolys = [
-      [
-        [-4.2, -20] as [number, number],
-        [-3, -20] as [number, number],
-        [-3, 20] as [number, number],
-        [-4.2, 20] as [number, number],
-        [-4.2, -20] as [number, number],
-      ],
-      [
-        [-3, -20] as [number, number],
-        [3, -20] as [number, number],
-        [3, 20] as [number, number],
-        [-3, 20] as [number, number],
-        [-3, -20] as [number, number],
-      ],
-      [
-        [3, -20] as [number, number],
-        [4.2, -20] as [number, number],
-        [4.2, 20] as [number, number],
-        [3, 20] as [number, number],
-        [3, -20] as [number, number],
-      ],
-    ].map((ring) => ({ type: "Polygon" as const, coordinates: [ring] }));
-    for (const run of lowBridgePlan.runs) {
-      for (let i = 0; i < run.points.length - 1; i += 1) {
-        const a = run.points[i]!;
-        const b = run.points[i + 1]!;
-        const q = {
-          type: "Polygon" as const,
-          coordinates: [
-            [
-              [a.inner[0], a.inner[1]],
-              [b.inner[0], b.inner[1]],
-              [b.outer[0], b.outer[1]],
-              [a.outer[0], a.outer[1]],
-              [a.inner[0], a.inner[1]],
-            ],
-          ] as [number, number][][],
-        };
-        for (const bp of bridgeFootprintPolys) {
-          expect(polygonsHaveAreaOverlap(q, bp)).toBe(false);
-        }
-      }
-    }
-
-    const highBridgeCross = { ...lowBridgeCross, localId: "high-bridge-cross", baseElevation: 4.5 };
-    const highBridgePlan = planRaisedSidewalks(mkWorld([lowBridgeSurfRoad, highBridgeCross]));
-    for (const side of [1, -1] as const) {
-      const unbrokenRuns = highBridgePlan.runs.filter(
-        (r) => r.roadId === "bridge-clip-surf" && r.side === side,
+      const activeWalkers = resSim.agents.filter(
+        (a) => a.active && a.kind === "pedestrian" && a.junction === -1 && Math.abs(a.x) < 40,
       );
-      expect(unbrokenRuns).toHaveLength(1);
-      expect(unbrokenRuns[0]!.bounds.minX).toBeLessThanOrEqual(-29);
-      expect(unbrokenRuns[0]!.bounds.maxX).toBeGreaterThanOrEqual(29);
-    }
+      expect(activeWalkers.length).toBeGreaterThan(0);
+      for (const w of activeWalkers) {
+        const sampled = sampleRaisedSidewalkElevation(resIndex, w.x, w.z);
+        expect(sampled).not.toBeNull();
+        expect(w.y).toBeCloseTo(sampled!, 4);
+      }
+      resSim.dispose();
 
-    // Elevated surface road keeps sidewalks above a low building below deck, clips against a tall intersecting building, and ground road keeps sidewalks under an elevated part
-    const elevSwRoad = mkRoad(
-      "elev-sw-vertical-clear",
-      [
-        [-30, 0],
-        [30, 0],
-      ],
-      {
-        carriagewayWidth: 8,
-        sidewalkWidths: [1.5, 1.5],
-        structure: "surface",
-        elevationLayer: 1,
-        baseElevation: 10,
-      },
-    );
-    const obstacleRect = {
-      type: "Polygon" as const,
-      coordinates: [
-        [
-          [-6, 4.2] as [number, number],
-          [6, 4.2] as [number, number],
-          [6, 8.2] as [number, number],
-          [-6, 8.2] as [number, number],
-          [-6, 4.2] as [number, number],
-        ],
-      ],
-    };
-    const lowBuildingBelow: Building = {
-      localId: "low-below-elev-road",
-      geometry: obstacleRect,
-      footprintKind: "footprint",
-      wallHeight: 3,
-      roofType: "flat",
-      provenance: syntheticProvenance,
-    };
-    const lowBelowPlan = planRaisedSidewalks(mkWorld([elevSwRoad], [lowBuildingBelow]));
-    const lowBelowNorthRuns = lowBelowPlan.runs.filter(
-      (r) => r.roadId === "elev-sw-vertical-clear" && r.side === 1,
-    );
-    expect(lowBelowNorthRuns).toHaveLength(1);
-    expect(lowBelowNorthRuns[0]!.bounds.minX).toBeLessThanOrEqual(-29);
-    expect(lowBelowNorthRuns[0]!.bounds.maxX).toBeGreaterThanOrEqual(29);
-
-    const tallBuildingBlocking: Building = {
-      ...lowBuildingBelow,
-      localId: "tall-blocking-elev-road",
-      wallHeight: 15,
-    };
-    const tallBlockPlan = planRaisedSidewalks(mkWorld([elevSwRoad], [tallBuildingBlocking]));
-    expect(
-      tallBlockPlan.runs.filter((r) => r.roadId === "elev-sw-vertical-clear" && r.side === 1)
-        .length,
-    ).toBeGreaterThanOrEqual(2);
-    expect(
-      sampleRaisedSidewalkElevation(
-        createRaisedSidewalkElevationIndex(tallBlockPlan),
-        0,
-        4.75,
-        roadSurfaceRenderElevation(elevSwRoad),
-        1,
-      ),
-    ).toBeNull();
-
-    const elevatedOverhangBuilding: Building = {
-      localId: "elevated-part-above-ground-sw",
-      geometry: {
-        type: "Polygon",
-        coordinates: [
-          [
-            [-6, 3.2],
-            [6, 3.2],
-            [6, 7.2],
-            [-6, 7.2],
-            [-6, 3.2],
-          ],
-        ],
-      },
-      footprintKind: "footprint",
-      wallHeight: 10,
-      roofType: "flat",
-      provenance: syntheticProvenance,
-      parts: [
+      // 4e. Pinched narrow-tier sidewalk routes walkers onto the actual 0.8 m emitted deck inside buildings
+      const pinchedBuildings: Building[] = [
         {
-          localId: "overhang-span",
+          localId: "pinch-frontage",
           geometry: {
             type: "Polygon",
             coordinates: [
               [
-                [-6, 3.2],
-                [6, 3.2],
-                [6, 7.2],
-                [-6, 7.2],
-                [-6, 3.2],
+                [-65, 5.0],
+                [65, 5.0],
+                [65, 8.5],
+                [-65, 8.5],
+                [-65, 5.0],
               ],
             ],
           },
-          baseElevation: 6,
-          wallHeight: 4,
+          footprintKind: "footprint",
+          wallHeight: 6,
           roofType: "flat",
           provenance: syntheticProvenance,
         },
-      ],
-    };
-    const groundUnderOverhangPlan = planRaisedSidewalks(
-      mkWorld([lowBridgeSurfRoad], [elevatedOverhangBuilding]),
-    );
-    const groundUnderOverhangNorth = groundUnderOverhangPlan.runs.filter(
-      (r) => r.roadId === "bridge-clip-surf" && r.side === 1,
-    );
-    expect(groundUnderOverhangNorth).toHaveLength(1);
-    expect(groundUnderOverhangNorth[0]!.bounds.minX).toBeLessThanOrEqual(-29);
-    expect(groundUnderOverhangNorth[0]!.bounds.maxX).toBeGreaterThanOrEqual(29);
-
-    // Same-layer 0.30 m approach landing on a 0.16 m adjacent sidewalk deck must use the sampled deck height rather than floating at 0.302 m
-    const lowerSidewalkHost = mkRoad(
-      "lower-sw-host",
-      [
-        [-60, 0],
-        [60, 0],
-      ],
-      { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5], elevationLayer: 0, baseElevation: 0.02 },
-    );
-    const higherSameLayerApproach = mkRoad(
-      "higher-same-layer",
-      [
-        [-60, 7.0],
-        [60, 7.0],
-      ],
-      {
-        roadClass: "alley",
-        carriagewayWidth: 2.0,
-        sidewalkWidths: [0, 0],
-        elevationLayer: 0,
-        baseElevation: 0.3,
-      },
-    );
-    const stepDownWorld = mkWorld([lowerSidewalkHost, higherSameLayerApproach]);
-    const stepDownSim = createLifeSimulation(stepDownWorld, 43, {
-      motorbikeToCarRatio: 0,
-      pedestriansPer100m: 16,
-    });
-    const highApproachEdges = new Set(
-      stepDownSim.graph.edges.filter((e) => e.roadId === "higher-same-layer").map((e) => e.id),
-    );
-    let stepDownSamples = 0;
-    for (let step = 0; step < 1200; step += 1) {
-      stepDownSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
-      for (const w of stepDownSim.agents) {
-        if (
-          !w.active ||
-          w.kind !== "pedestrian" ||
-          w.junction !== -1 ||
-          !highApproachEdges.has(w.edge) ||
-          w.z >= 6.0
-        ) {
-          continue;
-        }
-        expect(w.z).toBeGreaterThanOrEqual(4.0);
-        expect(w.z).toBeLessThanOrEqual(5.5);
-        expect(w.y).toBeCloseTo(0.02 + SIDEWALK_RISE_METRES, 3);
-        expect(w.y).toBeLessThan(0.25);
-        stepDownSamples += 1;
-      }
-    }
-    expect(stepDownSamples).toBeGreaterThan(0);
-    stepDownSim.dispose();
-
-    // Routable bridge with explicit 1 m sidewalks places walkers inside the deck strip at bridge sidewalk elevation
-    const walkableBridge = mkRoad(
-      "walkable-bridge",
-      [
-        [-60, 0],
-        [60, 0],
-      ],
-      {
-        carriagewayWidth: 8,
-        sidewalkWidths: [1.0, 1.0],
-        structure: "bridge",
-        elevationLayer: 1,
-        baseElevation: 4.5,
-      },
-    );
-    const bridgeWalkWorld = mkWorld([walkableBridge]);
-    const bridgeWalkSim = createLifeSimulation(bridgeWalkWorld, 53, {
-      motorbikeToCarRatio: 5,
-      pedestriansPer100m: 16,
-    });
-    const expectedBridgeRoadY = roadSurfaceRenderElevation(walkableBridge) + 0.004;
-    const expectedBridgeSwY = roadSurfaceRenderElevation(walkableBridge) + 0.1 + 0.004;
-    let bridgeWalkerSamples = 0;
-    let bridgeVehicleSamples = 0;
-    for (let step = 0; step < 1200; step += 1) {
-      bridgeWalkSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
-      for (const w of bridgeWalkSim.agents) {
-        if (!w.active || w.junction !== -1 || Math.abs(w.x) >= 35) {
-          continue;
-        }
-        if (w.kind === "pedestrian") {
-          expect(Math.abs(w.z)).toBeGreaterThanOrEqual(4.05);
-          expect(Math.abs(w.z)).toBeLessThanOrEqual(4.95);
-          expect(w.y).toBeCloseTo(expectedBridgeSwY, 3);
-          bridgeWalkerSamples += 1;
-        } else if (w.kind !== "vendor") {
-          expect(Math.abs(w.z)).toBeLessThan(4.0);
-          expect(w.y).toBeCloseTo(expectedBridgeRoadY, 3);
-          bridgeVehicleSamples += 1;
-        }
-      }
-    }
-    expect(bridgeWalkerSamples).toBeGreaterThan(0);
-    expect(bridgeVehicleSamples).toBeGreaterThan(0);
-    bridgeWalkSim.dispose();
-
-    // 4h. Exact untrimmed emitted slice validation rejects a 10 mm carriageway intrusion at segment end
-    const eastRoad = mkRoad(
-      "abut-east",
-      [
-        [-20, 0],
-        [0, 0],
-      ],
-      { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
-    );
-    const perpCarrRoad = mkRoad(
-      "abut-perp",
-      [
-        [3.99, -20],
-        [3.99, 20],
-      ],
-      { carriagewayWidth: 8 },
-    );
-    const abutPlan = planRaisedSidewalks(mkWorld([eastRoad, perpCarrRoad]));
-    const perpCarrPoly = {
-      type: "Polygon" as const,
-      coordinates: [
+      ];
+      const pinchedWorld = mkWorld(
         [
-          [-0.01, -20] as [number, number],
-          [7.99, -20] as [number, number],
-          [7.99, 20] as [number, number],
-          [-0.01, 20] as [number, number],
-          [-0.01, -20] as [number, number],
+          mkRoad(
+            "res-pinched",
+            [
+              [-60, 0],
+              [60, 0],
+            ],
+            { roadClass: "residential", carriagewayWidth: 8 },
+          ),
         ],
-      ],
-    };
-    const eastRuns = abutPlan.runs.filter((r) => r.roadId === "abut-east");
-    expect(eastRuns.length).toBeGreaterThan(0);
-    for (const run of eastRuns) {
-      for (let i = 0; i < run.points.length - 1; i += 1) {
-        const a = run.points[i]!;
-        const b = run.points[i + 1]!;
-        const poly = {
-          type: "Polygon" as const,
-          coordinates: [
-            [
-              [a.inner[0], a.inner[1]],
-              [b.inner[0], b.inner[1]],
-              [b.outer[0], b.outer[1]],
-              [a.outer[0], a.outer[1]],
-              [a.inner[0], a.inner[1]],
-            ],
-          ] as [number, number][][],
-        };
-        expect(polygonsHaveAreaOverlap(poly, perpCarrPoly)).toBe(false);
+        pinchedBuildings,
+      );
+      const pinchedPlan = planRaisedSidewalks(pinchedWorld);
+      const pinchedSideRuns = pinchedPlan.runs.filter(
+        (r) => r.roadId === "res-pinched" && r.side === 1,
+      );
+      expect(pinchedSideRuns.length).toBeGreaterThan(0);
+      expect(pinchedSideRuns.every((r) => r.width === 0.8)).toBe(true);
+      const pinchedIndex = createRaisedSidewalkElevationIndex(pinchedPlan);
+      const pinchedSim = createLifeSimulation(pinchedWorld, 23, {
+        motorbikeToCarRatio: 1,
+        pedestriansPer100m: 8,
+      });
+      for (let step = 0; step < 90; step += 1) {
+        pinchedSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
       }
-    }
+      const pinchedSideWalkers = pinchedSim.agents.filter(
+        (a) =>
+          a.active && a.kind === "pedestrian" && a.junction === -1 && Math.abs(a.x) < 40 && a.z > 0,
+      );
+      expect(pinchedSideWalkers.length).toBeGreaterThan(0);
+      for (const w of pinchedSideWalkers) {
+        const sampled = sampleRaisedSidewalkElevation(pinchedIndex, w.x, w.z);
+        expect(sampled).not.toBeNull();
+        expect(w.y).toBeCloseTo(sampled!, 4);
+      }
+      pinchedSim.dispose();
+    }, 15_000);
 
-    // 4i. Hairpin polylines reject overlapping inside sidewalks against return carriageway while 90-deg bends stay valid
-    const hairpinRoad = mkRoad(
-      "hairpin-self-overlap",
-      [
-        [0, 0],
-        [60, 0],
-        [0, 2],
-      ],
-      { roadClass: "secondary", carriagewayWidth: 8 },
-    );
-    const hairpinPlan = planRaisedSidewalks(mkWorld([hairpinRoad]));
-    const hpLeft = offsetPolyline(hairpinRoad.polylineENU, 4);
-    const hpRight = offsetPolyline(hairpinRoad.polylineENU, -4);
-    const hpCarriagewayPolys = [0, 1].map((idx) => ({
-      type: "Polygon" as const,
-      coordinates: [
-        [hpLeft[idx]!, hpLeft[idx + 1]!, hpRight[idx + 1]!, hpRight[idx]!, hpLeft[idx]!],
-      ],
-    }));
-    const hairpinQuads: Array<{ type: "Polygon"; coordinates: [number, number][][] }> = [];
-    for (const run of hairpinPlan.runs) {
-      for (let i = 0; i < run.points.length - 1; i += 1) {
-        const a = run.points[i]!;
-        const b = run.points[i + 1]!;
-        const q = {
-          type: "Polygon" as const,
-          coordinates: [
-            [
-              [a.inner[0], a.inner[1]],
-              [b.inner[0], b.inner[1]],
-              [b.outer[0], b.outer[1]],
-              [a.outer[0], a.outer[1]],
-              [a.inner[0], a.inner[1]],
-            ],
-          ] as [number, number][][],
-        };
-        for (const cw of hpCarriagewayPolys) {
-          expect(polygonsHaveAreaOverlap(q, cw)).toBe(false);
-        }
-        hairpinQuads.push(q);
-      }
-    }
-    expect(hairpinQuads.length).toBeGreaterThan(0);
-    for (let i = 0; i < hairpinQuads.length; i += 1) {
-      for (let j = i + 1; j < hairpinQuads.length; j += 1) {
-        expect(polygonsHaveAreaOverlap(hairpinQuads[i]!, hairpinQuads[j]!)).toBe(false);
-      }
-    }
-    const rightAnglePlan = planRaisedSidewalks(
-      mkWorld([
-        mkRoad(
-          "normal-90-bend",
+    it("handles ground and elevated gaps at mid-block obstructions", () => {
+      // 4f. Partial-sidewalk mid-block encroachment gap stays connected while dropping cleanly to ground height
+      const gapBuildingPoly = {
+        type: "Polygon" as const,
+        coordinates: [
           [
-            [0, 0],
-            [30, 0],
-            [30, 30],
+            [-10, 5.2] as [number, number],
+            [10, 5.2] as [number, number],
+            [10, 9.0] as [number, number],
+            [-10, 9.0] as [number, number],
+            [-10, 5.2] as [number, number],
           ],
-          { roadClass: "secondary", carriagewayWidth: 8 },
-        ),
-      ]),
-    );
-    expect(rightAnglePlan.runs.length).toBeGreaterThanOrEqual(4);
-
-    // 4j. Sourced sidewalks take priority over estimated primary runs across confidence mode
-    const sourcedSecondary = mkRoad(
-      "sourced-sec",
-      [
-        [0, -25],
-        [0, 25],
-      ],
-      { roadClass: "secondary", carriagewayWidth: 8, sidewalkWidths: [1.2, 1.2] },
-    );
-    const estPrimary = mkRoad(
-      "est-prim",
-      [
-        [-25, 0],
-        [25, 0],
-      ],
-      { roadClass: "primary", carriagewayWidth: 10 },
-    );
-    const estSuppressedPrimary = { ...estPrimary, sidewalkWidths: [0, 0] as [number, number] };
-    const baselineSourceRuns = planRaisedSidewalks(
-      mkWorld([sourcedSecondary, estSuppressedPrimary]),
-    ).runs.filter((r) => r.roadId === "sourced-sec");
-    const mixedPriorityPlan = planRaisedSidewalks(mkWorld([estPrimary, sourcedSecondary]));
-    expect(mixedPriorityPlan.runs.filter((r) => r.roadId === "sourced-sec")).toEqual(
-      baselineSourceRuns,
-    );
-    const priorityMat = new THREE.MeshStandardMaterial();
-    const priorityBundle = buildWorldMeshes(
-      mkWorld([estPrimary, sourcedSecondary]),
-      () => priorityMat,
-    );
-    const prioSourceMesh = priorityBundle.layers.roads.getObjectByName("raised-sidewalks:source")!;
-    const prioEstMesh = priorityBundle.layers.roads.getObjectByName("raised-sidewalks:mesh")!;
-    priorityBundle.setConfidenceVisible(true);
-    expect(prioSourceMesh.visible).toBe(true);
-    expect(prioEstMesh.visible).toBe(false);
-    priorityBundle.dispose();
-    priorityMat.dispose();
-
-    // 5. Explicit sidewalks on explicit & inferred bridges/tunnels remain rendered while surface roads use unified raised mesh
-    const omitStructure = (r: RoadSegment): RoadSegment => {
-      const copy = { ...r };
-      delete copy.structure;
-      return copy;
-    };
-    const bridgeMat = new THREE.MeshStandardMaterial();
-    const bridgeWorld = mkWorld([
-      mkRoad(
-        "surface-explicit",
-        [
-          [-20, 0],
-          [20, 0],
         ],
-        { sidewalkWidths: [1.5, 1.5] },
-      ),
-      mkRoad(
-        "bridge-explicit",
+      };
+      const gapBuilding: Building = {
+        localId: "gap-clip-building",
+        geometry: gapBuildingPoly,
+        footprintKind: "footprint",
+        wallHeight: 6,
+        roofType: "flat",
+        provenance: syntheticProvenance,
+      };
+      const gapRoad = mkRoad(
+        "gap-road",
         [
-          [-20, 20],
-          [20, 20],
+          [-60, 0],
+          [60, 0],
+        ],
+        { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
+      );
+      const gapWorld = mkWorld([gapRoad], [gapBuilding]);
+      const gapPlan = planRaisedSidewalks(gapWorld);
+      const gapNorthRuns = gapPlan.runs.filter((r) => r.roadId === "gap-road" && r.side === 1);
+      expect(gapNorthRuns.length).toBeGreaterThanOrEqual(2);
+      const gapDeckTopY = gapNorthRuns[0]!.deckTopY;
+      const gapIndex = createRaisedSidewalkElevationIndex(gapPlan);
+      expect(sampleRaisedSidewalkElevation(gapIndex, 0, 4.75)).toBeNull();
+
+      const gapGroundY = groundSurfaceElevation(getCachedRoadSurfaceIndex(gapWorld)) + 0.004;
+      expect(gapGroundY).toBeCloseTo(0.002, 8);
+      expect(gapDeckTopY - gapGroundY).toBeLessThanOrEqual(0.17);
+      const gapSim = createLifeSimulation(gapWorld, 29, {
+        motorbikeToCarRatio: 1,
+        pedestriansPer100m: 14,
+      });
+      let onDeckSamples = 0;
+      let inGapSamples = 0;
+      for (let step = 0; step < 2400; step += 1) {
+        gapSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
+        for (const w of gapSim.agents) {
+          if (!w.active || w.kind !== "pedestrian" || w.junction !== -1 || w.z <= 0) continue;
+          assert.equal(pointInPolygon([w.x, w.z], gapBuildingPoly), false);
+          const sampled = sampleRaisedSidewalkElevation(gapIndex, w.x, w.z);
+          if (Math.abs(w.x) > 15 && Math.abs(w.x) < 45) {
+            assert.notEqual(sampled, null);
+            assert.ok(
+              Math.abs(w.y - sampled!) < 10 ** -4 / 2,
+              "Walker height differs from the sampled deck",
+            );
+            onDeckSamples += 1;
+          } else if (Math.abs(w.x) < 6) {
+            assert.equal(sampled, null);
+            assert.ok(
+              Math.abs(w.y - gapGroundY) < 10 ** -4 / 2,
+              "Walker height differs from the sampled deck",
+            );
+            assert.ok(w.y < gapDeckTopY - 0.05);
+            inGapSamples += 1;
+          }
+        }
+      }
+      expect(onDeckSamples).toBeGreaterThan(0);
+      expect(inGapSamples).toBeGreaterThan(0);
+      gapSim.dispose();
+
+      // Elevated counterpart: an elevated road with a clipped sidewalk gap must not float walkers across unsupported air outside the carriageway
+      const elevGapRoad = mkRoad(
+        "elev-gap-road",
+        [
+          [-60, 0],
+          [60, 0],
         ],
         {
+          carriagewayWidth: 8,
+          sidewalkWidths: [1.5, 1.5],
+          structure: "surface",
+          elevationLayer: 1,
+          baseElevation: 10,
+        },
+      );
+      const elevGapBuilding: Building = {
+        localId: "elev-gap-clip-building",
+        geometry: gapBuildingPoly,
+        footprintKind: "footprint",
+        wallHeight: 15,
+        roofType: "flat",
+        provenance: syntheticProvenance,
+      };
+      const elevGapWorld = mkWorld([elevGapRoad], [elevGapBuilding]);
+      const elevGapPlan = planRaisedSidewalks(elevGapWorld);
+      const elevNorthRuns = elevGapPlan.runs.filter(
+        (r) => r.roadId === "elev-gap-road" && r.side === 1,
+      );
+      const elevSouthRuns = elevGapPlan.runs.filter(
+        (r) => r.roadId === "elev-gap-road" && r.side === -1,
+      );
+      expect(elevNorthRuns.length).toBeGreaterThanOrEqual(2);
+      expect(elevSouthRuns).toHaveLength(1);
+      const elevGapIndex = createRaisedSidewalkElevationIndex(elevGapPlan);
+      const elevGapRoadY = roadSurfaceRenderElevation(elevGapRoad);
+      expect(sampleRaisedSidewalkElevation(elevGapIndex, 0, 4.75, elevGapRoadY, 1)).toBeNull();
+
+      const elevGapSim = createLifeSimulation(elevGapWorld, 31, {
+        motorbikeToCarRatio: 1,
+        pedestriansPer100m: 14,
+      });
+      let elevNorthWalkers = 0;
+      let elevSouthOnDeckSamples = 0;
+      for (let step = 0; step < 2400; step += 1) {
+        elevGapSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
+        for (const w of elevGapSim.agents) {
+          if (!w.active || w.kind !== "pedestrian" || w.junction !== -1) continue;
+          if (w.z > 0) {
+            elevNorthWalkers += 1;
+          } else {
+            const sampled = sampleRaisedSidewalkElevation(elevGapIndex, w.x, w.z, elevGapRoadY, 1);
+            assert.notEqual(sampled, null);
+            assert.ok(
+              Math.abs(w.y - elevSouthRuns[0]!.deckTopY) < 10 ** -4 / 2,
+              "Walker height differs from the sampled deck",
+            );
+            elevSouthOnDeckSamples += 1;
+          }
+        }
+      }
+      expect(elevNorthWalkers).toBe(0);
+      expect(elevSouthOnDeckSamples).toBeGreaterThan(0);
+      elevGapSim.dispose();
+    }, 15_000);
+
+    it("keeps ground pedestrians below elevated decks", () => {
+      // 4g. Vertical deck filtering keeps ground-road walkers below an elevated surface overpass at ground height
+      const groundRoad = mkRoad(
+        "elev-ground",
+        [
+          [-60, 0],
+          [60, 0],
+        ],
+        { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5], elevationLayer: 0 },
+      );
+      const upperSurfaceRoad = mkRoad(
+        "elev-upper-surface",
+        [
+          [-20, 9.5],
+          [20, 9.5],
+        ],
+        {
+          carriagewayWidth: 8,
+          sidewalkWidths: [1.5, 1.5],
+          structure: "surface",
+          elevationLayer: 1,
+          baseElevation: 5.2,
+        },
+      );
+      const layeredWorld = mkWorld([groundRoad, upperSurfaceRoad]);
+      const layeredPlan = planRaisedSidewalks(layeredWorld);
+      const layeredIndex = createRaisedSidewalkElevationIndex(layeredPlan);
+      const groundRoadY = roadSurfaceRenderElevation(groundRoad);
+      const upperRoadY = roadSurfaceRenderElevation(upperSurfaceRoad);
+      expect(sampleRaisedSidewalkElevation(layeredIndex, 0, 4.75)).toBeCloseTo(
+        upperRoadY + SIDEWALK_RISE_METRES,
+        3,
+      );
+      expect(sampleRaisedSidewalkElevation(layeredIndex, 0, 4.75, groundRoadY)).toBeCloseTo(
+        groundRoadY + SIDEWALK_RISE_METRES,
+        3,
+      );
+      expect(sampleRaisedSidewalkElevation(layeredIndex, 0, 4.75, upperRoadY)).toBeCloseTo(
+        upperRoadY + SIDEWALK_RISE_METRES,
+        3,
+      );
+
+      const layeredSim = createLifeSimulation(layeredWorld, 37, {
+        motorbikeToCarRatio: 1,
+        pedestriansPer100m: 14,
+      });
+      const groundEdgeIds = new Set(
+        layeredSim.graph.edges.filter((e) => e.roadId === "elev-ground").map((e) => e.id),
+      );
+      let groundUnderUpperSamples = 0;
+      for (let step = 0; step < 2400; step += 1) {
+        layeredSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
+        for (const w of layeredSim.agents) {
+          if (
+            !w.active ||
+            w.kind !== "pedestrian" ||
+            w.junction !== -1 ||
+            !groundEdgeIds.has(w.edge) ||
+            w.z <= 0
+          ) {
+            continue;
+          }
+          if (Math.abs(w.x) < 15) {
+            assert.ok(w.y < 0.5);
+            assert.ok(
+              Math.abs(w.y - (groundRoadY + SIDEWALK_RISE_METRES)) < 10 ** -3 / 2,
+              "Walker height differs from the sampled deck",
+            );
+            groundUnderUpperSamples += 1;
+          }
+        }
+      }
+      expect(groundUnderUpperSamples).toBeGreaterThan(0);
+      layeredSim.dispose();
+    }, 15_000);
+
+    it("distinguishes coincident sidewalks from touching edges", () => {
+      // Coincident 0.4 m sidewalks suppress overlap; touching edges retain layer-aware sampling
+      const closeGroundRoad = mkRoad(
+        "close-ground",
+        [
+          [-60, 0],
+          [60, 0],
+        ],
+        { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5], elevationLayer: 0, baseElevation: 0.02 },
+      );
+      const closeOverlapUpperRoad = mkRoad(
+        "close-overlap-upper",
+        [
+          [-60, 9.5],
+          [60, 9.5],
+        ],
+        {
+          carriagewayWidth: 8,
+          sidewalkWidths: [1.5, 1.5],
+          structure: "surface",
+          elevationLayer: 1,
+          baseElevation: 0.42,
+        },
+      );
+      const closeOverlapPlan = planRaisedSidewalks(
+        mkWorld([closeGroundRoad, closeOverlapUpperRoad]),
+      );
+      expect(
+        closeOverlapPlan.runs.filter(
+          (r) => r.roadId === "close-ground" && r.side === 1 && r.elevationLayer === 0,
+        ),
+      ).toHaveLength(1);
+      expect(
+        closeOverlapPlan.runs.filter(
+          (r) => r.roadId === "close-overlap-upper" && r.side === -1 && r.elevationLayer === 1,
+        ),
+      ).toHaveLength(0);
+      const closeUpperRoad = mkRoad(
+        "close-upper",
+        [
+          [-60, 11],
+          [60, 11],
+        ],
+        {
+          carriagewayWidth: 8,
+          sidewalkWidths: [1.5, 1.5],
+          structure: "surface",
+          elevationLayer: 1,
+          baseElevation: 0.42,
+        },
+      );
+      const closeUpperCrossing = mkRoad(
+        "close-upper-cross",
+        [
+          [0, -10],
+          [0, 20],
+        ],
+        {
+          carriagewayWidth: 6,
+          sidewalkWidths: [0, 0],
+          structure: "surface",
+          elevationLayer: 1,
+          baseElevation: 0.42,
+        },
+      );
+      const closeWorld = mkWorld([closeGroundRoad, closeUpperRoad]);
+      const closePlan = planRaisedSidewalks(closeWorld);
+      const closeGroundNorth = closePlan.runs.filter(
+        (r) => r.roadId === "close-ground" && r.side === 1 && r.elevationLayer === 0,
+      );
+      const closeUpperSouth = closePlan.runs.filter(
+        (r) => r.roadId === "close-upper" && r.side === -1 && r.elevationLayer === 1,
+      );
+      expect(closeGroundNorth).toHaveLength(1);
+      expect(closeUpperSouth).toHaveLength(1);
+      expect(closeGroundNorth[0]!.bounds.minX).toBeLessThanOrEqual(-59);
+      expect(closeGroundNorth[0]!.bounds.maxX).toBeGreaterThanOrEqual(59);
+      expect(closeUpperSouth[0]!.bounds.minX).toBeLessThanOrEqual(-19);
+      expect(closeUpperSouth[0]!.bounds.maxX).toBeGreaterThanOrEqual(19);
+
+      const closeIndex = createRaisedSidewalkElevationIndex(closePlan);
+      expect(sampleRaisedSidewalkElevation(closeIndex, 0, 5.5)).toBeCloseTo(
+        0.42 + SIDEWALK_RISE_METRES,
+        3,
+      );
+      expect(sampleRaisedSidewalkElevation(closeIndex, 0, 5.5, 0.02)).toBeCloseTo(
+        0.02 + SIDEWALK_RISE_METRES,
+        3,
+      );
+      expect(sampleRaisedSidewalkElevation(closeIndex, 0, 5.5, undefined, 0)).toBeCloseTo(
+        0.02 + SIDEWALK_RISE_METRES,
+        3,
+      );
+      expect(sampleRaisedSidewalkElevation(closeIndex, 0, 5.5, 0.02, 0)).toBeCloseTo(
+        0.02 + SIDEWALK_RISE_METRES,
+        3,
+      );
+      expect(sampleRaisedSidewalkElevation(closeIndex, 0, 5.5, 0.42, 1)).toBeCloseTo(
+        0.42 + SIDEWALK_RISE_METRES,
+        3,
+      );
+
+      const closeSurfaceIndex = createRoadSurfaceIndex(
+        mkWorld([closeGroundRoad, closeUpperCrossing]),
+      );
+      expect(sampleRoadSurfaceElevation(closeSurfaceIndex, 0, 0)).toBeCloseTo(0.42, 3);
+      expect(sampleRoadSurfaceElevation(closeSurfaceIndex, 0, 0, 0.02)).toBeCloseTo(0.02, 3);
+      expect(sampleRoadSurfaceElevation(closeSurfaceIndex, 0, 0, 0.02, 0)).toBeCloseTo(0.02, 3);
+      expect(sampleRoadSurfaceElevation(closeSurfaceIndex, 0, 0, 0.42, 1)).toBeCloseTo(0.42, 3);
+
+      const closeSim = createLifeSimulation(closeWorld, 41, {
+        motorbikeToCarRatio: 1,
+        pedestriansPer100m: 14,
+      });
+      const closeGroundEdges = new Set(
+        closeSim.graph.edges.filter((e) => e.roadId === "close-ground").map((e) => e.id),
+      );
+      const closeUpperEdges = new Set(
+        closeSim.graph.edges.filter((e) => e.roadId === "close-upper").map((e) => e.id),
+      );
+      let closeGroundSamples = 0;
+      let closeUpperSamples = 0;
+      for (let step = 0; step < 2400; step += 1) {
+        closeSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
+        for (const w of closeSim.agents) {
+          if (!w.active || w.kind !== "pedestrian" || w.junction !== -1 || Math.abs(w.x) >= 15) {
+            continue;
+          }
+          if (closeGroundEdges.has(w.edge) && w.z > 0) {
+            assert.ok(
+              Math.abs(w.y - (0.02 + SIDEWALK_RISE_METRES)) < 10 ** -3 / 2,
+              "Walker height differs from the sampled deck",
+            );
+            closeGroundSamples += 1;
+          } else if (closeUpperEdges.has(w.edge) && w.z < 11) {
+            assert.ok(
+              Math.abs(w.y - (0.42 + SIDEWALK_RISE_METRES)) < 10 ** -3 / 2,
+              "Walker height differs from the sampled deck",
+            );
+            closeUpperSamples += 1;
+          }
+        }
+      }
+      expect(closeGroundSamples).toBeGreaterThan(0);
+      expect(closeUpperSamples).toBeGreaterThan(0);
+      closeSim.dispose();
+    }, 15_000);
+
+    it("checks clearance below low bridges and above buildings", () => {
+      // Low bridge crossing (baseElevation 0.10) clips surface sidewalks against both bridge carriageway and explicit bridge sidewalks; high bridge leaves them unbroken
+      const lowBridgeSurfRoad = mkRoad(
+        "bridge-clip-surf",
+        [
+          [-30, 0],
+          [30, 0],
+        ],
+        { carriagewayWidth: 6, sidewalkWidths: [1.5, 1.5], elevationLayer: 0, baseElevation: 0.02 },
+      );
+      const lowBridgeCross = mkRoad(
+        "low-bridge-cross",
+        [
+          [0, -20],
+          [0, 20],
+        ],
+        {
+          carriagewayWidth: 6,
+          sidewalkWidths: [1.2, 1.2],
           structure: "bridge",
           elevationLayer: 1,
-          sidewalkWidths: [1.5, 1.5],
+          baseElevation: 0.1,
         },
-      ),
-      omitStructure(
-        mkRoad(
-          "bridge-inferred",
+      );
+      const lowBridgePlan = planRaisedSidewalks(mkWorld([lowBridgeSurfRoad, lowBridgeCross]));
+      expect(lowBridgePlan.runs.every((r) => r.roadId === "bridge-clip-surf")).toBe(true);
+      for (const side of [1, -1] as const) {
+        expect(
+          lowBridgePlan.runs.filter((r) => r.roadId === "bridge-clip-surf" && r.side === side)
+            .length,
+        ).toBeGreaterThanOrEqual(2);
+      }
+      const bridgeFootprintPolys = [
+        [
+          [-4.2, -20] as [number, number],
+          [-3, -20] as [number, number],
+          [-3, 20] as [number, number],
+          [-4.2, 20] as [number, number],
+          [-4.2, -20] as [number, number],
+        ],
+        [
+          [-3, -20] as [number, number],
+          [3, -20] as [number, number],
+          [3, 20] as [number, number],
+          [-3, 20] as [number, number],
+          [-3, -20] as [number, number],
+        ],
+        [
+          [3, -20] as [number, number],
+          [4.2, -20] as [number, number],
+          [4.2, 20] as [number, number],
+          [3, 20] as [number, number],
+          [3, -20] as [number, number],
+        ],
+      ].map((ring) => ({ type: "Polygon" as const, coordinates: [ring] }));
+      for (const run of lowBridgePlan.runs) {
+        for (let i = 0; i < run.points.length - 1; i += 1) {
+          const a = run.points[i]!;
+          const b = run.points[i + 1]!;
+          const q = {
+            type: "Polygon" as const,
+            coordinates: [
+              [
+                [a.inner[0], a.inner[1]],
+                [b.inner[0], b.inner[1]],
+                [b.outer[0], b.outer[1]],
+                [a.outer[0], a.outer[1]],
+                [a.inner[0], a.inner[1]],
+              ],
+            ] as [number, number][][],
+          };
+          for (const bp of bridgeFootprintPolys) {
+            expect(polygonsHaveAreaOverlap(q, bp)).toBe(false);
+          }
+        }
+      }
+
+      const highBridgeCross = {
+        ...lowBridgeCross,
+        localId: "high-bridge-cross",
+        baseElevation: 4.5,
+      };
+      const highBridgePlan = planRaisedSidewalks(mkWorld([lowBridgeSurfRoad, highBridgeCross]));
+      for (const side of [1, -1] as const) {
+        const unbrokenRuns = highBridgePlan.runs.filter(
+          (r) => r.roadId === "bridge-clip-surf" && r.side === side,
+        );
+        expect(unbrokenRuns).toHaveLength(1);
+        expect(unbrokenRuns[0]!.bounds.minX).toBeLessThanOrEqual(-29);
+        expect(unbrokenRuns[0]!.bounds.maxX).toBeGreaterThanOrEqual(29);
+      }
+
+      // Elevated surface road keeps sidewalks above a low building below deck, clips against a tall intersecting building, and ground road keeps sidewalks under an elevated part
+      const elevSwRoad = mkRoad(
+        "elev-sw-vertical-clear",
+        [
+          [-30, 0],
+          [30, 0],
+        ],
+        {
+          carriagewayWidth: 8,
+          sidewalkWidths: [1.5, 1.5],
+          structure: "surface",
+          elevationLayer: 1,
+          baseElevation: 10,
+        },
+      );
+      const obstacleRect = {
+        type: "Polygon" as const,
+        coordinates: [
           [
-            [-20, 40],
-            [20, 40],
+            [-6, 4.2] as [number, number],
+            [6, 4.2] as [number, number],
+            [6, 8.2] as [number, number],
+            [-6, 8.2] as [number, number],
+            [-6, 4.2] as [number, number],
+          ],
+        ],
+      };
+      const lowBuildingBelow: Building = {
+        localId: "low-below-elev-road",
+        geometry: obstacleRect,
+        footprintKind: "footprint",
+        wallHeight: 3,
+        roofType: "flat",
+        provenance: syntheticProvenance,
+      };
+      const lowBelowPlan = planRaisedSidewalks(mkWorld([elevSwRoad], [lowBuildingBelow]));
+      const lowBelowNorthRuns = lowBelowPlan.runs.filter(
+        (r) => r.roadId === "elev-sw-vertical-clear" && r.side === 1,
+      );
+      expect(lowBelowNorthRuns).toHaveLength(1);
+      expect(lowBelowNorthRuns[0]!.bounds.minX).toBeLessThanOrEqual(-29);
+      expect(lowBelowNorthRuns[0]!.bounds.maxX).toBeGreaterThanOrEqual(29);
+
+      const tallBuildingBlocking: Building = {
+        ...lowBuildingBelow,
+        localId: "tall-blocking-elev-road",
+        wallHeight: 15,
+      };
+      const tallBlockPlan = planRaisedSidewalks(mkWorld([elevSwRoad], [tallBuildingBlocking]));
+      expect(
+        tallBlockPlan.runs.filter((r) => r.roadId === "elev-sw-vertical-clear" && r.side === 1)
+          .length,
+      ).toBeGreaterThanOrEqual(2);
+      expect(
+        sampleRaisedSidewalkElevation(
+          createRaisedSidewalkElevationIndex(tallBlockPlan),
+          0,
+          4.75,
+          roadSurfaceRenderElevation(elevSwRoad),
+          1,
+        ),
+      ).toBeNull();
+
+      const elevatedOverhangBuilding: Building = {
+        localId: "elevated-part-above-ground-sw",
+        geometry: {
+          type: "Polygon",
+          coordinates: [
+            [
+              [-6, 3.2],
+              [6, 3.2],
+              [6, 7.2],
+              [-6, 7.2],
+              [-6, 3.2],
+            ],
+          ],
+        },
+        footprintKind: "footprint",
+        wallHeight: 10,
+        roofType: "flat",
+        provenance: syntheticProvenance,
+        parts: [
+          {
+            localId: "overhang-span",
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [-6, 3.2],
+                  [6, 3.2],
+                  [6, 7.2],
+                  [-6, 7.2],
+                  [-6, 3.2],
+                ],
+              ],
+            },
+            baseElevation: 6,
+            wallHeight: 4,
+            roofType: "flat",
+            provenance: syntheticProvenance,
+          },
+        ],
+      };
+      const groundUnderOverhangPlan = planRaisedSidewalks(
+        mkWorld([lowBridgeSurfRoad], [elevatedOverhangBuilding]),
+      );
+      const groundUnderOverhangNorth = groundUnderOverhangPlan.runs.filter(
+        (r) => r.roadId === "bridge-clip-surf" && r.side === 1,
+      );
+      expect(groundUnderOverhangNorth).toHaveLength(1);
+      expect(groundUnderOverhangNorth[0]!.bounds.minX).toBeLessThanOrEqual(-29);
+      expect(groundUnderOverhangNorth[0]!.bounds.maxX).toBeGreaterThanOrEqual(29);
+    }, 15_000);
+
+    it("matches approach heights and places bridge walkers on their deck", () => {
+      // Same-layer 0.30 m approach landing on a 0.16 m adjacent sidewalk deck must use the sampled deck height rather than floating at 0.302 m
+      const lowerSidewalkHost = mkRoad(
+        "lower-sw-host",
+        [
+          [-60, 0],
+          [60, 0],
+        ],
+        { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5], elevationLayer: 0, baseElevation: 0.02 },
+      );
+      const higherSameLayerApproach = mkRoad(
+        "higher-same-layer",
+        [
+          [-60, 7.0],
+          [60, 7.0],
+        ],
+        {
+          roadClass: "alley",
+          carriagewayWidth: 2.0,
+          sidewalkWidths: [0, 0],
+          elevationLayer: 0,
+          baseElevation: 0.3,
+        },
+      );
+      const stepDownWorld = mkWorld([lowerSidewalkHost, higherSameLayerApproach]);
+      const stepDownSim = createLifeSimulation(stepDownWorld, 43, {
+        motorbikeToCarRatio: 0,
+        pedestriansPer100m: 16,
+      });
+      const highApproachEdges = new Set(
+        stepDownSim.graph.edges.filter((e) => e.roadId === "higher-same-layer").map((e) => e.id),
+      );
+      let stepDownSamples = 0;
+      for (let step = 0; step < 1200; step += 1) {
+        stepDownSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
+        for (const w of stepDownSim.agents) {
+          if (
+            !w.active ||
+            w.kind !== "pedestrian" ||
+            w.junction !== -1 ||
+            !highApproachEdges.has(w.edge) ||
+            w.z >= 6.0
+          ) {
+            continue;
+          }
+          expect(w.z).toBeGreaterThanOrEqual(4.0);
+          expect(w.z).toBeLessThanOrEqual(5.5);
+          expect(w.y).toBeCloseTo(0.02 + SIDEWALK_RISE_METRES, 3);
+          expect(w.y).toBeLessThan(0.25);
+          stepDownSamples += 1;
+        }
+      }
+      expect(stepDownSamples).toBeGreaterThan(0);
+      stepDownSim.dispose();
+
+      // Routable bridge with explicit 1 m sidewalks places walkers inside the deck strip at bridge sidewalk elevation
+      const walkableBridge = mkRoad(
+        "walkable-bridge",
+        [
+          [-60, 0],
+          [60, 0],
+        ],
+        {
+          carriagewayWidth: 8,
+          sidewalkWidths: [1.0, 1.0],
+          structure: "bridge",
+          elevationLayer: 1,
+          baseElevation: 4.5,
+        },
+      );
+      const bridgeWalkWorld = mkWorld([walkableBridge]);
+      const bridgeWalkSim = createLifeSimulation(bridgeWalkWorld, 53, {
+        motorbikeToCarRatio: 5,
+        pedestriansPer100m: 16,
+      });
+      const expectedBridgeRoadY = roadSurfaceRenderElevation(walkableBridge) + 0.004;
+      const expectedBridgeSwY = roadSurfaceRenderElevation(walkableBridge) + 0.1 + 0.004;
+      let bridgeWalkerSamples = 0;
+      let bridgeVehicleSamples = 0;
+      for (let step = 0; step < 1200; step += 1) {
+        bridgeWalkSim.update(1 / 30, { tier: "mid", speed: 1, hour: 12 });
+        for (const w of bridgeWalkSim.agents) {
+          if (!w.active || w.junction !== -1 || Math.abs(w.x) >= 35) {
+            continue;
+          }
+          if (w.kind === "pedestrian") {
+            expect(Math.abs(w.z)).toBeGreaterThanOrEqual(4.05);
+            expect(Math.abs(w.z)).toBeLessThanOrEqual(4.95);
+            expect(w.y).toBeCloseTo(expectedBridgeSwY, 3);
+            bridgeWalkerSamples += 1;
+          } else if (w.kind !== "vendor") {
+            expect(Math.abs(w.z)).toBeLessThan(4.0);
+            expect(w.y).toBeCloseTo(expectedBridgeRoadY, 3);
+            bridgeVehicleSamples += 1;
+          }
+        }
+      }
+      expect(bridgeWalkerSamples).toBeGreaterThan(0);
+      expect(bridgeVehicleSamples).toBeGreaterThan(0);
+      bridgeWalkSim.dispose();
+    }, 15_000);
+
+    it("checks narrow slices, hairpins and priority between sidewalk sources", () => {
+      // 4h. Exact untrimmed emitted slice validation rejects a 10 mm carriageway intrusion at segment end
+      const eastRoad = mkRoad(
+        "abut-east",
+        [
+          [-20, 0],
+          [0, 0],
+        ],
+        { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
+      );
+      const perpCarrRoad = mkRoad(
+        "abut-perp",
+        [
+          [3.99, -20],
+          [3.99, 20],
+        ],
+        { carriagewayWidth: 8 },
+      );
+      const abutPlan = planRaisedSidewalks(mkWorld([eastRoad, perpCarrRoad]));
+      const perpCarrPoly = {
+        type: "Polygon" as const,
+        coordinates: [
+          [
+            [-0.01, -20] as [number, number],
+            [7.99, -20] as [number, number],
+            [7.99, 20] as [number, number],
+            [-0.01, 20] as [number, number],
+            [-0.01, -20] as [number, number],
+          ],
+        ],
+      };
+      const eastRuns = abutPlan.runs.filter((r) => r.roadId === "abut-east");
+      expect(eastRuns.length).toBeGreaterThan(0);
+      for (const run of eastRuns) {
+        for (let i = 0; i < run.points.length - 1; i += 1) {
+          const a = run.points[i]!;
+          const b = run.points[i + 1]!;
+          const poly = {
+            type: "Polygon" as const,
+            coordinates: [
+              [
+                [a.inner[0], a.inner[1]],
+                [b.inner[0], b.inner[1]],
+                [b.outer[0], b.outer[1]],
+                [a.outer[0], a.outer[1]],
+                [a.inner[0], a.inner[1]],
+              ],
+            ] as [number, number][][],
+          };
+          expect(polygonsHaveAreaOverlap(poly, perpCarrPoly)).toBe(false);
+        }
+      }
+
+      // 4i. Hairpin polylines reject overlapping inside sidewalks against return carriageway while 90-deg bends stay valid
+      const hairpinRoad = mkRoad(
+        "hairpin-self-overlap",
+        [
+          [0, 0],
+          [60, 0],
+          [0, 2],
+        ],
+        { roadClass: "secondary", carriagewayWidth: 8 },
+      );
+      const hairpinPlan = planRaisedSidewalks(mkWorld([hairpinRoad]));
+      const hpLeft = offsetPolyline(hairpinRoad.polylineENU, 4);
+      const hpRight = offsetPolyline(hairpinRoad.polylineENU, -4);
+      const hpCarriagewayPolys = [0, 1].map((idx) => ({
+        type: "Polygon" as const,
+        coordinates: [
+          [hpLeft[idx]!, hpLeft[idx + 1]!, hpRight[idx + 1]!, hpRight[idx]!, hpLeft[idx]!],
+        ],
+      }));
+      const hairpinQuads: Array<{ type: "Polygon"; coordinates: [number, number][][] }> = [];
+      for (const run of hairpinPlan.runs) {
+        for (let i = 0; i < run.points.length - 1; i += 1) {
+          const a = run.points[i]!;
+          const b = run.points[i + 1]!;
+          const q = {
+            type: "Polygon" as const,
+            coordinates: [
+              [
+                [a.inner[0], a.inner[1]],
+                [b.inner[0], b.inner[1]],
+                [b.outer[0], b.outer[1]],
+                [a.outer[0], a.outer[1]],
+                [a.inner[0], a.inner[1]],
+              ],
+            ] as [number, number][][],
+          };
+          for (const cw of hpCarriagewayPolys) {
+            expect(polygonsHaveAreaOverlap(q, cw)).toBe(false);
+          }
+          hairpinQuads.push(q);
+        }
+      }
+      expect(hairpinQuads.length).toBeGreaterThan(0);
+      for (let i = 0; i < hairpinQuads.length; i += 1) {
+        for (let j = i + 1; j < hairpinQuads.length; j += 1) {
+          expect(polygonsHaveAreaOverlap(hairpinQuads[i]!, hairpinQuads[j]!)).toBe(false);
+        }
+      }
+      const rightAnglePlan = planRaisedSidewalks(
+        mkWorld([
+          mkRoad(
+            "normal-90-bend",
+            [
+              [0, 0],
+              [30, 0],
+              [30, 30],
+            ],
+            { roadClass: "secondary", carriagewayWidth: 8 },
+          ),
+        ]),
+      );
+      expect(rightAnglePlan.runs.length).toBeGreaterThanOrEqual(4);
+
+      // 4j. Sourced sidewalks take priority over estimated primary runs across confidence mode
+      const sourcedSecondary = mkRoad(
+        "sourced-sec",
+        [
+          [0, -25],
+          [0, 25],
+        ],
+        { roadClass: "secondary", carriagewayWidth: 8, sidewalkWidths: [1.2, 1.2] },
+      );
+      const estPrimary = mkRoad(
+        "est-prim",
+        [
+          [-25, 0],
+          [25, 0],
+        ],
+        { roadClass: "primary", carriagewayWidth: 10 },
+      );
+      const estSuppressedPrimary = { ...estPrimary, sidewalkWidths: [0, 0] as [number, number] };
+      const baselineSourceRuns = planRaisedSidewalks(
+        mkWorld([sourcedSecondary, estSuppressedPrimary]),
+      ).runs.filter((r) => r.roadId === "sourced-sec");
+      const mixedPriorityPlan = planRaisedSidewalks(mkWorld([estPrimary, sourcedSecondary]));
+      expect(mixedPriorityPlan.runs.filter((r) => r.roadId === "sourced-sec")).toEqual(
+        baselineSourceRuns,
+      );
+      const priorityMat = new THREE.MeshStandardMaterial();
+      const priorityBundle = buildWorldMeshes(
+        mkWorld([estPrimary, sourcedSecondary]),
+        () => priorityMat,
+      );
+      const prioSourceMesh =
+        priorityBundle.layers.roads.getObjectByName("raised-sidewalks:source")!;
+      const prioEstMesh = priorityBundle.layers.roads.getObjectByName("raised-sidewalks:mesh")!;
+      priorityBundle.setConfidenceVisible(true);
+      expect(prioSourceMesh.visible).toBe(true);
+      expect(prioEstMesh.visible).toBe(false);
+      priorityBundle.dispose();
+      priorityMat.dispose();
+    }, 15_000);
+
+    it("distinguishes bridge and tunnel sidewalks from surface meshes", () => {
+      // 5. Explicit sidewalks on explicit & inferred bridges/tunnels remain rendered while surface roads use unified raised mesh
+      const omitStructure = (r: RoadSegment): RoadSegment => {
+        const copy = { ...r };
+        delete copy.structure;
+        return copy;
+      };
+      const bridgeMat = new THREE.MeshStandardMaterial();
+      const bridgeWorld = mkWorld([
+        mkRoad(
+          "surface-explicit",
+          [
+            [-20, 0],
+            [20, 0],
+          ],
+          { sidewalkWidths: [1.5, 1.5] },
+        ),
+        mkRoad(
+          "bridge-explicit",
+          [
+            [-20, 20],
+            [20, 20],
           ],
           {
+            structure: "bridge",
             elevationLayer: 1,
             sidewalkWidths: [1.5, 1.5],
           },
         ),
-      ),
-      omitStructure(
-        mkRoad(
-          "tunnel-inferred",
-          [
-            [-20, 60],
-            [20, 60],
-          ],
-          {
-            elevationLayer: -1,
-            sidewalkWidths: [1.0, 1.0],
-          },
+        omitStructure(
+          mkRoad(
+            "bridge-inferred",
+            [
+              [-20, 40],
+              [20, 40],
+            ],
+            {
+              elevationLayer: 1,
+              sidewalkWidths: [1.5, 1.5],
+            },
+          ),
         ),
-      ),
-    ]);
-    const nonSurfaceCheckPlan = planRaisedSidewalks(bridgeWorld);
-    expect(nonSurfaceCheckPlan.runs.every((r) => r.roadId === "surface-explicit")).toBe(true);
-    const bridgeBundle = buildWorldMeshes(bridgeWorld, () => bridgeMat);
-    expect(
-      bridgeBundle.layers.roads.getObjectByName("road:surface-explicit")!.children,
-    ).toHaveLength(1);
-    expect(
-      bridgeBundle.layers.roads.getObjectByName("road:bridge-explicit")!.children,
-    ).toHaveLength(3);
-    expect(
-      bridgeBundle.layers.roads.getObjectByName("road:bridge-inferred")!.children,
-    ).toHaveLength(3);
-    expect(
-      bridgeBundle.layers.roads.getObjectByName("road:tunnel-inferred")!.children,
-    ).toHaveLength(3);
-    bridgeBundle.dispose();
-    bridgeMat.dispose();
+        omitStructure(
+          mkRoad(
+            "tunnel-inferred",
+            [
+              [-20, 60],
+              [20, 60],
+            ],
+            {
+              elevationLayer: -1,
+              sidewalkWidths: [1.0, 1.0],
+            },
+          ),
+        ),
+      ]);
+      const nonSurfaceCheckPlan = planRaisedSidewalks(bridgeWorld);
+      expect(nonSurfaceCheckPlan.runs.every((r) => r.roadId === "surface-explicit")).toBe(true);
+      const bridgeBundle = buildWorldMeshes(bridgeWorld, () => bridgeMat);
+      expect(
+        bridgeBundle.layers.roads.getObjectByName("road:surface-explicit")!.children,
+      ).toHaveLength(1);
+      expect(
+        bridgeBundle.layers.roads.getObjectByName("road:bridge-explicit")!.children,
+      ).toHaveLength(3);
+      expect(
+        bridgeBundle.layers.roads.getObjectByName("road:bridge-inferred")!.children,
+      ).toHaveLength(3);
+      expect(
+        bridgeBundle.layers.roads.getObjectByName("road:tunnel-inferred")!.children,
+      ).toHaveLength(3);
+      bridgeBundle.dispose();
+      bridgeMat.dispose();
+    }, 15_000);
 
-    // 6. Collinear split roads meet flush with zero gap and no false ramp at the straight seam
-    const splitWorld = mkWorld([
-      mkRoad(
-        "split-west",
-        [
-          [-20, 0],
-          [0, 0],
-        ],
-        { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
-      ),
-      mkRoad(
-        "split-east",
-        [
-          [0, 0],
-          [20, 0],
-        ],
-        { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
-      ),
-    ]);
-    const splitPlan = planRaisedSidewalks(splitWorld);
-    expect(splitPlan.runs).toHaveLength(4);
-    for (const side of [1, -1] as const) {
-      const wRun = splitPlan.runs.find((r) => r.roadId === "split-west" && r.side === side)!;
-      const eRun = splitPlan.runs.find((r) => r.roadId === "split-east" && r.side === side)!;
-      expect(wRun).toBeDefined();
-      expect(eRun).toBeDefined();
-      expect(wRun.points.at(-1)!.inner[0]).toBe(0);
-      expect(eRun.points[0]!.inner[0]).toBe(0);
-      expect(wRun.endRampMetres).toBe(0);
-      expect(eRun.startRampMetres).toBe(0);
-    }
-
-    const visibleCapXs = (mesh: THREE.Mesh) => {
-      const positions = mesh.geometry.getAttribute("position");
-      const end = Math.min(positions.count, mesh.geometry.drawRange.count);
-      const xs = new Set<number>();
-      for (let i = 0; i < end; i += 3) {
-        const x = positions.getX(i);
-        if (x === positions.getX(i + 1) && x === positions.getX(i + 2)) xs.add(x);
+    it("joins split roads, resolves parallel sidewalks and samples tight bends", () => {
+      // 6. Collinear split roads meet flush with zero gap and no false ramp at the straight seam
+      const splitWorld = mkWorld([
+        mkRoad(
+          "split-west",
+          [
+            [-20, 0],
+            [0, 0],
+          ],
+          { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
+        ),
+        mkRoad(
+          "split-east",
+          [
+            [0, 0],
+            [20, 0],
+          ],
+          { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
+        ),
+      ]);
+      const splitPlan = planRaisedSidewalks(splitWorld);
+      expect(splitPlan.runs).toHaveLength(4);
+      for (const side of [1, -1] as const) {
+        const wRun = splitPlan.runs.find((r) => r.roadId === "split-west" && r.side === side)!;
+        const eRun = splitPlan.runs.find((r) => r.roadId === "split-east" && r.side === side)!;
+        expect(wRun).toBeDefined();
+        expect(eRun).toBeDefined();
+        expect(wRun.points.at(-1)!.inner[0]).toBe(0);
+        expect(eRun.points[0]!.inner[0]).toBe(0);
+        expect(wRun.endRampMetres).toBe(0);
+        expect(eRun.startRampMetres).toBe(0);
       }
-      return xs;
-    };
-    const splitMaterial = new THREE.MeshStandardMaterial();
-    for (const mixed of [false, true]) {
-      const [west, east] = splitWorld.roads;
-      const splitBundle = buildWorldMeshes(
-        mixed
-          ? mkWorld([
-              west!,
-              { ...east!, attributes: { sidewalkWidths: { source: "osm", quality: "inferred" } } },
-            ])
-          : splitWorld,
-        () => splitMaterial,
-      );
-      try {
-        const source = splitBundle.layers.roads.getObjectByName(
-          "raised-sidewalks:source",
-        ) as THREE.Mesh;
-        const westProxy = splitBundle.layers.roads.getObjectByName(
-          "raised-sidewalk-pick:split-west",
-        ) as THREE.Mesh;
-        const eastMesh = splitBundle.layers.roads.getObjectByName(
-          mixed ? "raised-sidewalks:mesh" : "raised-sidewalk-pick:split-east",
-        ) as THREE.Mesh;
-        for (const confidence of [false, true, false]) {
-          splitBundle.setConfidenceVisible(confidence);
-          for (const mesh of [source, westProxy]) {
-            const xs = visibleCapXs(mesh);
-            expect(xs.has(-20)).toBe(true);
-            expect(xs.has(0)).toBe(mixed && confidence);
-          }
-          expect(visibleCapXs(eastMesh)).toEqual(new Set([20]));
+
+      const visibleCapXs = (mesh: THREE.Mesh) => {
+        const positions = mesh.geometry.getAttribute("position");
+        const end = Math.min(positions.count, mesh.geometry.drawRange.count);
+        const xs = new Set<number>();
+        for (let i = 0; i < end; i += 3) {
+          const x = positions.getX(i);
+          if (x === positions.getX(i + 1) && x === positions.getX(i + 2)) xs.add(x);
         }
-      } finally {
-        splitBundle.dispose();
+        return xs;
+      };
+      const splitMaterial = new THREE.MeshStandardMaterial();
+      for (const mixed of [false, true]) {
+        const [west, east] = splitWorld.roads;
+        const splitBundle = buildWorldMeshes(
+          mixed
+            ? mkWorld([
+                west!,
+                {
+                  ...east!,
+                  attributes: { sidewalkWidths: { source: "osm", quality: "inferred" } },
+                },
+              ])
+            : splitWorld,
+          () => splitMaterial,
+        );
+        try {
+          const source = splitBundle.layers.roads.getObjectByName(
+            "raised-sidewalks:source",
+          ) as THREE.Mesh;
+          const westProxy = splitBundle.layers.roads.getObjectByName(
+            "raised-sidewalk-pick:split-west",
+          ) as THREE.Mesh;
+          const eastMesh = splitBundle.layers.roads.getObjectByName(
+            mixed ? "raised-sidewalks:mesh" : "raised-sidewalk-pick:split-east",
+          ) as THREE.Mesh;
+          for (const confidence of [false, true, false]) {
+            splitBundle.setConfidenceVisible(confidence);
+            for (const mesh of [source, westProxy]) {
+              const xs = visibleCapXs(mesh);
+              expect(xs.has(-20)).toBe(true);
+              expect(xs.has(0)).toBe(mixed && confidence);
+            }
+            expect(visibleCapXs(eastMesh)).toEqual(new Set([20]));
+          }
+        } finally {
+          splitBundle.dispose();
+        }
       }
-    }
-    splitMaterial.dispose();
+      splitMaterial.dispose();
 
-    // 7. Parallel roads retain sourced sidewalks that fit when the opposing road declares [0, 0]
-    const parallelPlan = planRaisedSidewalks(
-      mkWorld([
-        mkRoad(
-          "parallel-sourced",
-          [
-            [-20, 0],
-            [20, 0],
-          ],
-          { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
-        ),
-        mkRoad(
-          "parallel-bare",
-          [
-            [-20, 10.5],
-            [20, 10.5],
-          ],
-          { carriagewayWidth: 8, sidewalkWidths: [0, 0] },
-        ),
-      ]),
-    );
-    const medianSideRun = parallelPlan.runs.find(
-      (r) => r.roadId === "parallel-sourced" && r.points[0]!.outer[1] > 5,
-    );
-    expect(medianSideRun).toBeDefined();
-    expect(medianSideRun!.width).toBe(1.5);
+      // 7. Parallel roads retain sourced sidewalks that fit when the opposing road declares [0, 0]
+      const parallelPlan = planRaisedSidewalks(
+        mkWorld([
+          mkRoad(
+            "parallel-sourced",
+            [
+              [-20, 0],
+              [20, 0],
+            ],
+            { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
+          ),
+          mkRoad(
+            "parallel-bare",
+            [
+              [-20, 10.5],
+              [20, 10.5],
+            ],
+            { carriagewayWidth: 8, sidewalkWidths: [0, 0] },
+          ),
+        ]),
+      );
+      const medianSideRun = parallelPlan.runs.find(
+        (r) => r.roadId === "parallel-sourced" && r.points[0]!.outer[1] > 5,
+      );
+      expect(medianSideRun).toBeDefined();
+      expect(medianSideRun!.width).toBe(1.5);
 
-    // 8. When two parallel roads both declare 1.5 m surveyed sidewalks across a 2.5 m gap, priority order keeps one instead of deleting both
-    const bothSurveyedPlan = planRaisedSidewalks(
-      mkWorld([
-        mkRoad(
-          "parallel-a",
-          [
-            [-20, 0],
-            [20, 0],
-          ],
-          { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
-        ),
-        mkRoad(
-          "parallel-b",
-          [
-            [-20, 10.5],
-            [20, 10.5],
-          ],
-          { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
-        ),
-      ]),
-    );
-    const higherMedianRun = bothSurveyedPlan.runs.find(
-      (r) => r.roadId === "parallel-a" && r.points[0]!.outer[1] > 5,
-    );
-    const lowerMedianRun = bothSurveyedPlan.runs.find(
-      (r) => r.roadId === "parallel-b" && r.points[0]!.outer[1] < 5.5,
-    );
-    expect(higherMedianRun).toBeDefined();
-    expect(higherMedianRun!.width).toBe(1.5);
-    expect(lowerMedianRun).toBeUndefined();
-    expect(bothSurveyedPlan.runs).toHaveLength(3);
+      // 8. When two parallel roads both declare 1.5 m surveyed sidewalks across a 2.5 m gap, priority order keeps one instead of deleting both
+      const bothSurveyedPlan = planRaisedSidewalks(
+        mkWorld([
+          mkRoad(
+            "parallel-a",
+            [
+              [-20, 0],
+              [20, 0],
+            ],
+            { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
+          ),
+          mkRoad(
+            "parallel-b",
+            [
+              [-20, 10.5],
+              [20, 10.5],
+            ],
+            { carriagewayWidth: 8, sidewalkWidths: [1.5, 1.5] },
+          ),
+        ]),
+      );
+      const higherMedianRun = bothSurveyedPlan.runs.find(
+        (r) => r.roadId === "parallel-a" && r.points[0]!.outer[1] > 5,
+      );
+      const lowerMedianRun = bothSurveyedPlan.runs.find(
+        (r) => r.roadId === "parallel-b" && r.points[0]!.outer[1] < 5.5,
+      );
+      expect(higherMedianRun).toBeDefined();
+      expect(higherMedianRun!.width).toBe(1.5);
+      expect(lowerMedianRun).toBeUndefined();
+      expect(bothSurveyedPlan.runs).toHaveLength(3);
 
-    // 9. Folded/bow-tie quads from tight U-bends split into valid simple triangles for surface indexing and meshes
-    const tightBendRoad = mkRoad(
-      "tight-u-bend",
-      [
-        [0, -10],
-        [0, 0],
-        [1, 0],
-        [1, -10],
-      ],
-      { roadClass: "residential", carriagewayWidth: 8 },
-    );
-    const tbLeft = offsetPolyline(tightBendRoad.polylineENU, 4);
-    const tbRight = offsetPolyline(tightBendRoad.polylineENU, -4);
-    const splitPolys = ribbonQuadToSimplePolygons(tbLeft[1]!, tbLeft[2]!, tbRight[2]!, tbRight[1]!);
-    expect(splitPolys).toHaveLength(2);
-    for (const tri of splitPolys) {
-      expect(isSimpleRing(tri.coordinates[0]!)).toBe(true);
-    }
-    expect(surfaceArea(splitPolys[0]!) + surfaceArea(splitPolys[1]!)).toBeCloseTo(32.5, 5);
-    expect(polygonsHaveAreaOverlap(splitPolys[0]!, splitPolys[1]!)).toBe(false);
-    expect(splitPolys.some((p) => pointInPolygon([4.5, 0], p))).toBe(false);
+      // 9. Folded/bow-tie quads from tight U-bends split into valid simple triangles for surface indexing and meshes
+      const tightBendRoad = mkRoad(
+        "tight-u-bend",
+        [
+          [0, -10],
+          [0, 0],
+          [1, 0],
+          [1, -10],
+        ],
+        { roadClass: "residential", carriagewayWidth: 8 },
+      );
+      const tbLeft = offsetPolyline(tightBendRoad.polylineENU, 4);
+      const tbRight = offsetPolyline(tightBendRoad.polylineENU, -4);
+      const splitPolys = ribbonQuadToSimplePolygons(
+        tbLeft[1]!,
+        tbLeft[2]!,
+        tbRight[2]!,
+        tbRight[1]!,
+      );
+      expect(splitPolys).toHaveLength(2);
+      for (const tri of splitPolys) {
+        expect(isSimpleRing(tri.coordinates[0]!)).toBe(true);
+      }
+      expect(surfaceArea(splitPolys[0]!) + surfaceArea(splitPolys[1]!)).toBeCloseTo(32.5, 5);
+      expect(polygonsHaveAreaOverlap(splitPolys[0]!, splitPolys[1]!)).toBe(false);
+      expect(splitPolys.some((p) => pointInPolygon([4.5, 0], p))).toBe(false);
 
-    const tbWorld = mkWorld([tightBendRoad]);
-    const tbSurfaceIndex = createRoadSurfaceIndex(tbWorld);
-    expect(sampleRoadSurfaceElevation(tbSurfaceIndex, 0.5, 2, 0.02, 0, true)).toBeCloseTo(0.02, 5);
-    expect(sampleRoadSurfaceElevation(tbSurfaceIndex, 0.5, -2.5, 0.02, 0, true)).toBeCloseTo(
-      0.02,
-      5,
-    );
-    expect(sampleRoadCarriagewayAxes(tbSurfaceIndex, 0.5, 2, 0.02, 0) & 2).toBe(2);
-    expect(sampleRoadCarriagewayAxes(tbSurfaceIndex, 0.5, -2.5, 0.02, 0) & 2).toBe(2);
-    expect(sampleRoadSurfaceElevation(tbSurfaceIndex, 5.5, 0, 0.02, 0, true)).toBeNull();
-    expect(sampleRoadCarriagewayAxes(tbSurfaceIndex, 5.5, 0, 0.02, 0)).toBe(0);
-  }, 15_000);
+      const tbWorld = mkWorld([tightBendRoad]);
+      const tbSurfaceIndex = createRoadSurfaceIndex(tbWorld);
+      expect(sampleRoadSurfaceElevation(tbSurfaceIndex, 0.5, 2, 0.02, 0, true)).toBeCloseTo(
+        0.02,
+        5,
+      );
+      expect(sampleRoadSurfaceElevation(tbSurfaceIndex, 0.5, -2.5, 0.02, 0, true)).toBeCloseTo(
+        0.02,
+        5,
+      );
+      expect(sampleRoadCarriagewayAxes(tbSurfaceIndex, 0.5, 2, 0.02, 0) & 2).toBe(2);
+      expect(sampleRoadCarriagewayAxes(tbSurfaceIndex, 0.5, -2.5, 0.02, 0) & 2).toBe(2);
+      expect(sampleRoadSurfaceElevation(tbSurfaceIndex, 5.5, 0, 0.02, 0, true)).toBeNull();
+      expect(sampleRoadCarriagewayAxes(tbSurfaceIndex, 5.5, 0, 0.02, 0)).toBe(0);
+    }, 15_000);
+  });
 
   it("triangulates simple concave road quads inside the polygon so mesh rendering and raycasts match the surface index", () => {
     const materials = new Map<string, THREE.MeshStandardMaterial>();
@@ -3553,6 +3677,107 @@ describe("static mesh merge by material", () => {
         }
       }
     }
+  });
+
+  describe("support changes within the ground band", () => {
+    const lowerY = -0.02;
+    const crossing = (rise: number): WorldData => {
+      const approach: RoadSegment = {
+        localId: "a",
+        polylineENU: [
+          [-42, 0],
+          [0, 0],
+        ],
+        connectorIds: [],
+        roadClass: "secondary",
+        carriagewayWidth: 8,
+        sidewalkWidths: [0, 0],
+        elevationLayer: 0,
+        structure: "surface",
+        direction: "both",
+        baseElevation: lowerY,
+        provenance: { source: "synthetic", quality: "synthetic" },
+      };
+      const upper: RoadSegment = {
+        ...approach,
+        localId: "c",
+        polylineENU: [
+          [0, -30],
+          [0, 30],
+        ],
+        roadClass: "primary",
+        carriagewayWidth: 12,
+        baseElevation: lowerY + rise,
+      };
+      return {
+        manifest: SYNTHETIC_NEIGHBORHOOD.manifest,
+        roads: [
+          approach,
+          {
+            ...approach,
+            localId: "b",
+            polylineENU: [
+              [0, 0],
+              [42, 0],
+            ],
+            sidewalkWidths: [1.8, 1.8],
+            baseElevation: lowerY + rise,
+          },
+          upper,
+          { ...upper, localId: "d", roadClass: "secondary", baseElevation: lowerY },
+        ],
+        buildings: [],
+        lots: [],
+      };
+    };
+    const cases = [
+      { rise: 0.16, supported: true },
+      { rise: 0.17, supported: true },
+      { rise: 0.2, supported: false },
+    ];
+
+    it.each(cases)("checks both limits of a $rise m support switch", ({ rise, supported }) => {
+      const rs = createRoadSurfaceIndex(crossing(rise));
+      const heightAt = (t: number) =>
+        sampleWalkerSupportSurface(null, rs, 0, 5.25, lowerY + rise * t, 0)?.agentY;
+      expect(heightAt(0.49)).toBeCloseTo(-0.016, 8);
+      expect(heightAt(0.51)).toBeCloseTo(rise - 0.016, 8);
+      for (const dir of [1, -1]) {
+        const a = { x: -dir, z: dir * 5.25, tx: dir, tz: 0 };
+        const b = { ...a, x: dir };
+        expect(
+          isInterpolatedFootprintSupported(
+            null,
+            rs,
+            a,
+            b,
+            0.24,
+            0.28,
+            (t) => ({ y: lowerY + rise * (dir > 0 ? t : 1 - t), layer: 0 }),
+            true,
+            true,
+          ),
+        ).toBe(supported);
+      }
+    });
+
+    it.each(cases)(
+      "routes both directions across a $rise m support switch",
+      ({ rise, supported }) => {
+        const scene = crossing(rise);
+        const graph = buildLifeGraph(scene);
+        const network = buildRoutingNetwork(graph, () => true, null, scene);
+        const walkers = network.forKind("pedestrian");
+        expect(Array.from(walkers.suitableDir.slice(0, 4))).toEqual([1, 1, 1, 1]);
+        for (const [from, to] of [
+          [0, 2],
+          [3, 1],
+        ] as const) {
+          const links = walkers.transitions[from]!.filter((link) => link.toDId === to);
+          expect(links).toHaveLength(supported ? 1 : 0);
+        }
+      },
+    );
   });
 
   it("rejects elevated walker connectors that leave deck support at uncovered bridge corners", () => {
@@ -4358,7 +4583,7 @@ describe("static mesh merge by material", () => {
     expect(sampleRaisedSidewalkElevation(idx61m, 11, 5, 6.1, 1)).toBeNull();
   });
 
-  it("prefers exact expectedRoadY over a higher overlapping same-layer surface within 5 cm", () => {
+  describe("overlapping same-layer surfaces within 5 cm", () => {
     const mkRoad = (
       localId: string,
       polylineENU: [number, number][],
@@ -4401,74 +4626,84 @@ describe("static mesh merge by material", () => {
       0.06,
     );
 
-    for (const order of [
-      [lowRoad, highRoad],
-      [highRoad, lowRoad],
-    ] as const) {
-      const roadIdx = createRoadSurfaceIndex(mkWorld([...order]));
-      expect(sampleRoadSurfaceElevation(roadIdx, 0, 0, 0.02, 0, true)).toBeCloseTo(0.02, 6);
-      expect(sampleRoadSurfaceElevation(roadIdx, 0, 0, 0.06, 0, true)).toBeCloseTo(0.06, 6);
+    it.each([false, true])(
+      "prefers exact expectedRoadY on a crossing (higher road first %s)",
+      (highFirst) => {
+        const order = highFirst ? [highRoad, lowRoad] : [lowRoad, highRoad];
+        const roadIdx = createRoadSurfaceIndex(mkWorld(order));
+        expect(sampleRoadSurfaceElevation(roadIdx, 0, 0, 0.02, 0, true)).toBeCloseTo(0.02, 6);
+        expect(sampleRoadSurfaceElevation(roadIdx, 0, 0, 0.06, 0, true)).toBeCloseTo(0.06, 6);
 
-      const sim = createLifeSimulation(mkWorld([...order]), 43, {
-        motorbikeToCarRatio: 1,
-        pedestriansPer100m: 0,
-      });
-      const lowEdges = new Set(
-        sim.graph.edges.filter((e) => e.roadId === "low-002").map((e) => e.id),
-      );
-      let lowCrossSamples = 0;
-      for (let step = 0; step < 2400; step += 1) {
-        sim.update(1 / 30, { tier: "high", hour: 12 });
-        for (const a of sim.agents) {
-          if (!a.active || !lowEdges.has(a.edge) || (a.kind !== "car" && a.kind !== "motorbike")) {
-            continue;
-          }
-          if (Math.abs(a.x) < 3.5 && Math.abs(a.z) < 3.5) {
-            if (a.junction === -1 || lowEdges.has(a.plannedTargetEdge ?? -1)) {
-              expect(a.y).toBeCloseTo(0.024, 4);
-              lowCrossSamples += 1;
+        const sim = createLifeSimulation(mkWorld([...order]), 43, {
+          motorbikeToCarRatio: 1,
+          pedestriansPer100m: 0,
+        });
+        try {
+          const lowEdges = new Set(
+            sim.graph.edges.filter((e) => e.roadId === "low-002").map((e) => e.id),
+          );
+          let lowCrossSamples = 0;
+          for (let step = 0; step < 2400; step += 1) {
+            sim.update(1 / 30, { tier: "high", hour: 12 });
+            for (const a of sim.agents) {
+              if (
+                !a.active ||
+                !lowEdges.has(a.edge) ||
+                (a.kind !== "car" && a.kind !== "motorbike")
+              ) {
+                continue;
+              }
+              if (Math.abs(a.x) < 3.5 && Math.abs(a.z) < 3.5) {
+                if (a.junction === -1 || lowEdges.has(a.plannedTargetEdge ?? -1)) {
+                  expect(a.y).toBeCloseTo(0.024, 4);
+                  lowCrossSamples += 1;
+                }
+              } else if (a.junction === -1) {
+                expect(a.y).toBeCloseTo(0.024, 4);
+              }
             }
-          } else if (a.junction === -1) {
-            expect(a.y).toBeCloseTo(0.024, 4);
           }
+          expect(lowCrossSamples).toBeGreaterThan(0);
+        } finally {
+          sim.dispose();
         }
-      }
-      expect(lowCrossSamples).toBeGreaterThan(0);
-      sim.dispose();
-    }
+      },
+    );
 
-    const lowSwRuns = planRaisedSidewalks(mkWorld([lowRoad])).runs;
-    const highSwRuns = planRaisedSidewalks(
-      mkWorld([
-        mkRoad(
-          "high-sw-006",
-          [
-            [-50, 0],
-            [50, 0],
-          ],
-          0.06,
-        ),
-      ]),
-    ).runs;
-    for (const runs of [
-      [...lowSwRuns, ...highSwRuns],
-      [...highSwRuns, ...lowSwRuns],
-    ]) {
-      const plan: RaisedSidewalkPlan = {
-        origin: "source",
-        runs,
-        countsByOrigin: { source: runs.length, estimated_procedural: 0 },
-      };
-      const swIdx = createRaisedSidewalkElevationIndex(plan);
-      expect(sampleRaisedSidewalkElevation(swIdx, 0, 4.75, 0.02, 0)).toBeCloseTo(
-        0.02 + SIDEWALK_RISE_METRES,
-        6,
-      );
-      expect(sampleRaisedSidewalkElevation(swIdx, 0, 4.75, 0.06, 0)).toBeCloseTo(
-        0.06 + SIDEWALK_RISE_METRES,
-        6,
-      );
-    }
+    it("prefers the requested sidewalk deck in either insertion order", () => {
+      const lowSwRuns = planRaisedSidewalks(mkWorld([lowRoad])).runs;
+      const highSwRuns = planRaisedSidewalks(
+        mkWorld([
+          mkRoad(
+            "high-sw-006",
+            [
+              [-50, 0],
+              [50, 0],
+            ],
+            0.06,
+          ),
+        ]),
+      ).runs;
+      for (const runs of [
+        [...lowSwRuns, ...highSwRuns],
+        [...highSwRuns, ...lowSwRuns],
+      ]) {
+        const plan: RaisedSidewalkPlan = {
+          origin: "source",
+          runs,
+          countsByOrigin: { source: runs.length, estimated_procedural: 0 },
+        };
+        const swIdx = createRaisedSidewalkElevationIndex(plan);
+        expect(sampleRaisedSidewalkElevation(swIdx, 0, 4.75, 0.02, 0)).toBeCloseTo(
+          0.02 + SIDEWALK_RISE_METRES,
+          6,
+        );
+        expect(sampleRaisedSidewalkElevation(swIdx, 0, 4.75, 0.06, 0)).toBeCloseTo(
+          0.06 + SIDEWALK_RISE_METRES,
+          6,
+        );
+      }
+    });
   });
 
   it("matches split bridge sidewalk ribbon geometry on concave bends without false clipping", () => {

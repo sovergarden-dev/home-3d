@@ -166,6 +166,20 @@ export function parseOsmLengthMetres(raw: string): number | null {
   return roundLengthMetres(value * unitFactor);
 }
 
+function levelProperty(properties: Record<string, unknown>, ...names: string[]) {
+  for (const name of names) {
+    const raw = properties[name];
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+    if (typeof raw === "string" && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw.trim())) {
+      const level = Number(raw);
+      if (Number.isFinite(level)) return level;
+    }
+    throw new Error("GEOJSON_VERTICAL_RANGE_INVALID");
+  }
+  return undefined;
+}
+
 function numberProperty(properties: Record<string, unknown>, ...names: string[]) {
   for (const name of names) {
     const raw = properties[name];
@@ -257,24 +271,44 @@ function resolveVerticalMassing(
   source: Provenance,
   options: NormalizeSourceOptions,
 ) {
-  const levels = numberProperty(properties, "building:levels", "levels");
+  const levels = levelProperty(properties, "building:levels", "levels");
   const explicitHeight = lengthProperty(properties, "height", "building:height");
   const explicitRoofHeightRaw = lengthProperty(properties, "roof:height", "roofHeight");
   const explicitMinHeight = lengthProperty(properties, "min_height", "building:min_height");
-  const minLevel = numberProperty(properties, "building:min_level", "min_level");
+  const minLevel = levelProperty(properties, "building:min_level", "min_level");
   if (
     (explicitMinHeight !== undefined && explicitMinHeight < 0) ||
     (minLevel !== undefined && minLevel < 0) ||
+    (levels !== undefined && minLevel !== undefined && minLevel > levels) ||
     (explicitRoofHeightRaw !== undefined && explicitRoofHeightRaw < 0) ||
     (levels !== undefined && levels < 0)
   ) {
     throw new Error("GEOJSON_VERTICAL_RANGE_INVALID");
   }
   const explicitRoofHeight = explicitRoofHeightRaw;
-  const inferredMinHeight =
-    explicitMinHeight === undefined && minLevel !== undefined
-      ? minLevel * LEVEL_HEIGHT_METRES
-      : undefined;
+  const hasPositiveRoofHeight = explicitRoofHeight !== undefined && explicitRoofHeight > 0;
+  const partTag = properties["building:part"];
+  const classification = hasBuildingTag(partTag) ? partTag : properties["building"];
+  const isRoofOnly =
+    typeof classification === "string" && classification.trim().toLowerCase() === "roof";
+  const measuredRoofSpan =
+    isRoofOnly &&
+    levels === (minLevel ?? 0) &&
+    hasPositiveRoofHeight &&
+    explicitHeight !== undefined &&
+    explicitHeight >= explicitRoofHeight;
+  let inferredMinHeight: number | undefined;
+  if (explicitMinHeight === undefined && measuredRoofSpan) {
+    inferredMinHeight = explicitHeight - explicitRoofHeight;
+  } else if (explicitMinHeight === undefined && minLevel !== undefined) {
+    inferredMinHeight = minLevel * LEVEL_HEIGHT_METRES;
+    if (explicitHeight !== undefined && levels !== undefined && levels > minLevel) {
+      const availableHeight = explicitHeight - (explicitRoofHeight ?? 0);
+      if (availableHeight > 0 && availableHeight - inferredMinHeight <= VERTICAL_EPSILON_METRES) {
+        inferredMinHeight = availableHeight * (minLevel / levels);
+      }
+    }
+  }
   const ownBaseElevation = explicitMinHeight !== undefined ? explicitMinHeight : inferredMinHeight;
   const baseElevationProvenance =
     explicitMinHeight !== undefined
@@ -327,16 +361,21 @@ function resolveVerticalMassing(
       wallHeightProvenance = effectiveBaseIsInferred ? inferredPropertyProvenance(options) : source;
     }
   } else {
-    const rawHeight = levels === undefined ? 0 : levels * LEVEL_HEIGHT_METRES;
-    const hasPositiveRoofHeight = explicitRoofHeight !== undefined && explicitRoofHeight > 0;
-    const isRoofOnlyPart =
-      typeof properties["building:part"] === "string" &&
-      properties["building:part"].trim().toLowerCase() === "roof";
-    if (levels !== undefined) {
-      if (
-        minLevel !== undefined &&
-        (levels < minLevel || (levels <= minLevel && !hasPositiveRoofHeight))
-      ) {
+    const elevatedZeroStorey =
+      explicitMinHeight !== undefined &&
+      ((levels === 0 && explicitMinHeight > VERTICAL_EPSILON_METRES) ||
+        (levels !== undefined && levels === minLevel));
+    const unmeasuredRoofStoreys =
+      isRoofOnly &&
+      levels === (minLevel ?? 0) &&
+      explicitRoofHeight === undefined &&
+      (levelProperty(properties, "roof:levels") ?? 0) > 0;
+    if (isRoofOnly && hasPositiveRoofHeight && (levels === undefined || elevatedZeroStorey)) {
+      wallHeight = rendersPitchedPrism ? 0 : explicitRoofHeight!;
+      wallHeightProvenance = source;
+    } else if (levels !== undefined && !unmeasuredRoofStoreys) {
+      const rawHeight = levels * LEVEL_HEIGHT_METRES;
+      if (levels === minLevel && !hasPositiveRoofHeight) {
         throw new Error("GEOJSON_VERTICAL_RANGE_INVALID");
       }
       const rawSpan =
@@ -370,9 +409,6 @@ function resolveVerticalMassing(
           !rendersPitchedPrism && hasPositiveRoofHeight ? rawSpan + explicitRoofHeight! : rawSpan;
         wallHeightProvenance = inferredPropertyProvenance(options);
       }
-    } else if (isRoofOnlyPart && hasPositiveRoofHeight) {
-      wallHeight = rendersPitchedPrism ? 0 : explicitRoofHeight!;
-      wallHeightProvenance = source;
     } else {
       wallHeight = 0;
       wallHeightProvenance = unknownPropertyProvenance(options);
@@ -383,13 +419,19 @@ function resolveVerticalMassing(
     }
   }
 
+  const needsTotalHeightEvidence =
+    explicitHeight !== undefined &&
+    levels === undefined &&
+    wallHeightProvenance.quality === "inferred";
   return {
     levels,
-    explicitHeight,
     baseElevation: ownBaseElevation,
     baseElevationProvenance,
     wallHeight,
-    wallHeightProvenance,
+    wallAttributes: {
+      wallHeight: wallHeightProvenance,
+      ...(needsTotalHeightEvidence ? { height: source } : {}),
+    },
     roofHeight,
     roofHeightProvenance,
   };
@@ -540,7 +582,7 @@ export function normalizeGeoJsonSourceWithAliases(
           ...(massing.baseElevationProvenance === undefined
             ? {}
             : { baseElevation: massing.baseElevationProvenance }),
-          wallHeight: massing.wallHeightProvenance,
+          ...massing.wallAttributes,
           ...(massing.roofHeightProvenance === undefined
             ? {}
             : { roofHeight: massing.roofHeightProvenance }),
@@ -693,7 +735,7 @@ export function normalizeGeoJsonSourceWithAliases(
         ...(massing.baseElevationProvenance === undefined
           ? {}
           : { baseElevation: massing.baseElevationProvenance }),
-        wallHeight: massing.wallHeightProvenance,
+        ...massing.wallAttributes,
         ...(massing.roofHeightProvenance === undefined
           ? {}
           : { roofHeight: massing.roofHeightProvenance }),

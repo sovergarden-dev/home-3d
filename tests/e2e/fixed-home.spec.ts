@@ -1,13 +1,13 @@
 import { expect, test, type Page } from "@playwright/test";
-import { createRequire } from "node:module";
-
-const require = createRequire(import.meta.url);
-
 async function openHome(page: Page, forceFallback = false) {
   if (forceFallback) {
     await page.addInitScript(() => {
       const original = HTMLCanvasElement.prototype.getContext;
-      HTMLCanvasElement.prototype.getContext = function (type: string, ...args: unknown[]) {
+      HTMLCanvasElement.prototype.getContext = function (
+        this: HTMLCanvasElement,
+        type: string,
+        ...args: unknown[]
+      ) {
         if (type === "webgl2") return null;
         return Reflect.apply(original, this, [type, ...args]);
       } as typeof original;
@@ -16,6 +16,23 @@ async function openHome(page: Page, forceFallback = false) {
   await page.goto("/");
   await expect(page.locator("#scene-root")).toHaveAttribute("data-scene-state", /ready|fallback/, {
     timeout: 60000,
+  });
+}
+
+async function cameraTargetsHome(page: Page): Promise<boolean> {
+  return page.evaluate(async () => {
+    const path = "/src/world/cameraPresets.ts";
+    const source = performance
+      .getEntriesByType("resource")
+      .find((entry) => new URL(entry.name).pathname === path);
+    const { readCurrentCameraPose }: typeof import("../../src/world/cameraPresets") = await import(
+      source?.name ?? path
+    );
+    const pose = readCurrentCameraPose();
+    if (!pose) throw new Error("Missing live camera pose");
+    const horizontalOffset = Math.hypot(pose.target[0], pose.target[2]);
+    if (!Number.isFinite(horizontalOffset)) throw new Error("Invalid camera target");
+    return horizontalOffset === 0;
   });
 }
 
@@ -90,19 +107,11 @@ test("time, weather, camera and language controls update the fixed-home view", a
     await soundToggle.click();
     await expect(soundToggle).toHaveAttribute("aria-pressed", "false");
 
-    await page.getByRole("button", { name: "Phố thật", exact: true }).click();
-    const { origin } = require("../../src/world/data/homeNeighborhood.georef.json") as {
-      origin: { latitude: number; longitude: number };
-    };
-    const preview = page.getByTestId("real-street-preview");
-    await expect(preview).toBeVisible();
-    const coords = (await preview.innerText()).match(/(-?\d+\.\d{6}), (-?\d+\.\d{6})/);
-    expect(
-      coords !== null &&
-        Math.abs(Number(coords[1]) - origin.latitude) < 0.001 &&
-        Math.abs(Number(coords[2]) - origin.longitude) < 0.001,
-    ).toBe(true);
-    await page.getByRole("button", { name: "Hủy", exact: true }).click();
+    await page.getByRole("button", { name: "Về nhà mình", exact: true }).click();
+    await expect(page.getByTestId("demo-scene")).toHaveAttribute("data-camera-settled", "true", {
+      timeout: 30000,
+    });
+    expect(await cameraTargetsHome(page)).toBe(true);
   } else {
     await expect(page.getByRole("radio", { name: "Mặt bằng", exact: true })).toBeDisabled();
   }
@@ -283,11 +292,15 @@ test("Plan can pan, then home reset returns to the home-centred Diorama", async 
   await page.getByRole("radio", { name: "Mặt bằng", exact: true }).click();
   const canvas = page.locator("#scene-root canvas");
   await canvas.focus();
+  expect(await cameraTargetsHome(page)).toBe(true);
   await page.keyboard.press("ArrowRight");
   await expect(scene).toHaveAttribute("data-plan-pan-revision", /[1-9]/);
+  expect(await cameraTargetsHome(page)).toBe(false);
   await page.getByRole("button", { name: "Về nhà mình", exact: true }).click();
   await expect(page.locator("main")).toHaveAttribute("data-view-mode", "diorama");
   await expect(scene).toHaveAttribute("data-camera-type", "PerspectiveCamera");
+  await expect(scene).toHaveAttribute("data-camera-settled", "true", { timeout: 30000 });
+  expect(await cameraTargetsHome(page)).toBe(true);
 });
 
 test("owner-provided OSM neighborhood renders and survives a route remount", async ({ page }) => {

@@ -14,18 +14,49 @@ export function ringWithoutClosure(ring: LinearRing) {
 }
 
 export function signedRingArea(ring: LinearRing) {
-  const points = ringWithoutClosure(ring);
+  return signedAreaPrefix(ring, ring.length);
+}
+
+function signedAreaPrefix(points: LinearRing, length: number): number {
+  const count = length > 1 && samePosition(points[0]!, points[length - 1]!) ? length - 1 : length;
   let twiceArea = 0;
-  for (let index = 0; index < points.length; index += 1) {
+  for (let index = 0; index < count; index += 1) {
     const current = points[index]!;
-    const next = points[(index + 1) % points.length]!;
+    const next = points[(index + 1) % count]!;
     twiceArea += current[0] * next[1] - next[0] * current[1];
   }
   return twiceArea / 2;
 }
 
+function orientationXZ(a: Position2, b: Position2, cx: number, cz: number) {
+  return (b[0] - a[0]) * (cz - a[1]) - (b[1] - a[1]) * (cx - a[0]);
+}
+
 function orientation(a: Position2, b: Position2, c: Position2) {
-  return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  return orientationXZ(a, b, c[0], c[1]);
+}
+
+function pointOnSegmentXZ(
+  x: number,
+  z: number,
+  start: Position2,
+  end: Position2,
+  boundaryMetres?: number,
+) {
+  const pad = boundaryMetres ?? EPSILON;
+  if (
+    x < Math.min(start[0], end[0]) - pad ||
+    x > Math.max(start[0], end[0]) + pad ||
+    z < Math.min(start[1], end[1]) - pad ||
+    z > Math.max(start[1], end[1]) + pad
+  )
+    return false;
+  const cross = Math.abs(orientationXZ(start, end, x, z));
+  if (boundaryMetres === undefined) return cross <= EPSILON;
+  const dx = end[0] - start[0],
+    dz = end[1] - start[1];
+  if (cross > pad * (Math.abs(dx) + Math.abs(dz))) return false;
+  return cross <= pad * Math.hypot(dx, dz);
 }
 
 function pointOnSegment(
@@ -34,20 +65,7 @@ function pointOnSegment(
   end: Position2,
   boundaryMetres?: number,
 ) {
-  const pad = boundaryMetres ?? EPSILON;
-  if (
-    point[0] < Math.min(start[0], end[0]) - pad ||
-    point[0] > Math.max(start[0], end[0]) + pad ||
-    point[1] < Math.min(start[1], end[1]) - pad ||
-    point[1] > Math.max(start[1], end[1]) + pad
-  )
-    return false;
-  const cross = Math.abs(orientation(start, end, point));
-  if (boundaryMetres === undefined) return cross <= EPSILON;
-  const dx = end[0] - start[0],
-    dz = end[1] - start[1];
-  if (cross > pad * (Math.abs(dx) + Math.abs(dz))) return false;
-  return cross <= pad * Math.hypot(dx, dz);
+  return pointOnSegmentXZ(point[0], point[1], start, end, boundaryMetres);
 }
 
 export function segmentsCrossProper(
@@ -67,6 +85,13 @@ export function segmentsCrossProper(
 }
 
 export function segmentsIntersect(a: Position2, b: Position2, c: Position2, d: Position2) {
+  if (
+    Math.max(a[0], b[0]) + EPSILON < Math.min(c[0], d[0]) ||
+    Math.max(c[0], d[0]) + EPSILON < Math.min(a[0], b[0]) ||
+    Math.max(a[1], b[1]) + EPSILON < Math.min(c[1], d[1]) ||
+    Math.max(c[1], d[1]) + EPSILON < Math.min(a[1], b[1])
+  )
+    return false;
   const o1 = orientation(a, b, c);
   const o2 = orientation(a, b, d);
   const o3 = orientation(c, d, a);
@@ -77,7 +102,8 @@ export function segmentsIntersect(a: Position2, b: Position2, c: Position2, d: P
   if (Math.abs(o3) <= EPSILON && pointOnSegment(a, c, d)) return true;
   if (Math.abs(o4) <= EPSILON && pointOnSegment(b, c, d)) return true;
 
-  return o1 > 0 !== o2 > 0 && o3 > 0 !== o4 > 0;
+  // A zero orientation off the segment is a contact with the extended line only.
+  return ((o1 < 0 && o2 > 0) || (o1 > 0 && o2 < 0)) && ((o3 < 0 && o4 > 0) || (o3 > 0 && o4 < 0));
 }
 
 export function ringEdges(ring: LinearRing): [Position2, Position2][] {
@@ -109,7 +135,7 @@ export function isSimpleRing(ring: LinearRing) {
   return true;
 }
 
-export function pointInRing(point: Position2, ring: LinearRing, boundaryMetres?: number) {
+function pointInRingXZ(x: number, z: number, ring: LinearRing, boundaryMetres?: number) {
   const count =
     ring.length > 1 && samePosition(ring[0]!, ring[ring.length - 1]!)
       ? ring.length - 1
@@ -118,11 +144,11 @@ export function pointInRing(point: Position2, ring: LinearRing, boundaryMetres?:
   for (let index = 0, previous = count - 1; index < count; previous = index++) {
     const currentPoint = ring[index]!;
     const previousPoint = ring[previous]!;
-    if (pointOnSegment(point, previousPoint, currentPoint, boundaryMetres)) return true;
+    if (pointOnSegmentXZ(x, z, previousPoint, currentPoint, boundaryMetres)) return true;
     const intersects =
-      currentPoint[1] > point[1] !== previousPoint[1] > point[1] &&
-      point[0] <
-        ((previousPoint[0] - currentPoint[0]) * (point[1] - currentPoint[1])) /
+      currentPoint[1] > z !== previousPoint[1] > z &&
+      x <
+        ((previousPoint[0] - currentPoint[0]) * (z - currentPoint[1])) /
           (previousPoint[1] - currentPoint[1]) +
           currentPoint[0];
     if (intersects) inside = !inside;
@@ -130,16 +156,29 @@ export function pointInRing(point: Position2, ring: LinearRing, boundaryMetres?:
   return inside;
 }
 
+export function pointInRing(point: Position2, ring: LinearRing, boundaryMetres?: number) {
+  return pointInRingXZ(point[0], point[1], ring, boundaryMetres);
+}
+
+export function pointInPolygonXZ(
+  x: number,
+  z: number,
+  polygon: PolygonGeometry,
+  boundaryMetres?: number,
+) {
+  const rings = polygon.coordinates;
+  if (!rings[0] || !pointInRingXZ(x, z, rings[0], boundaryMetres)) return false;
+  for (let i = 1; i < rings.length; i++)
+    if (pointInRingXZ(x, z, rings[i]!, boundaryMetres)) return false;
+  return true;
+}
+
 export function pointInPolygon(
   point: Position2,
   polygon: PolygonGeometry,
   boundaryMetres?: number,
 ) {
-  const rings = polygon.coordinates;
-  if (!rings[0] || !pointInRing(point, rings[0], boundaryMetres)) return false;
-  for (let i = 1; i < rings.length; i++)
-    if (pointInRing(point, rings[i]!, boundaryMetres)) return false;
-  return true;
+  return pointInPolygonXZ(point[0], point[1], polygon, boundaryMetres);
 }
 
 export function polygonsOf(geometry: SurfaceGeometry): PolygonGeometry[] {
@@ -196,43 +235,58 @@ function polygonsIntersect(a: PolygonGeometry, b: PolygonGeometry) {
   return Boolean((aProbe && pointInPolygon(aProbe, b)) || (bProbe && pointInPolygon(bProbe, a)));
 }
 
-// Clip a subject polygon against a directed line p1 -> p2 (keeps left side: orientation >= -EPSILON)
-function clipPolygonAgainstLine(
+function clipPolygonAgainstLine(poly: Position2[], p1: Position2, p2: Position2): Position2[] {
+  const out: Position2[] = [];
+  clipPolygonAgainstLineInto(poly, poly.length, p1, p2, out, false);
+  return out;
+}
+
+function clipPolygonAgainstLineInto(
   poly: Position2[],
+  count: number,
   p1: Position2,
   p2: Position2,
-  tolerance = 1e-8,
-): Position2[] {
-  if (poly.length === 0) return [];
-  const out: Position2[] = [];
+  out: Position2[],
+  preallocated: boolean,
+): number {
   const dx = p2[0] - p1[0];
   const dy = p2[1] - p1[1];
-
-  const isLeft = (p: Position2) => dx * (p[1] - p1[1]) - dy * (p[0] - p1[0]) >= -tolerance;
-
-  const lineIntersect = (a: Position2, b: Position2): Position2 => {
-    const dpx = b[0] - a[0];
-    const dpy = b[1] - a[1];
-    const denom = dx * dpy - dy * dpx;
-    if (Math.abs(denom) < 1e-10) return a;
-    const t = ((a[0] - p1[0]) * dpy - (a[1] - p1[1]) * dpx) / denom;
-    return [p1[0] + t * dx, p1[1] + t * dy];
-  };
-
-  for (let i = 0; i < poly.length; i++) {
+  let written = 0;
+  for (let i = 0; i < count; i++) {
     const cur = poly[i]!;
-    const prev = poly[(i - 1 + poly.length) % poly.length]!;
-    const curInside = isLeft(cur);
-    const prevInside = isLeft(prev);
-
+    const prev = poly[(i - 1 + count) % count]!;
+    const sideA = orientation(p1, p2, prev);
+    const sideB = orientation(p1, p2, cur);
+    const prevInside = sideA >= 0;
+    const curInside = sideB >= 0;
+    if (prevInside !== curInside) {
+      const dpx = cur[0] - prev[0];
+      const dpy = cur[1] - prev[1];
+      const denom = dx * dpy - dy * dpx;
+      const hit: Position2 = preallocated ? out[written]! : [0, 0];
+      if (Math.abs(denom) < 1e-10) {
+        const u = sideA / (sideA - sideB);
+        hit[0] = prev[0] + u * dpx;
+        hit[1] = prev[1] + u * dpy;
+      } else {
+        const t = ((prev[0] - p1[0]) * dpy - (prev[1] - p1[1]) * dpx) / denom;
+        hit[0] = p1[0] + t * dx;
+        hit[1] = p1[1] + t * dy;
+      }
+      out[written++] = hit;
+    }
     if (curInside) {
-      if (!prevInside) out.push(lineIntersect(prev, cur));
-      out.push(cur);
-    } else if (prevInside) {
-      out.push(lineIntersect(prev, cur));
+      if (preallocated) {
+        const target = out[written]!;
+        target[0] = cur[0];
+        target[1] = cur[1];
+      } else {
+        out[written] = cur;
+      }
+      written++;
     }
   }
-  return out;
+  return written;
 }
 
 // Compute the exact convex intersection of two convex polygons
@@ -249,8 +303,39 @@ function convexPolygonIntersection(convexA: Position2[], convexB: Position2[]): 
 }
 
 export function convexIntersectionArea(subject: Position2[], clipper: Position2[]): number {
-  const intersection = convexPolygonIntersection(subject, clipper);
+  const boundary = cleanConvexPolygon(clipper);
+  if (boundary.length < 3) return 0;
+  const intersection = convexPolygonIntersection(subject, boundary);
   return intersection.length < 3 ? 0 : Math.abs(signedRingArea(intersection));
+}
+
+// Each clipping half-plane can add at most one vertex to a convex subject.
+export function createConvexIntersectionAreaSampler(
+  maxSubjectVertices: number,
+  maxBoundaryVertices: number,
+) {
+  const capacity = maxSubjectVertices + maxBoundaryVertices;
+  const first = Array.from({ length: capacity }, (): Position2 => [0, 0]);
+  const second = Array.from({ length: capacity }, (): Position2 => [0, 0]);
+  return (subject: Position2[], cleanBoundary: readonly Position2[]): number => {
+    if (subject.length < 3 || cleanBoundary.length < 3) return 0;
+    let input = subject;
+    let count = subject.length;
+    for (let i = 0; i < cleanBoundary.length; i++) {
+      const output = input === first ? second : first;
+      count = clipPolygonAgainstLineInto(
+        input,
+        count,
+        cleanBoundary[i]!,
+        cleanBoundary[(i + 1) % cleanBoundary.length]!,
+        output,
+        true,
+      );
+      if (count < 3) return 0;
+      input = output;
+    }
+    return Math.abs(signedAreaPrefix(input, count));
+  };
 }
 
 export function convexSurfacePieces(polygon: PolygonGeometry): Position2[][] {
@@ -305,7 +390,7 @@ export function triangulateSimplePolygon(ring: LinearRing): Position2[][] {
         const c2 = (next[0] - cur[0]) * (pt[1] - cur[1]) - (next[1] - cur[1]) * (pt[0] - cur[0]);
         const c3 =
           (prev[0] - next[0]) * (pt[1] - next[1]) - (prev[1] - next[1]) * (pt[0] - next[0]);
-        if (c1 > 1e-8 && c2 > 1e-8 && c3 > 1e-8) {
+        if (c1 >= 0 && c2 >= 0 && c3 >= 0) {
           containsPoint = true;
           break;
         }
@@ -505,19 +590,23 @@ function aabbOverlap(
 
 export function subtractConvexPolygon(
   subject: Position2[],
-  clipper: readonly Position2[],
+  clip: readonly Position2[],
+  onIntersection?: (vertices: Position2[]) => void,
 ): Position2[][] {
   const outsidePieces: Position2[][] = [];
+  const clipper = cleanConvexPolygon(clip);
+  if (clipper.length < 3) return [subject];
   let remaining = subject;
   for (let i = 0; i < clipper.length; i += 1) {
     const e0 = clipper[i]!;
     const e1 = clipper[(i + 1) % clipper.length]!;
     // A shared tolerance band would put narrow strips in both halves of the partition.
-    const outside = cleanConvexPolygon(clipPolygonAgainstLine(remaining, e1, e0, 0));
+    const outside = cleanConvexPolygon(clipPolygonAgainstLine(remaining, e1, e0));
     if (outside.length >= 3) outsidePieces.push(outside);
-    remaining = cleanConvexPolygon(clipPolygonAgainstLine(remaining, e0, e1, 0));
+    remaining = cleanConvexPolygon(clipPolygonAgainstLine(remaining, e0, e1));
     if (remaining.length < 3) break;
   }
+  if (remaining.length >= 3) onIntersection?.(remaining);
   return outsidePieces;
 }
 

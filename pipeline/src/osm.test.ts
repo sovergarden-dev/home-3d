@@ -13,6 +13,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,9 +28,15 @@ import { normalizeGeoJsonSource, normalizeGeoJsonSourceWithAliases } from "./nor
 import {
   DEFAULT_PUBLISHED_FILE_MODE,
   recoverWriteJournal,
+  resolveRebuildLockPath,
   sweepTargetTempFiles,
+  withRebuildLock,
 } from "./rebuild-home-300m";
-import { signedRingArea, validateSurfaceGeometry } from "../../src/world/geometry";
+import {
+  renderedBuildingElementTopElevation,
+  signedRingArea,
+  validateSurfaceGeometry,
+} from "../../src/world/geometry";
 import {
   osmOverpassToGeoJson,
   osmOverpassToGeoJsonWithDiagnostics,
@@ -2044,7 +2051,7 @@ test.skipIf(process.platform === "win32")(
   },
 );
 
-test("fetchOsmBuildingsSnapshot rejects /full.json responses that downgrade node, way, or relation versions", async () => {
+test("rejects downgraded or contradictory OSM element revisions before publication", async () => {
   const origin = { latitude: 0.4, longitude: 0.6 };
   const makeBaseMap = () => ({
     version: 0.6,
@@ -2133,6 +2140,42 @@ test("fetchOsmBuildingsSnapshot rejects /full.json responses that downgrade node
   await expect(
     fetchOsmBuildingsSnapshot({ fetchFn: fetchWith(makeFullPayload({ relVersion: 3.5 })), origin }),
   ).rejects.toThrow("OSM_RELATION_FULL_700_INVALID_ELEMENT_VERSION");
+
+  const complete = makeFullPayload({});
+  const dir = mkdtempSync(path.join(tmpdir(), "osm-revision-conflict-"));
+  try {
+    const targetPath = path.join(dir, "snapshot.offsets.json");
+    await refreshOsmBuildingsSnapshot({ origin, targetPath, fetchFn: fetchWith(complete) });
+    const previous = readFileSync(targetPath);
+    for (const [id, change, reason] of [
+      [1, { lon: origin.longitude - 1e-7 }, "NODE_1"],
+      [100, { nodes: [1, 4, 3, 2, 1] }, "WAY_100"],
+      [700, { tags: { type: "multipolygon", building: "yes", height: "9" } }, "REL_700"],
+      [
+        700,
+        {
+          members: [
+            { type: "way", ref: 100, role: "" },
+            { type: "way", ref: 101, role: "inner" },
+          ],
+        },
+        "REL_700",
+      ],
+    ] as const) {
+      const conflict = {
+        ...complete,
+        elements: complete.elements.map((element) =>
+          element.id === id ? { ...element, ...change } : element,
+        ),
+      };
+      await expect(
+        refreshOsmBuildingsSnapshot({ origin, targetPath, fetchFn: fetchWith(conflict) }),
+      ).rejects.toThrow("OSM_CONCURRENT_REVISION_DRIFT_" + reason);
+      expect(readFileSync(targetPath).equals(previous)).toBe(true);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("rejects self-intersecting and zero-area standalone OSM building rings through the diagnostic gate", async () => {
@@ -2192,6 +2235,34 @@ test("rejects self-intersecting and zero-area standalone OSM building rings thro
   await expect(
     fetchOsmBuildingsSnapshot({ fetchFn: makeMockFetch(zeroAreaSnapshot), origin }),
   ).rejects.toThrow("OSM_MULTIPOLYGON_VALIDATION_FAILED");
+});
+
+test("snapshot publication through a directory alias contends with the repository rebuild lock", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "osm-lock-alias-"));
+  try {
+    const canonical = path.join(root, "pipeline/data/home-300m");
+    const mixed = path.join(root, "PiPeLiNe/DaTa/HoMe-300M");
+    mkdirSync(canonical, { recursive: true });
+    if (!existsSync(mixed)) {
+      mkdirSync(path.dirname(mixed), { recursive: true });
+      symlinkSync(canonical, mixed, process.platform === "win32" ? "junction" : "dir");
+    }
+    const name = "fixture.offsets.json";
+    const target = path.join(canonical, name);
+    const alias = path.join(mixed, name);
+    writeSnapshotAtomically(target, "before");
+    const publish = () => writeSnapshotAtomically(alias, "after");
+    withRebuildLock(resolveRebuildLockPath(root), () => {
+      expect(publish).toThrow("REBUILD_LOCK_BUSY");
+      expect(readFileSync(target, "utf8")).toBe("before");
+      expect(readdirSync(canonical)).toEqual([name]);
+    });
+    publish();
+    expect(readFileSync(target, "utf8")).toBe("after");
+    expect(readdirSync(canonical)).toEqual([name]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("refreshOsmBuildingsSnapshot serializes acquisition with publication and rejects stale fetchedAt overwrites", async () => {
@@ -2723,6 +2794,137 @@ test("fetchOsmBuildingsSnapshot preserves building:min_height through normalizat
   expect(world.buildings[0]?.baseElevation).toBe(15);
   expect(world.buildings[0]?.wallHeight).toBe(5);
 });
+
+test("preserves an explicit total when the default storey height would invert an inferred base", async () => {
+  const { origin, outerNodes } = discardedProbeFixture();
+  const way = {
+    type: "way",
+    id: 20,
+    nodes: [5, 6, 7, 8, 5],
+    tags: {
+      building: "yes",
+      height: "15",
+      "building:levels": "6",
+      "building:min_level": "5",
+      "roof:shape": "flat",
+    },
+  };
+  const { check } = await fetchOsmBuildingsSnapshot({
+    origin,
+    fetchFn: (async () => Response.json({ elements: [...outerNodes, way] })) as typeof fetch,
+  });
+  const options = {
+    origin,
+    datasetRevision: "storey-height-fixture",
+    source: { kind: "osm" as const, revision: "fixture", licence: "ODbL-1.0" },
+  };
+  const { buildings } = normalizeGeoJsonSource(check.collection, options);
+  expect(buildings).toHaveLength(1);
+  const building = buildings[0]!;
+  expect(building.levels).toBe(6);
+  expect(building.baseElevation).toBeCloseTo(12.5, 6);
+  expect(building.wallHeight).toBeCloseTo(2.5, 6);
+  expect(building.attributes?.["baseElevation"]?.quality).toBe("inferred");
+  expect(building.attributes?.["wallHeight"]?.quality).toBe("inferred");
+  expect(building.attributes?.["levels"]?.quality).toBe("source_only");
+  expect(renderedBuildingElementTopElevation(building, 0).topY).toBeCloseTo(15, 6);
+  const feature = check.collection.features[0]!;
+  expect(() =>
+    normalizeGeoJsonSource(
+      {
+        type: "FeatureCollection",
+        features: [{ ...feature, properties: { ...feature.properties, min_height: "16" } }],
+      },
+      options,
+    ),
+  ).toThrow("GEOJSON_VERTICAL_RANGE_INVALID");
+});
+
+for (const asPart of [false, true]) {
+  test(`retains an elevated ${asPart ? "roof part" : "standalone roof"} with declared roof levels and unknown thickness`, async () => {
+    const { origin, outerNodes } = discardedProbeFixture();
+    const parent = { type: "way", id: 20, nodes: [5, 6, 7, 8, 5], tags: { building: "yes" } };
+    const tags: Record<string, string> = {
+      ...(asPart ? { "building:part": "roof", "building:parent": "way/20" } : { building: "roof" }),
+      "building:levels": "0",
+      "roof:levels": "1",
+      "roof:shape": "flat",
+      min_height: "9",
+    };
+    const acquire = (roofTags: Record<string, string>) =>
+      fetchOsmBuildingsSnapshot({
+        origin,
+        fetchFn: (async () =>
+          Response.json({
+            elements: [
+              ...outerNodes,
+              ...(asPart ? [parent] : []),
+              { type: "way", id: 21, nodes: parent.nodes, tags: roofTags },
+            ],
+          })) as typeof fetch,
+      });
+    const { check } = await acquire(tags);
+    expect(check.diagnostics).toEqual([]);
+    expect(
+      check.collection.features.find(({ id }) => id === "way/21")?.properties?.["roof:levels"],
+    ).toBe("1");
+    const { buildings } = normalizeGeoJsonSource(check.collection, {
+      origin,
+      datasetRevision: "roof-levels-fixture",
+      source: { kind: "osm", revision: "fixture", licence: "ODbL-1.0" },
+    });
+    expect(buildings).toHaveLength(1);
+    if (asPart) expect(buildings[0]!.parts).toHaveLength(1);
+    const roof = asPart ? buildings[0]!.parts![0]! : buildings[0]!;
+    expect(roof).toMatchObject({ baseElevation: 9, levels: 0, wallHeight: 0 });
+    expect(roof.roofHeight).toBeUndefined();
+    expect(roof.attributes?.["baseElevation"]?.quality).toBe("source_only");
+    expect(roof.attributes?.["levels"]?.quality).toBe("source_only");
+    expect(roof.attributes?.["wallHeight"]?.quality).toBe("unknown");
+    await expect(acquire({ ...tags, height: "8" })).rejects.toThrow(
+      "GEOJSON_VERTICAL_RANGE_INVALID",
+    );
+  });
+}
+
+for (const [shape, wallHeight, roofHeight] of [
+  ["flat", 2.5, undefined],
+  ["gabled", 0, 2.5],
+] as const) {
+  test(`acquires an elevated zero-storey standalone ${shape} roof at its source height`, async () => {
+    const { origin, outerNodes } = discardedProbeFixture();
+    const roof = {
+      type: "way",
+      id: 20,
+      nodes: [5, 6, 7, 8, 5],
+      tags: {
+        building: "roof",
+        "building:levels": "0",
+        min_height: "9",
+        "roof:shape": shape,
+        "roof:height": "2.5",
+      },
+    };
+    const { check } = await fetchOsmBuildingsSnapshot({
+      origin,
+      fetchFn: (async () => Response.json({ elements: [...outerNodes, roof] })) as typeof fetch,
+    });
+    const { buildings } = normalizeGeoJsonSource(check.collection, {
+      origin,
+      datasetRevision: "standalone-roof",
+      source: { kind: "osm", revision: "1", licence: "ODbL-1.0" },
+    });
+    expect(buildings).toHaveLength(1);
+    const building = buildings[0]!;
+    expect(building).toMatchObject({ baseElevation: 9, levels: 0, roofType: shape, wallHeight });
+    expect(building.roofHeight).toBe(roofHeight);
+    expect(renderedBuildingElementTopElevation(building, 0)).toEqual({
+      baseY: 9,
+      topY: 11.5,
+      heightKnown: true,
+    });
+  });
+}
 
 test("infers a blank-role courtyard hole even when an inner island touches its corner vertex", () => {
   const baseElements = [
@@ -3715,7 +3917,7 @@ test("fetchOsmBuildingsSnapshot serializes only validated boundary members with 
             {
               type: "relation",
               id: 722,
-              version: 1,
+              version: 2,
               tags: { type: "multipolygon", building: "yes" },
               members: [
                 { type: "way", ref: 101, role: " outer ", extraFull: "leak_full" },
@@ -4216,7 +4418,7 @@ test("fetches /full.json when an untagged multipolygon relation has an in-box in
   }
 });
 
-test("discarding a speculative non-building multipolygon probe still retains standalone building ways supplied by /full.json", async () => {
+function discardedProbeFixture() {
   const origin = { latitude: 0.418, longitude: 0.631, elevation: 0 };
   const innerNodes = [
     { type: "node" as const, id: 1, lon: 0.6311, lat: 0.4181, version: 1 },
@@ -4230,6 +4432,69 @@ test("discarding a speculative non-building multipolygon probe still retains sta
     { type: "node" as const, id: 7, lon: 0.6313, lat: 0.4183, version: 1 },
     { type: "node" as const, id: 8, lon: 0.631, lat: 0.4183, version: 1 },
   ];
+  return { origin, innerNodes, outerNodes };
+}
+
+for (const lookup of ["probe", "parent"] as const) {
+  const acquire = (sharedVersion: number) => {
+    const { origin, innerNodes, outerNodes } = discardedProbeFixture();
+    const inner = { type: "way", id: 10, nodes: [1, 2, 3, 4, 1] };
+    const outer = { type: "way", id: 20, nodes: [5, 6, 7, 8, 5] };
+    const building = { ...outer, id: 30, tags: { building: "yes" } };
+    const relation = {
+      type: "relation",
+      id: 300,
+      tags: { type: "multipolygon" },
+      members: [
+        { type: "way", ref: outer.id, role: "outer" },
+        { type: "way", ref: inner.id, role: "inner" },
+      ],
+    };
+    const trigger =
+      lookup === "probe"
+        ? [relation]
+        : [
+            ...innerNodes,
+            {
+              ...inner,
+              tags: { "building:part": "yes", "building:parent": `relation/${relation.id}` },
+            },
+          ];
+    const fetchFn = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/map.json")) {
+        return Response.json({ elements: [...outerNodes, building, ...trigger] });
+      }
+      if (url.endsWith(`/relation/${relation.id}/full.json`)) {
+        return Response.json({
+          elements: [
+            { ...outerNodes[0]!, version: sharedVersion },
+            ...outerNodes.slice(1),
+            ...innerNodes,
+            outer,
+            inner,
+            relation,
+          ],
+        });
+      }
+      return new Response(null, { status: 404 });
+    }) as typeof fetch;
+    return fetchOsmBuildingsSnapshot({ origin, fetchFn });
+  };
+
+  test(`rejects shared node revision drift from a discarded ${lookup} relation`, async () => {
+    await expect(acquire(2)).rejects.toThrow("OSM_CONCURRENT_REVISION_DRIFT_WAY_30");
+  });
+
+  test(`retains the standalone building when a discarded ${lookup} relation shares unchanged nodes`, async () => {
+    const { snapshot, check } = await acquire(1);
+    expect(snapshot.elements.map(({ id }) => id)).toEqual([5, 6, 7, 8, 30]);
+    expect(check.collection.features.map(({ id }) => id)).toEqual(["way/30"]);
+  });
+}
+
+test("discarding a speculative non-building multipolygon probe still retains standalone building ways supplied by /full.json", async () => {
+  const { origin, innerNodes, outerNodes } = discardedProbeFixture();
   const fetchFn = (async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.includes("/map.json")) {
@@ -4276,7 +4541,7 @@ test("discarding a speculative non-building multipolygon probe still retains sta
             {
               type: "relation",
               id: 300,
-              version: 1,
+              version: 2,
               tags: { type: "multipolygon", landuse: "residential" },
               members: [
                 { type: "way", ref: 20, role: "outer" },
@@ -4751,7 +5016,7 @@ test("skips legacy building inference for explicit building=no multipolygons and
             {
               type: "relation",
               id: 885,
-              version: 1,
+              version: 2,
               tags: { type: "multipolygon", building: "no" },
               members: [
                 { type: "way", ref: 886, role: "outer" },
@@ -5343,6 +5608,272 @@ test("fetchOsmBuildingsSnapshot rejects non-string relation member roles, invali
   }
 });
 
+for (const stale of ["node", "way", "relation"] as const) {
+  test(`rejects a stale ${stale} observed only in an earlier full response`, async () => {
+    const { origin, outerNodes } = discardedProbeFixture();
+    const outer = { type: "way", id: 20, version: 2, nodes: [5, 6, 7, 8, 5] };
+    const boundary = { type: "way", ref: outer.id, role: "outer" };
+    const probe = {
+      type: "relation",
+      id: 200,
+      tags: { type: "multipolygon" },
+      members: [boundary],
+    };
+    const building = {
+      ...probe,
+      id: 300,
+      version: 2,
+      tags: { type: "multipolygon", building: "yes" },
+    };
+    const observed = { ...building, version: 3, tags: { type: "building" }, members: [] };
+    const first =
+      stale === "relation"
+        ? {
+            ...probe,
+            tags: {
+              type: "multipolygon",
+              "building:part": "yes",
+              "building:parent": "relation/300",
+            },
+            members: [boundary, { type: "relation", ref: 300, role: "parent" }],
+          }
+        : probe;
+    const fetchFn = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/map.json"))
+        return Response.json({ elements: stale === "relation" ? [first] : [first, building] });
+      if (url.endsWith("/relation/200/full.json"))
+        return Response.json({
+          elements: [
+            ...outerNodes.map((n) => ({ ...n, version: 2 })),
+            outer,
+            first,
+            ...(stale === "relation" ? [observed] : []),
+          ],
+        });
+      if (url.endsWith("/relation/300/full.json"))
+        return Response.json({
+          elements: [
+            ...outerNodes.map((n) => ({ ...n, version: stale === "node" && n.id === 5 ? 1 : 2 })),
+            { ...outer, version: stale === "way" ? 1 : 2 },
+            building,
+          ],
+        });
+      return new Response(null, { status: 404 });
+    }) as typeof fetch;
+    const dir = mkdtempSync(path.join(tmpdir(), "osm-full-version-"));
+    try {
+      const targetPath = path.join(dir, "snapshot.offsets.json");
+      writeFileSync(targetPath, "previous");
+      const reason = { node: "NODE_300_5", way: "WAY_300_20", relation: "REL_300" }[stale];
+      await expect(refreshOsmBuildingsSnapshot({ origin, targetPath, fetchFn })).rejects.toThrow(
+        "OSM_RELATION_FULL_STALE_" + reason,
+      );
+      expect(readFileSync(targetPath, "utf8") === "previous").toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("rejects an ancillary revision that promotes an excluded multipolygon before publication", async () => {
+  const { origin, outerNodes } = discardedProbeFixture();
+  const excluded = {
+    type: "relation",
+    id: 200,
+    version: 1,
+    tags: { type: "multipolygon", building: "no" },
+    members: [{ type: "way", ref: 20, role: "outer" }],
+  };
+  const incomplete = {
+    type: "relation",
+    id: 300,
+    version: 1,
+    tags: { type: "multipolygon", building: "yes" },
+    members: [
+      { type: "way", ref: 21, role: "outer" },
+      { type: "relation", ref: excluded.id, role: "subarea" },
+    ],
+  };
+  const existingWay = { type: "way", id: 20, version: 1, nodes: [5, 6, 7, 5] };
+  const missingWay = { type: "way", id: 21, version: 1, nodes: [5, 7, 8, 5] };
+  const dir = mkdtempSync(path.join(tmpdir(), "osm-ancillary-revision-"));
+  try {
+    const targetPath = path.join(dir, "snapshot.offsets.json");
+    const refresh = (member: typeof excluded) =>
+      refreshOsmBuildingsSnapshot({
+        origin,
+        targetPath,
+        fetchFn: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("/map.json")) {
+            return Response.json({ elements: [...outerNodes, existingWay, excluded, incomplete] });
+          }
+          if (url.endsWith("/relation/300/full.json")) {
+            return Response.json({ elements: [...outerNodes, missingWay, member, incomplete] });
+          }
+          return new Response(null, { status: 404 });
+        }) as typeof fetch,
+      });
+    expect((await refresh(excluded)).geoJsonFeatures).toBe(1);
+    const previous = readFileSync(targetPath);
+    await expect(
+      refresh({
+        ...excluded,
+        version: 2,
+        tags: { ...excluded.tags, building: "yes" },
+      }),
+    ).rejects.toThrow("OSM_CONCURRENT_REVISION_DRIFT_REL_200");
+    expect(readFileSync(targetPath).equals(previous)).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("refreshes a complete relation when another full response advances its height revision", async () => {
+  const { origin, innerNodes, outerNodes } = discardedProbeFixture();
+  const outer = { type: "way", id: 20, version: 1, nodes: [5, 6, 7, 8, 5] };
+  const inner = { type: "way", id: 10, version: 1, nodes: [1, 2, 3, 4, 1] };
+  const selected = {
+    type: "relation",
+    id: 100,
+    version: 1,
+    tags: { type: "multipolygon", building: "yes", height: "6" },
+    members: [{ type: "way", ref: outer.id, role: "outer" }],
+  };
+  const newer = { ...selected, version: 2, tags: { ...selected.tags, height: "9" } };
+  const incomplete = {
+    ...selected,
+    id: 200,
+    members: [
+      { type: "way", ref: inner.id, role: "outer" },
+      { type: "relation", ref: selected.id, role: "subarea" },
+    ],
+  };
+  const fetchFn = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/map.json")) {
+      return Response.json({ elements: [...outerNodes, outer, selected, incomplete] });
+    }
+    if (url.endsWith("/relation/200/full.json")) {
+      return Response.json({ elements: [...innerNodes, inner, incomplete, newer] });
+    }
+    if (url.endsWith("/relation/100/full.json")) {
+      return Response.json({ elements: [...outerNodes, outer, newer] });
+    }
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+  const { snapshot } = await fetchOsmBuildingsSnapshot({ origin, fetchFn });
+  const retained = snapshot.elements.find((el) => el.type === "relation" && el.id === selected.id);
+  expect(retained).toEqual({
+    type: "relation",
+    id: selected.id,
+    members: selected.members,
+    tags: { type: "multipolygon", building: "yes", height: "9" },
+  });
+});
+
+test("rejects a malformed explicit parent before falling back to a containing building", async () => {
+  const { origin, innerNodes, outerNodes } = discardedProbeFixture();
+  const parent = { type: "way", id: 20, nodes: [5, 6, 7, 8, 5], tags: { building: "yes" } };
+  const child = {
+    type: "way",
+    id: 10,
+    nodes: [1, 2, 3, 4, 1],
+    tags: { "building:part": "yes", "building:parent": "way/0" },
+  };
+  const dir = mkdtempSync(path.join(tmpdir(), "osm-bad-parent-"));
+  try {
+    const targetPath = path.join(dir, "snapshot.offsets.json");
+    writeFileSync(targetPath, "previous");
+    await expect(
+      refreshOsmBuildingsSnapshot({
+        origin,
+        targetPath,
+        fetchFn: Object.assign(
+          async () =>
+            Response.json({
+              elements: [...innerNodes, ...outerNodes, parent, child],
+            }),
+          { preconnect: () => undefined },
+        ),
+      }),
+    ).rejects.toThrow(/^OSM_API_INVALID_BUILDING_PARENT$/);
+    expect(readFileSync(targetPath, "utf8")).toBe("previous");
+    const outer = { ...child, tags: { "building:part": "yes" } };
+    const relation = {
+      type: "relation",
+      id: 30,
+      version: 1,
+      members: [{ type: "way", ref: outer.id, role: "outer" }],
+      tags: { type: "multipolygon", "building:parent": "way/0" },
+    };
+    const fetchFn = Object.assign(
+      async () =>
+        Response.json({ elements: [...innerNodes, ...outerNodes, parent, outer, relation] }),
+      { preconnect: () => undefined },
+    );
+    await expect(refreshOsmBuildingsSnapshot({ origin, targetPath, fetchFn })).rejects.toThrow(
+      /^OSM_API_INVALID_BUILDING_PARENT$/,
+    );
+    expect(readFileSync(targetPath, "utf8")).toBe("previous");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("refresh rejects an older explicit parent after a relation type change", async () => {
+  const { origin, outerNodes } = discardedProbeFixture();
+  const outer = { type: "way", id: 20, nodes: [5, 6, 7, 8, 5] };
+  const child = {
+    ...outer,
+    id: 10,
+    tags: { "building:part": "yes", "building:parent": "relation/300" },
+  };
+  const parent = {
+    type: "relation",
+    id: 300,
+    version: 2,
+    tags: { type: "building" },
+    members: [{ type: "way", ref: child.id, role: "part" }],
+  };
+  const dir = mkdtempSync(path.join(tmpdir(), "osm-parent-revision-"));
+  try {
+    const targetPath = path.join(dir, "snapshot.offsets.json");
+    const refresh = (version: number, height: string) =>
+      refreshOsmBuildingsSnapshot({
+        origin,
+        targetPath,
+        fetchFn: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("/map.json")) {
+            return Response.json({ elements: [...outerNodes, child, parent] });
+          }
+          if (!url.endsWith("/relation/300/full.json")) return new Response(null, { status: 404 });
+          return Response.json({
+            elements: [
+              ...outerNodes,
+              outer,
+              {
+                ...parent,
+                version,
+                tags: { type: "multipolygon", building: "yes", height },
+                members: [{ type: "way", ref: outer.id, role: "outer" }],
+              },
+            ],
+          });
+        }) as typeof fetch,
+      });
+
+    expect((await refresh(3, "12")).geoJsonFeatures).toBe(2);
+    const previous = readFileSync(targetPath);
+    await expect(refresh(1, "9")).rejects.toThrow(/^OSM_RELATION_FULL_STALE_REL_300$/);
+    expect(readFileSync(targetPath)).toEqual(previous);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("fetchOsmBuildingsSnapshot resolves out-of-bbox building:parent way and relation targets before normalization and rejects invalid parent responses", async () => {
   const origin = { latitude: 0.4, longitude: 0.6 };
   const makeSquare = (baseId: number, lon0: number, lat0: number, span = 0.0002) => {
@@ -5373,26 +5904,28 @@ test("fetchOsmBuildingsSnapshot resolves out-of-bbox building:parent way and rel
     tags: { building: "yes", height: "10" },
   };
   const seenWayUrls: string[] = [];
-  const wayParentResult = await fetchOsmBuildingsSnapshot({
-    origin,
-    fetchFn: (async (input: string | URL | Request) => {
-      const url = String(input);
-      seenWayUrls.push(url);
-      if (url.includes("/map.json")) {
-        return new Response(
-          JSON.stringify({ version: 0.6, elements: [...partWaySq.nodes, partWayEl] }),
-          { status: 200 },
-        );
-      }
-      if (url.endsWith("/way/901/full.json")) {
-        return new Response(
-          JSON.stringify({ version: 0.6, elements: [...parentWaySq.nodes, parentWayEl] }),
-          { status: 200 },
-        );
-      }
-      return new Response("not found", { status: 404 });
-    }) as unknown as typeof fetch,
-  });
+  const fetchWithPart = (shape: typeof partWaySq) =>
+    fetchOsmBuildingsSnapshot({
+      origin,
+      fetchFn: (async (input: string | URL | Request) => {
+        const url = String(input);
+        seenWayUrls.push(url);
+        if (url.includes("/map.json")) {
+          return new Response(
+            JSON.stringify({ version: 0.6, elements: [...shape.nodes, partWayEl] }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/way/901/full.json")) {
+          return new Response(
+            JSON.stringify({ version: 0.6, elements: [...parentWaySq.nodes, parentWayEl] }),
+            { status: 200 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }) as unknown as typeof fetch,
+    });
+  const wayParentResult = await fetchWithPart(partWaySq);
   expect(seenWayUrls.some((u) => u.endsWith("/way/901/full.json"))).toBe(true);
   const normWayParent = normalizeGeoJsonSource(wayParentResult.check.collection, {
     origin,
@@ -5401,6 +5934,9 @@ test("fetchOsmBuildingsSnapshot resolves out-of-bbox building:parent way and rel
   });
   expect(normWayParent.buildings).toHaveLength(1);
   expect(normWayParent.buildings[0]!.parts).toHaveLength(1);
+
+  const detached = makeSquare(10, origin.longitude + 0.0005, 0.4, 0.0001);
+  await expect(fetchWithPart(detached)).rejects.toThrow("BUILDING_PART_OUTSIDE_PARENT");
 
   // Case 2: projecting part inside bbox references parent relation/902 outside bbox.
   const parentRelSq = makeSquare(30, 0.5999, 0.3999, 0.0004);
@@ -5884,6 +6420,31 @@ for (const direction of [-1, 0, 1]) {
     },
   );
 }
+
+test("fetchOsmBuildingsSnapshot rejects partial responses with an error remark", async () => {
+  const remark = "runtime error: Query timed out";
+  const map = {
+    elements: [
+      {
+        type: "relation",
+        id: 5,
+        tags: { type: "multipolygon", building: "yes" },
+        members: [{ type: "way", ref: 3, role: "outer" }],
+      },
+    ],
+  };
+  for (const { responses, expected } of [
+    { responses: [{ elements: [], remark }], expected: "OSM_API_RESPONSE_INVALID" },
+    { responses: [{ ...map, remark }], expected: "OSM_API_RESPONSE_INVALID" },
+    { responses: [{ elements: [], remark: {} }], expected: "OSM_API_RESPONSE_INVALID" },
+    { responses: [map, { elements: [], remark }], expected: "OSM_RELATION_FULL_INVALID_5" },
+  ]) {
+    let calls = 0;
+    const fetchFn = (async () => Response.json(responses[calls++])) as unknown as typeof fetch;
+    await expect(fetchOsmBuildingsSnapshot({ fetchFn })).rejects.toThrow(new Error(expected));
+    expect(calls).toBe(responses.length);
+  }
+});
 
 test("map fetch rejects conflicting copies of a shared OSM element", async () => {
   let calls = 0;

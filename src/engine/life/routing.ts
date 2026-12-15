@@ -5,23 +5,28 @@ import {
   getCachedRaisedSidewalks,
   getCachedRoadSurfaceIndex,
   getCachedStructureSidewalks,
+  hasGroundLayerGrades,
   isElevatedFootprintStepSupported,
   ROAD_AGENT_LIFT_METRES,
   isInterpolatedFootprintSupported,
   isRaisedRoadDeck,
+  isWalkerLaneStepClear,
+  matchesRoadDeck,
   MAX_SUPPORT_SURFACE_STEP_METRES,
+  SIDEWALK_PEDESTRIAN_HEADROOM_METRES,
   resolveRoadStructure,
   resolveSidewalkWidths,
   roadDisplayElevation,
   roadSurfaceRenderElevation,
   sampleRoadSurfaceElevation,
-  sampleWalkerSupportSurface,
+  sampleWalkerSupportElevation,
   segmentIntervalsInPolygon,
-  WORLD_GROUND_SURFACE_Y,
+  groundSurfaceElevation,
   type RaisedSidewalkElevationIndex,
   type RaisedSidewalkRun,
   type RoadSurfaceIndex,
   type StructureSidewalkPiece,
+  type WalkerSupportElevationOut,
 } from "@/engine/world/streetStyling";
 import type { RoadSegment, WorldData } from "@/world/schema";
 
@@ -301,28 +306,33 @@ export function resolveWalkerSurfaceElevation(
   unequalConn: boolean,
   sidewalkIndex: RaisedSidewalkElevationIndex | null,
   roadSurfaceIndex: RoadSurfaceIndex | null,
-  groundSurfaceY = WORLD_GROUND_SURFACE_Y,
+  groundSurfaceY = groundSurfaceElevation(roadSurfaceIndex),
   includeEstimatedSidewalks = true,
-): { deckY: number; agentY: number } {
-  const surface = sampleWalkerSupportSurface(
-    sidewalkIndex,
-    roadSurfaceIndex,
-    x,
-    z,
-    expectedRoadY,
-    expectedLayer,
-    includeEstimatedSidewalks,
-  );
-  if (surface) {
-    return {
-      deckY: surface.deckY,
-      agentY: surface.agentY,
-    };
+  out?: WalkerSupportElevationOut,
+): WalkerSupportElevationOut {
+  const target = out ?? { deckY: 0, agentY: 0 };
+  if (
+    sampleWalkerSupportElevation(
+      sidewalkIndex,
+      roadSurfaceIndex,
+      x,
+      z,
+      expectedRoadY,
+      expectedLayer,
+      includeEstimatedSidewalks,
+      target,
+    )
+  ) {
+    return target;
   }
   if ((unequalConn || !roadSurfaceIndex) && isRaisedRoadDeck(expectedLayer, expectedRoadY)) {
-    return { deckY: expectedRoadY, agentY: expectedRoadY + ROAD_AGENT_LIFT_METRES };
+    target.deckY = expectedRoadY;
+    target.agentY = expectedRoadY + ROAD_AGENT_LIFT_METRES;
+    return target;
   }
-  return { deckY: groundSurfaceY, agentY: groundSurfaceY + ROAD_AGENT_LIFT_METRES };
+  target.deckY = groundSurfaceY;
+  target.agentY = groundSurfaceY + ROAD_AGENT_LIFT_METRES;
+  return target;
 }
 
 // Follows the resolved surface height across consecutive chain cuts. Each cut is validated
@@ -570,6 +580,22 @@ export const samplePieceChain = (
   return { pieceIndex: idx, vCapUpcoming, distToNextCurve };
 };
 
+function cornerDistances(
+  dx: number,
+  dz: number,
+  t0x: number,
+  t0z: number,
+  t1x: number,
+  t1z: number,
+) {
+  const cross = t0x * t1z - t0z * t1x;
+  if (Math.abs(cross) <= 1e-3) return { lead: 0, remaining: 0 };
+  return {
+    lead: (dx * t1z - dz * t1x) / cross,
+    remaining: (t0x * dz - t0z * dx) / cross,
+  };
+}
+
 const buildConnectorPieces = (
   p0x: number,
   p0z: number,
@@ -581,6 +607,8 @@ const buildConnectorPieces = (
   t1z: number,
   aLat: number,
   baseSpeed: number,
+  walkingTurn = false,
+  followCorner = false,
 ): CurvePiece[] | null => {
   const dx = p1x - p0x;
   const dz = p1z - p0z;
@@ -597,24 +625,43 @@ const buildConnectorPieces = (
     return [linePiece(p0x, p0z, p1x, p1z, 0)];
   }
 
-  const den = t0x * t1z - t0z * t1x;
-  if (Math.abs(den) > 1e-3 && dotT > -0.85) {
-    const a = (dx * t1z - dz * t1x) / den;
-    const b = (dx * t0z - dz * t0x) / den;
-    const maxHandle = Math.max(4.5, chord * 2.2);
-    if (a > 0.08 && b > 0.08 && a <= maxHandle && b <= maxHandle) {
-      const cx = p0x + a * t0x;
-      const cz = p0z + a * t0z;
-      const q = buildQuadPiece(p0x, p0z, cx, cz, p1x, p1z, 0, aLat, baseSpeed);
-      if (q) return [q];
-    }
-  }
-
-  const hasCornerRays = Math.abs(den) > 1e-3 && dotT > -0.85;
-  const cornerA = hasCornerRays ? (dx * t1z - dz * t1x) / den : 0;
-  const cornerB = hasCornerRays ? (t0x * dz - t0z * dx) / den : 0;
+  const { lead: cornerA, remaining: cornerB } =
+    dotT > -0.85 ? cornerDistances(dx, dz, t0x, t0z, t1x, t1z) : { lead: 0, remaining: 0 };
   const clampCorner = cornerA > 0 && cornerB > 0;
-  const scales = [0.35, 0.25, 0.45, 0.15];
+  const maxHandle = Math.max(4.5, chord * 2.2);
+  if (
+    walkingTurn &&
+    cornerA > 0.08 &&
+    cornerB < -0.08 &&
+    Math.max(cornerA, -cornerB) <= maxHandle
+  ) {
+    // When the tangent intersection overshoots a short arm, round the last part of the turn back onto the outgoing tangent.
+    const cornerX = p0x + cornerA * t0x;
+    const cornerZ = p0z + cornerA * t0z;
+    const overshoot = -cornerB;
+    const fraction = Math.min(0.45, 0.35 / overshoot);
+    const split = 1 - fraction;
+    const ax = p0x + split * (cornerX - p0x);
+    const az = p0z + split * (cornerZ - p0z);
+    // A collinear last control point would double back along the landing tangent.
+    const inset = Math.min(overshoot * fraction, cornerA * fraction * 0.5);
+    const bx = cornerX + split * (p1x - cornerX) - inset * t0x;
+    const bz = cornerZ + split * (p1z - cornerZ) - inset * t0z;
+    const mx = ax + split * (bx - ax);
+    const mz = az + split * (bz - az);
+    const tail = Math.min(0.18, overshoot * fraction);
+    const ex = p1x - tail * t1x;
+    const ez = p1z - tail * t1z;
+    const joinX = (bx + ex) / 2;
+    const joinZ = (bz + ez) / 2;
+    const approach = buildQuadPiece(p0x, p0z, ax, az, mx, mz, 0, aLat, baseSpeed);
+    const turn =
+      approach && buildQuadPiece(mx, mz, bx, bz, joinX, joinZ, approach.sEnd, aLat, baseSpeed);
+    const landing =
+      turn && buildQuadPiece(joinX, joinZ, ex, ez, p1x, p1z, turn.sEnd, aLat, baseSpeed);
+    if (approach && turn && landing) return [approach, turn, landing];
+  }
+  const scales = followCorner ? [0.8] : [0.35, 0.25, 0.45, 0.15];
   for (const sc of scales) {
     const h = Math.max(0.2, Math.min(4.0, chord * sc));
     const h0 = clampCorner ? Math.min(h, Math.max(0.35, cornerA)) : h;
@@ -872,6 +919,14 @@ export function buildRoutingNetwork(
   let walkerIndexesReady = false;
   let sidewalkIndex: ReturnType<typeof getCachedRaisedSidewalkElevationIndex> | null = null;
   let roadSurfaceIndex: ReturnType<typeof getCachedRoadSurfaceIndex> | null = null;
+  const multipleRoadDecks =
+    world?.roads.some((road, _, roads) => {
+      const first = roads[0]!;
+      return (
+        road.elevationLayer !== first.elevationLayer ||
+        roadDisplayElevation(road) !== roadDisplayElevation(first)
+      );
+    }) ?? false;
   let edgeConflictHalf: Float32Array | null = null;
   const edgeBounds = graph.edges.map((edge) => {
     let minX = Infinity;
@@ -1192,6 +1247,19 @@ export function buildRoutingNetwork(
     return null;
   };
 
+  const joinsGroundSidewalk = (edge: LifeEdge, node: number): boolean => {
+    const direction = outgoingUnitAtNode(edge, node);
+    if (!direction) return false;
+    return incidentEdges[node]!.some((other) => {
+      if (other.roadId === edge.roadId) return false;
+      const road = roadById.get(other.roadId);
+      if (!road || isRaisedRoadDeck(road.elevationLayer, roadSurfaceRenderElevation(road)))
+        return false;
+      const next = outgoingUnitAtNode(other, node);
+      return next !== null && direction[0] * next[0] + direction[1] * next[1] < -0.9998;
+    });
+  };
+
   const raisedDeg2CornerClearance = (
     nodeId: number,
     edge: LifeEdge,
@@ -1339,6 +1407,8 @@ export function buildRoutingNetwork(
   const sidewalkOverlapsOtherRoad = (pieces: readonly CurvePiece[], edge: LifeEdge): boolean => {
     if (pieces.length === 0) return false;
     const walkConflictHalf = ensureWalkerIndexes();
+    const road = roadById.get(edge.roadId);
+    const deckY = road && roadSurfaceRenderElevation(road);
     const totalLen = pieces[pieces.length - 1]!.sEnd;
     const sampleDistances: number[] = [];
     for (let s = 0; s < totalLen; s += 2.5) sampleDistances.push(s);
@@ -1352,6 +1422,28 @@ export function buildRoutingNetwork(
         if (other.id === edge.id) continue;
         const b = edgeBounds[other.id]!;
         if (sx < b.minX || sx > b.maxX || sz < b.minZ || sz > b.maxZ) continue;
+        const crossing = roadById.get(other.roadId);
+        if (road && crossing && deckY !== undefined) {
+          const { agentY } = resolveWalkerSurfaceElevation(
+            sx,
+            sz,
+            deckY,
+            road.elevationLayer,
+            false,
+            sidewalkIndex,
+            roadSurfaceIndex,
+            undefined,
+            includeEstimatedSidewalks,
+          );
+          const crossingY = roadSurfaceRenderElevation(crossing);
+          if (
+            Math.abs(agentY - crossingY) >= SIDEWALK_PEDESTRIAN_HEADROOM_METRES ||
+            (crossingY <= agentY &&
+              !matchesRoadDeck(crossingY, crossing.elevationLayer, deckY, road.elevationLayer))
+          ) {
+            continue;
+          }
+        }
         let skipCorner = false;
         const baseReach = Math.max(edge.width, other.width) * 0.5 + 2.5;
         if (other.from === edge.from || other.to === edge.from) {
@@ -1398,10 +1490,7 @@ export function buildRoutingNetwork(
     if (pieces.length === 0) return false;
     const totalLen = pieces[pieces.length - 1]!.sEnd;
     const interpolateDeckY =
-      deckYStart !== undefined &&
-      deckYEnd !== undefined &&
-      totalLen > 0 &&
-      Math.abs(deckYEnd - deckYStart) > 1e-6;
+      deckYStart !== undefined && deckYEnd !== undefined && totalLen > 0 && deckYEnd !== deckYStart;
     const walkerWithWorld = isWalkerKind(kind) && world !== undefined && deckYStart !== undefined;
     const layerStart = roadStart?.elevationLayer ?? 0;
     const layerEnd = roadEnd?.elevationLayer ?? layerStart;
@@ -1415,7 +1504,8 @@ export function buildRoutingNetwork(
       const ds = Math.min(s, totalLen);
       const frac = totalLen > 0 ? ds / totalLen : 0;
       samplePieceChain(pieces, ds, pose);
-      const deckY = interpolateDeckY ? deckYStart + (deckYEnd - deckYStart) * frac : deckYStart;
+      const deckY =
+        interpolateDeckY && frac !== 1 ? deckYStart + (deckYEnd - deckYStart) * frac : deckYEnd;
       if (walkerWithWorld && deckY !== undefined) {
         const expectedLayer =
           layerStart === layerEnd ? layerStart : frac < 0.5 ? layerStart : layerEnd;
@@ -1427,7 +1517,7 @@ export function buildRoutingNetwork(
           unequalConn,
           sidewalkIndex,
           roadSurfaceIndex,
-          WORLD_GROUND_SURFACE_Y,
+          undefined,
           includeEstimatedSidewalks,
         );
         if (!safePose(pose.x, pose.z, pose.angle, kind, surf.deckY, surf.agentY)) return false;
@@ -1514,69 +1604,87 @@ export function buildRoutingNetwork(
     const y1 = roadSurfaceRenderElevation(anchorEnd);
     const layer0 = anchorStart.elevationLayer;
     const layer1 = anchorEnd.elevationLayer;
-    if (!isRaisedRoadDeck(layer0, y0) && !isRaisedRoadDeck(layer1, y1)) return true;
+    const needsSupport =
+      isRaisedRoadDeck(layer0, y0) ||
+      isRaisedRoadDeck(layer1, y1) ||
+      (support !== "carriageway" && hasGroundLayerGrades(roadSurfaceIndex));
+    const checkHeadroom = support !== "carriageway" && multipleRoadDecks;
+    if (!needsSupport && !checkHeadroom) return true;
     const surfaceIdx = ensureRoadSurfaceIndex();
     const swIdx = support === "carriageway" ? null : sidewalkIndex;
     if (!surfaceIdx || (support !== "carriageway" && !swIdx)) return true;
     const segmentFootprintSupported = (
-      ax: number,
-      az: number,
-      atx: number,
-      atz: number,
-      bx: number,
-      bz: number,
-      btx: number,
-      btz: number,
-      expectedRoadY: number,
-      expectedLayer: number,
-    ): boolean =>
-      isElevatedFootprintStepSupported(
-        swIdx,
-        surfaceIdx,
-        ax,
-        az,
-        atx,
-        atz,
-        bx,
-        bz,
-        btx,
-        btz,
-        halfLength,
-        halfWidth,
-        expectedRoadY,
-        expectedLayer,
-        support,
-        includeEstimatedSidewalks,
+      a: Pick<LanePoseOut, "x" | "z" | "tx" | "tz">,
+      b: LanePoseOut,
+    ): boolean => {
+      if (
+        checkHeadroom &&
+        !isWalkerLaneStepClear(
+          swIdx,
+          surfaceIdx,
+          a,
+          b,
+          halfLength,
+          halfWidth,
+          y0,
+          layer0,
+          includeEstimatedSidewalks,
+        )
+      )
+        return false;
+      return (
+        !needsSupport ||
+        isElevatedFootprintStepSupported(
+          swIdx,
+          surfaceIdx,
+          a.x,
+          a.z,
+          a.tx,
+          a.tz,
+          b.x,
+          b.z,
+          b.tx,
+          b.tz,
+          halfLength,
+          halfWidth,
+          y0,
+          layer0,
+          support,
+          includeEstimatedSidewalks,
+          true,
+        )
       );
+    };
     const totalLen = pieces[pieces.length - 1]!.sEnd;
     const lo = endS > startS ? startS : 0;
     const hi = endS > startS ? endS : totalLen;
     const unequalConn =
       Math.abs(roadDisplayElevation(anchorEnd) - roadDisplayElevation(anchorStart)) > 1e-6 ||
       layer1 !== layer0;
-    const interpolateDeck = unequalConn && (y1 !== y0 || layer1 !== layer0);
+    const interpolateDeck = y1 !== y0 || layer1 !== layer0;
     const deckAt = (s: number) => {
       const t = interpolateDeck && totalLen > 0 ? s / totalLen : 0;
-      return { y: y0 + (y1 - y0) * t, layer: t < 0.5 ? layer0 : layer1 };
+      return { y: t === 1 ? y1 : y0 + (y1 - y0) * t, layer: t < 0.5 ? layer0 : layer1 };
     };
-    const seamTracker = interpolateDeck
-      ? createSupportSeamTracker((x, z, expectedRoadY, expectedLayer) =>
-          support === "carriageway"
-            ? (sampleRoadSurfaceElevation(surfaceIdx, x, z, expectedRoadY, expectedLayer, true) ??
-              expectedRoadY)
-            : resolveWalkerSurfaceElevation(
-                x,
-                z,
-                expectedRoadY,
-                expectedLayer,
-                unequalConn,
-                swIdx,
-                surfaceIdx,
-                WORLD_GROUND_SURFACE_Y,
-                includeEstimatedSidewalks,
-              ).agentY,
-        )
-      : null;
+    const seamTracker =
+      needsSupport && interpolateDeck
+        ? createSupportSeamTracker((x, z, expectedRoadY, expectedLayer) =>
+            support === "carriageway"
+              ? (sampleRoadSurfaceElevation(surfaceIdx, x, z, expectedRoadY, expectedLayer, true) ??
+                expectedRoadY)
+              : resolveWalkerSurfaceElevation(
+                  x,
+                  z,
+                  expectedRoadY,
+                  expectedLayer,
+                  unequalConn,
+                  swIdx,
+                  surfaceIdx,
+                  undefined,
+                  includeEstimatedSidewalks,
+                ).agentY,
+          )
+        : null;
     const startPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
     const subPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
     for (const piece of pieces) {
@@ -1586,25 +1694,10 @@ export function buildRoutingNetwork(
       if (piece.kind === 0 && !interpolateDeck) {
         samplePieceChain(pieces, pLo, startPose);
         samplePieceChain(pieces, pHi, subPose);
-        if (
-          !segmentFootprintSupported(
-            startPose.x,
-            startPose.z,
-            startPose.tx,
-            startPose.tz,
-            subPose.x,
-            subPose.z,
-            subPose.tx,
-            subPose.tz,
-            y0,
-            layer0,
-          )
-        ) {
-          return false;
-        }
+        if (!segmentFootprintSupported(startPose, subPose)) return false;
       } else {
         const subLen = Math.max(0, pHi - pLo);
-        const lenSteps = piece.kind === 0 && !interpolateDeck ? 1 : Math.ceil(subLen / 0.15);
+        const lenSteps = Math.ceil(subLen / 0.15);
         const elevSteps = interpolateDeck ? Math.ceil(Math.abs(y1 - y0) / 0.1) : 1;
         const steps = Math.max(1, lenSteps, elevSteps);
         const cuts: number[] = [pLo];
@@ -1645,7 +1738,10 @@ export function buildRoutingNetwork(
             )
           )
             return false;
-          if (
+          if (checkHeadroom && !interpolateDeck) {
+            if (!segmentFootprintSupported({ x: prevX, z: prevZ, tx: prevTx, tz: prevTz }, subPose))
+              return false;
+          } else if (
             !isInterpolatedFootprintSupported(
               swIdx,
               surfaceIdx,
@@ -1657,6 +1753,7 @@ export function buildRoutingNetwork(
               support,
               includeEstimatedSidewalks,
               (totalLen * 0.5 - prevS) / (s - prevS),
+              checkHeadroom ? (needsSupport ? "both" : "headroom") : "support",
             )
           )
             return false;
@@ -1675,6 +1772,7 @@ export function buildRoutingNetwork(
     const dims = LIFE_DIMENSIONS[kind];
     const walker = isWalkerKind(kind);
     const walkConflictHalf = walker ? ensureWalkerIndexes() : vehicleConflictHalf;
+    const minPortalTravel = 1;
     const aLat = walker ? 1.0 : 1.5;
     const baseSpeed = baseSpeedFor(kind);
     const lanes: DirectedLane[] = new Array(dCount);
@@ -1694,6 +1792,8 @@ export function buildRoutingNetwork(
           edgeRoad !== undefined &&
           edgeDeckY !== undefined &&
           isRaisedRoadDeck(edgeRoad.elevationLayer, edgeDeckY);
+        // A graded sidewalk can end above bare ground. Keep the whole footprint inside the terminal edge.
+        const insetTerminal = isRaisedDeck || (walker && hasGroundLayerGrades(roadSurfaceIndex));
 
         const resolvePerimeterEndpoints = (
           candPieces: readonly CurvePiece[],
@@ -1719,7 +1819,7 @@ export function buildRoutingNetwork(
               entryS = Math.min(candLen * 0.4, dims.halfLength + 0.25);
             }
             const ringExit = distanceToRadius(candPieces, exitRing, false);
-            if (ringExit !== null && (!perimEntry || ringExit > entryS + 1.0)) {
+            if (ringExit !== null && (!perimEntry || ringExit > entryS + minPortalTravel)) {
               perimExit = true;
               candExitS = ringExit;
             } else if (degTo === 1 && rOriginTo >= coreRadius) {
@@ -1736,10 +1836,10 @@ export function buildRoutingNetwork(
               candExitS = candLen;
             }
           }
-          if (isRaisedDeck && degFrom === 1 && perimEntry) {
+          if (insetTerminal && degFrom === 1 && perimEntry) {
             entryS = Math.max(entryS, Math.min(candLen * 0.5, dims.halfLength + 0.05));
           }
-          if (isRaisedDeck && degTo === 1 && perimExit) {
+          if (insetTerminal && degTo === 1 && perimExit) {
             candExitS = Math.min(candExitS, Math.max(0.1, candLen - dims.halfLength - 0.05));
           }
           return {
@@ -1782,10 +1882,10 @@ export function buildRoutingNetwork(
                 : degTo === 1
                   ? 0
                   : Math.min(candLen * 0.12, 0.8);
-          if (isRaisedDeck && degFrom === 1) {
+          if (insetTerminal && degFrom === 1) {
             reqStart = Math.max(reqStart, dims.halfLength + 0.05);
           }
-          if (isRaisedDeck && degTo === 1) {
+          if (insetTerminal && degTo === 1) {
             reqEnd = Math.max(reqEnd, dims.halfLength + 0.05);
           }
           if (isRaisedDeck && degFrom === 2) {
@@ -1905,24 +2005,35 @@ export function buildRoutingNetwork(
         const structureCandidates = isStructureSidewalk
           ? structureKerbCandidates(emittedStructureSidewalkSpans(edge, dir), dims.halfWidth)
           : [];
-        let chosenOffset =
-          kind === "vendor"
-            ? edge.width / 2 + Math.max(0.36, dims.halfWidth)
-            : structureCandidates.length > 0
-              ? edge.width / 2 + structureCandidates[0]!
-              : walker
-                ? edge.width / 2 +
-                  walkerKerbOffset(
-                    edge,
-                    dir,
-                    edgeRoad,
-                    emittedW,
-                    dims.halfWidth,
-                    includeEstimatedSidewalks,
-                  )
-                : edge.direction !== "both"
-                  ? 0
-                  : Math.min(Math.max(0, edge.width * 0.48 - dims.halfWidth), edge.width / 4);
+        let chosenOffset: number;
+        if (kind === "vendor") {
+          chosenOffset = edge.width / 2 + Math.max(0.36, dims.halfWidth);
+        } else if (structureCandidates.length > 0) {
+          chosenOffset = edge.width / 2 + structureCandidates[0]!;
+        } else if (walker) {
+          // Leave room for both feet to turn at the exposed edges of adjoining sidewalks.
+          const centerWalk =
+            deckW > 0 &&
+            !isRaisedDeck &&
+            hasGroundLayerGrades(roadSurfaceIndex) &&
+            (joinsGroundSidewalk(edge, fromNode) || joinsGroundSidewalk(edge, toNode));
+          const kerbOffset = centerWalk
+            ? deckW / 2
+            : walkerKerbOffset(
+                edge,
+                dir,
+                edgeRoad,
+                emittedW,
+                dims.halfWidth,
+                includeEstimatedSidewalks,
+              );
+          chosenOffset = edge.width / 2 + kerbOffset;
+        } else {
+          chosenOffset =
+            edge.direction !== "both"
+              ? 0
+              : Math.min(Math.max(0, edge.width * 0.48 - dims.halfWidth), edge.width / 4);
+        }
         let pieces = buildDirectedLanePieces(edge, dir, chosenOffset, aLat, baseSpeed);
         let evaluated = evaluateCandidate(pieces, chosenOffset);
 
@@ -1980,13 +2091,14 @@ export function buildRoutingNetwork(
                 false,
                 sidewalkIndex,
                 roadSurfaceIndex,
-                WORLD_GROUND_SURFACE_Y,
+                undefined,
                 includeEstimatedSidewalks,
               );
               portalPoseSafe = safePose(pose.x, pose.z, pose.angle, kind, surf.deckY, surf.agentY);
             }
             if (
               !portalPoseSafe ||
+              (isPerimeterExit && exitS <= portalEntryS + minPortalTravel) ||
               (coreRadius !== null && Math.hypot(pose.x, pose.z) < coreRadius - 5)
             ) {
               isPerimeterEntry = false;
@@ -2023,6 +2135,108 @@ export function buildRoutingNetwork(
       if (suitableDir[dId]) rawOutgoing[lane.fromNode]!.push(lane);
     }
 
+    const buildCurbCrossing = (
+      laneA: DirectedLane,
+      laneB: DirectedLane,
+      p0: LanePoseOut,
+      p1: LanePoseOut,
+      aroundEnd = false,
+    ): CurvePiece[] | null => {
+      // A cut sidewalk can be too high to step straight onto bare ground. Step down onto its own road first.
+      const span = Math.hypot(p1.x - p0.x, p1.z - p0.z) / 2;
+      const radius = Math.hypot(dims.halfWidth, dims.halfLength);
+      const curbLanding = (lane: DirectedLane, pose: LanePoseOut, incoming: boolean) => {
+        const roadId = graph.edges[lane.edgeId]!.roadId;
+        const runs = runsByRoadSide.get(`${roadId}:${lane.dir}`);
+        if (!runs) return null;
+        let nearest = span;
+        let landing = null;
+        for (const run of runs) {
+          const end = lane.dir === (incoming ? 1 : -1) ? run.points.at(-1)! : run.points[0]!;
+          const dx = end.inner[0] - pose.x;
+          const dz = end.inner[1] - pose.z;
+          const distance = (dx * pose.tx + dz * pose.tz) * (incoming ? 1 : -1);
+          if (distance <= radius || distance >= nearest) continue;
+          const across = dx * pose.tz - dz * pose.tx;
+          if (across < 0 || across > run.width) continue;
+          nearest = distance;
+          landing = {
+            x: end.inner[0] + pose.tz * radius,
+            z: end.inner[1] - pose.tx * radius,
+          };
+        }
+        return landing;
+      };
+
+      const leaving = curbLanding(laneA, p0, true);
+      const arriving = curbLanding(laneB, p1, false);
+      if (!leaving || !arriving) return null;
+      if (aroundEnd) {
+        // Cross past the end of a raised arm when there is no headroom on the direct crossing.
+        const node = graph.nodes[laneA.toNode]!;
+        const margin = radius + 0.08;
+        const turn = (pose: LanePoseOut, landing: { x: number; z: number }, sign: number) => {
+          const offset = (node.x - pose.x) * pose.tz - (node.z - pose.z) * pose.tx + margin;
+          const run =
+            ((landing.x - pose.x) * pose.tx + (landing.z - pose.z) * pose.tz) * sign - 3 * margin;
+          if (run < margin || offset < 2 * margin) return null;
+          const at = (along: number, across: number) => ({
+            x: pose.x + pose.tx * along * sign + pose.tz * across,
+            z: pose.z + pose.tz * along * sign - pose.tx * across,
+          });
+          return [
+            at(run, 0),
+            at(run, offset / 2),
+            at(run, offset),
+            at(run + margin, offset),
+          ] as const;
+        };
+        const a = turn(p0, leaving, 1),
+          b = turn(p1, arriving, -1);
+        if (!a || !b) return null;
+        const bend = (
+          from: { x: number; z: number },
+          via: { x: number; z: number },
+          to: { x: number; z: number },
+          s: number,
+        ) => buildQuadPiece(from.x, from.z, via.x, via.z, to.x, to.z, s, aLat, baseSpeed);
+        const enter = bend(p0, a[0], a[1], 0);
+        const start = enter && bend(a[1], a[2], a[3], enter.sEnd);
+        if (!enter || !start) return null;
+        const across = linePiece(a[3].x, a[3].z, b[3].x, b[3].z, start.sEnd);
+        const end = bend(b[3], b[2], b[1], across.sEnd);
+        const exit = end && bend(b[1], b[0], p1, end.sEnd);
+        return end && exit ? [enter, start, across, end, exit] : null;
+      }
+      const middle = { x: (p0.x + p1.x) / 2, z: (p0.z + p1.z) / 2 };
+      const stops = [p0, leaving, middle, arriving, p1];
+      const pieces: CurvePiece[] = [];
+      let distance = 0;
+      for (let i = 1; i < stops.length; i++) {
+        const a = stops[i - 1]!;
+        const b = stops[i]!;
+        const leg = buildConnectorPieces(
+          a.x,
+          a.z,
+          p0.tx,
+          p0.tz,
+          b.x,
+          b.z,
+          p1.tx,
+          p1.tz,
+          aLat,
+          baseSpeed,
+          true,
+        );
+        if (!leg) return null;
+        for (const piece of leg) {
+          pieces.push({ ...piece, sStart: distance, sEnd: distance + piece.len });
+          distance += piece.len;
+        }
+      }
+      return pieces;
+    };
+
     const pushLink = (
       laneA: DirectedLane,
       laneB: DirectedLane,
@@ -2034,9 +2248,50 @@ export function buildRoutingNetwork(
       const p1: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
       samplePieceChain(laneA.pieces, fromEndS, p0);
       samplePieceChain(laneB.pieces, toStartS, p1);
-      const pieces = turnaround
-        ? buildTurnaroundPieces(p0.x, p0.z, p0.tx, p0.tz, p1.x, p1.z, p1.tx, p1.tz, aLat, baseSpeed)
-        : buildConnectorPieces(p0.x, p0.z, p0.tx, p0.tz, p1.x, p1.z, p1.tx, p1.tz, aLat, baseSpeed);
+      if (walker && !turnaround) {
+        // A landing beyond the corner avoids turning back on a trimmed approach.
+        const { lead, remaining } = cornerDistances(
+          p1.x - p0.x,
+          p1.z - p0.z,
+          p0.tx,
+          p0.tz,
+          p1.tx,
+          p1.tz,
+        );
+        const landing = toStartS - remaining + 0.35;
+        if (lead > 0.08 && remaining < -0.08 && landing < laneB.stopLineS) {
+          toStartS = landing;
+          samplePieceChain(laneB.pieces, toStartS, p1);
+        }
+      }
+      const connectorPath = (followCorner: boolean) =>
+        turnaround
+          ? buildTurnaroundPieces(
+              p0.x,
+              p0.z,
+              p0.tx,
+              p0.tz,
+              p1.x,
+              p1.z,
+              p1.tx,
+              p1.tz,
+              aLat,
+              baseSpeed,
+            )
+          : buildConnectorPieces(
+              p0.x,
+              p0.z,
+              p0.tx,
+              p0.tz,
+              p1.x,
+              p1.z,
+              p1.tx,
+              p1.tz,
+              aLat,
+              baseSpeed,
+              walker,
+              followCorner,
+            );
       const roadA = roadById.get(graph.edges[laneA.edgeId]!.roadId);
       const roadB = roadById.get(graph.edges[laneB.edgeId]!.roadId);
       if (
@@ -2048,28 +2303,30 @@ export function buildRoutingNetwork(
       ) {
         return;
       }
-      if (
-        !pieces ||
-        !pieceChainSafe(pieces, kind, roadDeckY(roadA), roadDeckY(roadB), roadA, roadB)
-      ) {
-        return;
-      }
-
-      const totalLen = pieces[pieces.length - 1]!.sEnd;
-      if (
-        !elevatedChainSupported(
-          pieces,
+      const supported = (path: CurvePiece[]) =>
+        pieceChainSafe(path, kind, roadDeckY(roadA), roadDeckY(roadB), roadA, roadB) &&
+        elevatedChainSupported(
+          path,
           roadA,
           0,
-          totalLen,
+          path[path.length - 1]!.sEnd,
           dims.halfWidth,
           walker ? true : "carriageway",
           roadB,
           dims.halfLength,
-        )
-      ) {
-        return;
+        );
+      let pieces = connectorPath(false);
+      if (!pieces || !supported(pieces)) {
+        if (!walker || turnaround || !hasGroundLayerGrades(roadSurfaceIndex)) return;
+        const straight = p0.tx * p1.tx + p0.tz * p1.tz > 0.9998;
+        pieces = straight ? buildCurbCrossing(laneA, laneB, p0, p1) : connectorPath(true);
+        if (!pieces || !supported(pieces)) {
+          if (!straight || roadA?.elevationLayer !== 0 || roadB?.elevationLayer !== 0) return;
+          pieces = buildCurbCrossing(laneA, laneB, p0, p1, true);
+          if (!pieces || !supported(pieces)) return;
+        }
       }
+      const totalLen = pieces[pieces.length - 1]!.sEnd;
       const laneSupportMode: false | "carriageway" = walker ? false : "carriageway";
       const validatedStartB = Math.max(
         0,

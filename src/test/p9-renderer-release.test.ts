@@ -177,6 +177,7 @@ describe("P9 true 1:1 scale, fixed non-tinted materials, heading and lamps", () 
       const byName = new Map(children.map((m) => [m.name, m]));
 
       const size = new THREE.Vector3();
+      rendering.group.updateWorldMatrix(true, true);
       const unionBox = new THREE.Box3();
       const variantMat = new THREE.Matrix4();
       const fixedMat = new THREE.Matrix4();
@@ -192,6 +193,9 @@ describe("P9 true 1:1 scale, fixed non-tinted materials, heading and lamps", () 
         variantMesh.getMatrixAt(0, variantMat);
         fixedMesh.getMatrixAt(0, fixedMat);
         expect(Array.from(fixedMat.elements)).toEqual(Array.from(variantMat.elements));
+        variantMat.premultiply(variantMesh.matrixWorld);
+        fixedMat.premultiply(fixedMesh.matrixWorld);
+        expect(fixedMat.equals(variantMat)).toBe(true);
 
         variantMesh.geometry.computeBoundingBox();
         fixedMesh.geometry.computeBoundingBox();
@@ -204,6 +208,61 @@ describe("P9 true 1:1 scale, fixed non-tinted materials, heading and lamps", () 
         expect(Math.abs(size.y - dims.height)).toBeLessThanOrEqual(0.025);
         expect(size.x).toBeLessThanOrEqual(dims.width + 0.02);
         expect(size.z).toBeLessThanOrEqual(dims.length + 0.02);
+        if (kind === "bus") {
+          const sightline = new THREE.Raycaster(
+            new THREE.Vector3(0, size.y * 0.66, -size.z),
+            new THREE.Vector3(0, 0, 1),
+          );
+          const rear = new THREE.Mesh(fixedMesh.geometry, new THREE.MeshBasicMaterial());
+          const toBody = variantMat.clone().invert();
+          rear.matrixWorld.multiplyMatrices(toBody, fixedMat);
+          try {
+            const body = new THREE.Mesh(variantMesh.geometry, rear.material);
+            body.matrixWorld.multiplyMatrices(toBody, variantMat);
+            const rearHits = sightline.intersectObjects([body, rear], false);
+            const [glass] = rearHits;
+            expect(glass).toBeDefined();
+            expect(glass!.distance).toBeLessThan(size.z / 2 + 0.03);
+            expect(glass!.distance).toBeGreaterThanOrEqual(size.z / 2);
+            const visibleRear = rearHits.filter((hit) => hit.distance - glass!.distance < 1e-5);
+            expect(visibleRear.every((hit) => hit.object === rear)).toBe(true);
+            const rearFinishes = visibleRear.map((hit) =>
+              new THREE.Color()
+                .fromBufferAttribute(rear.geometry.getAttribute("color"), hit.face!.a)
+                .getHex(),
+            );
+            expect(new Set(rearFinishes)).toEqual(new Set([0x1d2b3a]));
+            const sideRay = new THREE.Raycaster();
+            for (const side of [-1, 1]) {
+              for (const along of [-2.85, -1.6, -0.42, 0.54, 1.2, 2.8]) {
+                sideRay.set(
+                  new THREE.Vector3(2 * side, 2.235, along),
+                  new THREE.Vector3(-side, 0, 0),
+                );
+                const [joint] = sideRay.intersectObjects([body, rear]);
+                expect(joint).toBeDefined();
+                expect(joint!.point.x * side).toBeGreaterThan(1);
+              }
+            }
+            const colors = fixedMesh.geometry.getAttribute("color");
+            for (const leaf of [-1, 1]) {
+              const center = 1.08 + leaf * 0.246;
+              for (const height of [0.63, 0.79, 1.25, 1.74, 2.27]) {
+                sideRay.set(new THREE.Vector3(-2, height, center), new THREE.Vector3(1, 0, 0));
+                const hits = sideRay.intersectObjects([body, rear]);
+                expect(hits.length).toBeGreaterThan(0);
+                const visible = hits.filter((hit) => hit.distance - hits[0]!.distance < 1e-5);
+                expect(visible.every((hit) => hit.object === rear)).toBe(true);
+                const finishes = visible.map((hit) =>
+                  new THREE.Color().fromBufferAttribute(colors, hit.face!.a).getHex(),
+                );
+                expect(new Set(finishes)).toEqual(new Set([height < 1.18 ? 0x202b30 : 0x1d2b3a]));
+              }
+            }
+          } finally {
+            rear.material.dispose();
+          }
+        }
       }
 
       rendering.update(0, { visible: false, hour: 12 });

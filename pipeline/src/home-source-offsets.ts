@@ -141,12 +141,8 @@ const featureProperties = new Set([...HOME_OSM_BUILDING_TAGS, "primary_dataset",
 function validateProperties(props: RecordValue, locationId?: string) {
   const allowed = locationId ? featureProperties : HOME_OSM_BUILDING_TAGS;
   for (const [key, value] of Object.entries(props)) {
-    if (
-      key !== locationId &&
-      (!allowed.has(key) || (typeof value !== "number" && typeof value !== "string"))
-    )
-      invalid();
     if (key === locationId) continue;
+    if (!allowed.has(key)) invalid();
     if (key === "primary_dataset") {
       if (typeof value !== "string" || !/^[A-Za-z]+(?: [A-Za-z]+)*$/.test(value)) invalid();
     } else if (key === "confidence") {
@@ -155,11 +151,25 @@ function validateProperties(props: RecordValue, locationId?: string) {
         /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value) &&
         Number.isFinite(Number(value));
       if (!numericString && (typeof value !== "number" || !Number.isFinite(value))) invalid();
-    } else if (
-      typeof value === "string" &&
-      !/^(?:[a-zA-Z][a-zA-Z_-]*|[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*(?:m|ft))?|(?:way|relation)\/[1-9]\d*)$/.test(
-        value,
+    } else if (key === "building:parent") {
+      if (
+        typeof value !== "string" ||
+        !(locationId ? isSafeFeatureId(value) : /^(?:way|relation)\/[1-9]\d{0,14}$/.test(value))
       )
+        invalid();
+    } else if (
+      key === "building" ||
+      key === "building:part" ||
+      key === "roof" ||
+      key === "roof:shape" ||
+      key === "type"
+    ) {
+      if (typeof value !== "string" || !/^[a-zA-Z][a-zA-Z_-]*$/.test(value)) invalid();
+    } else if (locationId !== undefined && typeof value === "number") {
+      if (!Number.isFinite(value)) invalid();
+    } else if (
+      typeof value !== "string" ||
+      !/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*(?:m|ft))?$/.test(value)
     ) {
       invalid();
     }
@@ -168,6 +178,26 @@ function validateProperties(props: RecordValue, locationId?: string) {
 
 function positiveId(value: unknown): boolean {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function isSafeFeatureId(value: unknown): boolean {
+  if (positiveId(value)) return true;
+  if (typeof value !== "string") return false;
+  const numeric = /^(?:(?:way|relation|node)\/)?([1-9]\d{0,15})$/.exec(value);
+  if (numeric) return positiveId(Number(numeric[1]));
+  if (/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(value)) return true;
+  return (
+    value === "synthetic-shape" ||
+    /^(?:dup|gob-part)-\d{1,6}$/.test(value) ||
+    /^ms-precision-[a-z]$/.test(value) ||
+    /^(?:ov|gob)-(?:parent|wing|low-conf|winged-(?:parent|part-(?:main|wing))|proj-host-(?:parent|part-(?:base|proj)))$/.test(
+      value,
+    )
+  );
+}
+
+function isSnapshotLicence(value: unknown): boolean {
+  return value === "ODbL-1.0" || value === "CC-BY-4.0" || value === "CC0-1.0";
 }
 
 function optionalField(doc: RecordValue, key: string, accepts: (value: unknown) => boolean) {
@@ -199,11 +229,7 @@ function transform(doc: RecordValue, origin: GeodeticPoint, encode: boolean) {
         typeof v === "string" &&
         /^[A-Za-z][A-Za-z ]+(?: v[0-9]+(?:\.[0-9]+)?(?: map\.json)?)?$/.test(v),
     );
-    optionalField(
-      doc,
-      "licence",
-      (v) => typeof v === "string" && /^[A-Za-z0-9-]+(?:\.[0-9]+)?$/.test(v),
-    );
+    optionalField(doc, "licence", isSnapshotLicence);
     optionalField(doc, "attribution", (v) => v === "© OpenStreetMap contributors (ODbL 1.0)");
     optionalField(
       doc,
@@ -246,11 +272,7 @@ function transform(doc: RecordValue, origin: GeodeticPoint, encode: boolean) {
       "release",
       (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}\.\d+$/.test(v),
     );
-    optionalField(
-      doc,
-      "licence",
-      (v) => typeof v === "string" && /^[A-Za-z0-9-]+(?:\.[0-9]+)?$/.test(v),
-    );
+    optionalField(doc, "licence", isSnapshotLicence);
     optionalField(doc, "minConfidence", (v) => typeof v === "number" && Number.isFinite(v));
     const coords = (v: unknown, depth: number): unknown => {
       const array = list(v);
@@ -262,13 +284,7 @@ function transform(doc: RecordValue, origin: GeodeticPoint, encode: boolean) {
       const feature = record(f);
       onlyKeys(feature, ["type", "id", "properties", "geometry"]);
       if (feature["type"] !== "Feature") invalid();
-      optionalField(
-        feature,
-        "id",
-        (v) =>
-          positiveId(v) ||
-          (typeof v === "string" && /^(?:[A-Za-z0-9_-]+|(?:way|relation|node)\/[1-9]\d*)$/.test(v)),
-      );
+      optionalField(feature, "id", isSafeFeatureId);
       const geometry = record(feature["geometry"]);
       onlyKeys(geometry, ["type", encode ? "coordinates" : "offsetsE7"]);
       const depth =

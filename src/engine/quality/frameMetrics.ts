@@ -9,6 +9,7 @@ export interface FrameMetricsSnapshot {
 export interface FrameMetrics {
   record: (timestampMs: number, phase?: FramePhase) => void;
   reset: (phase?: FramePhase) => void;
+  renderedFrames: (phase?: FramePhase) => number;
   snapshot: () => FrameMetricsSnapshot;
   phaseSnapshot: (phase: FramePhase) => FrameMetricsSnapshot;
 }
@@ -81,6 +82,7 @@ export function createFrameMetrics(capacity = 240): FrameMetrics {
         });
       currentPhase = null;
     },
+    renderedFrames: (phase = "active") => state[phase].rendered,
     snapshot: () => phaseSnapshot("active"),
     phaseSnapshot,
   };

@@ -3,7 +3,7 @@ import { buildWorldMeshes } from "../../src/engine/world/buildWorldMeshes";
 import { SYNTHETIC_NEIGHBORHOOD } from "../../src/world/fixtures/syntheticNeighborhood";
 import type { PlannedMassingItem } from "../../src/world/enrichment/planMassing";
 import { expect, test } from "bun:test";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -11,13 +11,17 @@ import {
   cpSync,
   existsSync,
   fchmodSync,
+  fstatSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,6 +50,7 @@ import {
   renderedVolumesOverlap,
   sweepTargetTempFiles,
   syncDirectory,
+  withRebuildLock,
   writeExclusiveTempFile,
   writeFilesAtomically,
   type StaleConflationRule,
@@ -924,16 +929,47 @@ test("measureRoadIntrusion ignores a centroid sitting inside a building courtyar
   expect(info.overlapFraction).toBeCloseTo(0, 9);
 });
 
+function stageCandidateJournal(
+  targetPath: string,
+  backupBytes: Buffer | null,
+  backupMode: number | null,
+  replacement: Buffer,
+) {
+  const candidateJournal = path.join(path.dirname(targetPath), ".candidates-write-journal.json");
+  const stagedCandidate = `${targetPath}.tmp.23.0`;
+  const entry = {
+    targetPath,
+    tmpPath: stagedCandidate,
+    backupBase64: backupBytes?.toString("base64") ?? null,
+    backupMode,
+  };
+  const journalText = JSON.stringify({ version: 1, targets: [entry] });
+  writeFileSync(candidateJournal, journalText, { mode: PRIVATE_FILE_MODE });
+  writeFileSync(stagedCandidate, replacement);
+  return { candidateJournal, stagedCandidate, journalText };
+}
+
+function copyRebuildInputs(sourceDir: string, destinationDir: string) {
+  mkdirSync(destinationDir, { recursive: true });
+  for (const name of [
+    "manifest.json",
+    "conflation-rules.json",
+    "focal-survey-and-roads.json",
+    "osm-buildings-350m.offsets.json",
+    "overture-ms-350m.offsets.json",
+    "open-buildings-350m.offsets.json",
+  ]) {
+    cpSync(path.join(sourceDir, name), path.join(destinationDir, name));
+  }
+}
+
 test("rebuildHome300m writes only candidates under writeCandidates and rejects unpinned package output drift", () => {
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-rebuild-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      {
-        recursive: true,
-      },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -948,34 +984,164 @@ test("rebuildHome300m writes only candidates under writeCandidates and rejects u
     const candSummary = candidatesSummary(rebuildHome300m({ writeCandidates: true, rootDir: tmp }));
     expect("mode" in candSummary ? candSummary.mode : undefined).toBe("write-candidates");
     expect(readFileSync(pkgPath, "utf8")).toBe(pkgBefore);
-    expect(readFileSync(georefPath, "utf8")).toBe(georefBefore);
-    const writtenCandidates = JSON.parse(
-      readFileSync(
-        path.join(tmp, "pipeline/data/home-300m/conflation-rules.candidates.json"),
-        "utf8",
-      ),
-    ) as unknown[];
+    expect(readFileSync(georefPath, "utf8") === georefBefore).toBe(true);
+    const inputDir = path.dirname(manifestPath);
+    const candidatePath = path.join(inputDir, "conflation-rules.candidates.json");
+    const candidateBytes = readFileSync(candidatePath);
+    const writtenCandidates = JSON.parse(candidateBytes.toString("utf8")) as unknown[];
     expect(Array.isArray(writtenCandidates)).toBe(true);
     expect(writtenCandidates.length).toBeGreaterThan(0);
     expect(writtenCandidates.length).toBe(candSummary.candidateRuleCount);
+
+    const candidateJournal = path.join(inputDir, ".candidates-write-journal.json");
+    const stagedCandidate = `${candidatePath}.tmp.23.0`;
+    const replacement = Buffer.from("[]\n");
+    expect(candidateBytes.length).toBeGreaterThan(replacement.length);
+    const recoveryOptions = {
+      skipMatchingRestores: true,
+      fchmodFd(fd: number, mode: number) {
+        if (fstatSync(fd).size > replacement.length) throw new Error("ENOSPC");
+        fchmodSync(fd, mode);
+      },
+    };
+    const recoverCandidate = (backupMode: number) => {
+      stageCandidateJournal(candidatePath, candidateBytes, backupMode, replacement);
+      return recoverWriteJournal(candidateJournal, new Set([candidatePath]), recoveryOptions);
+    };
+    const candidateMode = statSync(candidatePath).mode & 0o777;
+    expect(() => recoverCandidate(candidateMode ^ 0o200)).toThrow(/^ENOSPC$/);
+    expect(existsSync(candidateJournal)).toBe(true);
+    expect(recoverCandidate(candidateMode)).toBe(true);
+    expect(readFileSync(candidatePath).equals(candidateBytes)).toBe(true);
+    expect(existsSync(stagedCandidate)).toBe(false);
+    expect(existsSync(candidateJournal)).toBe(false);
+
+    const largeCandidate = Buffer.concat([
+      candidateBytes,
+      Buffer.alloc(candidateBytes.length, 0x20),
+    ]);
+    writeFileSync(candidatePath, largeCandidate);
+    const heldCandidate = path.join(tmp, "candidate-before-recovery.json");
+    linkSync(candidatePath, heldCandidate);
+    expect(statSync(heldCandidate).nlink).toBe(2);
+    const pending = stageCandidateJournal(
+      candidatePath,
+      largeCandidate,
+      candidateMode,
+      replacement,
+    );
+    const isolatedDir = path.join(tmp, "isolated-inputs");
+    copyRebuildInputs(inputDir, isolatedDir);
+    const copiedInputs = readdirSync(isolatedDir);
+    expect(copiedInputs).toContain("conflation-rules.json");
+    for (const generated of [candidatePath, pending.candidateJournal, pending.stagedCandidate]) {
+      expect(copiedInputs).not.toContain(path.basename(generated));
+    }
+    expect(readFileSync(candidatePath).equals(largeCandidate)).toBe(true);
+
+    let checkedRecovery = false;
+    const refreshed = candidatesSummary(
+      rebuildHome300m({
+        rootDir: tmp,
+        writeCandidates: true,
+        syncDir(dir) {
+          if (
+            !checkedRecovery &&
+            dir === inputDir &&
+            existsSync(candidateJournal) &&
+            readFileSync(candidateJournal, "utf8") === pending.journalText
+          ) {
+            const current = statSync(candidatePath);
+            expect(current.size).toBe(largeCandidate.length);
+            expect(statSync(heldCandidate).nlink).toBe(2);
+            checkedRecovery = true;
+          }
+          syncDirectory(dir);
+        },
+      }),
+    );
+    expect(checkedRecovery).toBe(true);
+    expect(refreshed.candidateRuleCount).toBe(candSummary.candidateRuleCount);
+    expect(readFileSync(candidatePath).equals(candidateBytes)).toBe(true);
+    expect(readFileSync(heldCandidate).equals(largeCandidate)).toBe(true);
+    expect(existsSync(stagedCandidate)).toBe(false);
+    expect(existsSync(candidateJournal)).toBe(false);
 
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { packageSha256: string };
     manifest.packageSha256 = "0".repeat(64);
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     expect(() => rebuildHome300m({ rootDir: tmp })).toThrow("REBUILD_OUTPUT_HASH_MISMATCH");
     expect(readFileSync(pkgPath, "utf8")).toBe(pkgBefore);
-    expect(readFileSync(georefPath, "utf8")).toBe(georefBefore);
+    expect(readFileSync(georefPath, "utf8") === georefBefore).toBe(true);
 
     // Deleting manifest.json in normal mode must fail without regenerating a replacement manifest
     rmSync(manifestPath);
     expect(() => rebuildHome300m({ rootDir: tmp })).toThrow("REBUILD_MANIFEST_MISSING");
     expect(existsSync(manifestPath)).toBe(false);
     expect(readFileSync(pkgPath, "utf8")).toBe(pkgBefore);
-    expect(readFileSync(georefPath, "utf8")).toBe(georefBefore);
+    expect(readFileSync(georefPath, "utf8") === georefBefore).toBe(true);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+for (const [scenario, linked, backupMode] of [
+  ["a linked target with a valid backup", true, 0o600],
+  ["a linked target with a null backup", true, null],
+  ["a missing target with backup mode 0000", false, 0o000],
+  ["a missing target with backup mode 0200", false, 0o200],
+] as const) {
+  test(`rebuildHome300m preserves the candidate journal for ${scenario}`, () => {
+    const repoRoot = path.resolve(import.meta.dir, "../..");
+    const tmp = mkdtempSync(path.join(tmpdir(), "home300m-candidate-recovery-"));
+    try {
+      const inputDir = path.join(tmp, "pipeline/data/home-300m");
+      copyRebuildInputs(path.join(repoRoot, "pipeline/data/home-300m"), inputDir);
+      cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
+        recursive: true,
+      });
+      const candidatePath = path.join(inputDir, "conflation-rules.candidates.json");
+      const rules = readFileSync(path.join(inputDir, "conflation-rules.json"));
+      const linkedDir = path.join(tmp, "linked");
+      const linkedFile = path.join(linkedDir, "rules.json");
+      if (linked) {
+        mkdirSync(linkedDir);
+        writeFileSync(linkedFile, rules);
+        if (process.platform === "win32") symlinkSync(linkedDir, candidatePath, "junction");
+        else symlinkSync(linkedFile, candidatePath, "file");
+      }
+      const originalLink = linked ? readlinkSync(candidatePath) : null;
+      const backup = backupMode === null ? null : Buffer.from("[]\n");
+      const { candidateJournal, stagedCandidate, journalText } = stageCandidateJournal(
+        candidatePath,
+        backup,
+        backupMode,
+        rules,
+      );
+      const options = { rootDir: tmp, writeCandidates: true };
+      expect(() => rebuildHome300m(options)).toThrow(/^REBUILD_WRITE_JOURNAL_UNTRUSTED$/);
+      expect(readFileSync(candidateJournal, "utf8") === journalText).toBe(true);
+      expect(readFileSync(stagedCandidate).equals(rules)).toBe(true);
+      if (originalLink !== null) {
+        expect(readlinkSync(candidatePath)).toBe(originalLink);
+        expect(readFileSync(linkedFile).equals(rules)).toBe(true);
+        return;
+      }
+      expect(existsSync(candidatePath)).toBe(false);
+      stageCandidateJournal(candidatePath, backup, PRIVATE_FILE_MODE, rules);
+      const recovered = candidatesSummary(rebuildHome300m(options));
+      expect(recovered.candidateRuleCount).toBeGreaterThan(0);
+      expect(JSON.parse(readFileSync(candidatePath, "utf8"))).toHaveLength(
+        recovered.candidateRuleCount,
+      );
+      expect(statSync(candidatePath).mode & 0o400).toBe(0o400);
+      expect(existsSync(candidateJournal)).toBe(false);
+      expect(existsSync(stagedCandidate)).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+}
 
 test("buildRoadStrips and measureRoadIntrusion ignore tunnels and check bridges by vertical clearance", () => {
   const mkRoad = (
@@ -1072,22 +1238,89 @@ test("buildRoadStrips and measureRoadIntrusion ignore tunnels and check bridges 
   expect(measureRoadIntrusion(box(0), highViaductStrips).totalOverlapArea).toBe(0);
 });
 
-test("rebuildHome300m enforces keep-both separability and exempts tunnels and high viaducts", () => {
+function withRebuildFixture(run: (tmp: string) => void) {
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-gates-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
     });
+    run(tmp);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
 
-    const rulesPath = path.join(tmp, "pipeline/data/home-300m/conflation-rules.json");
+test("rebuildHome300m preserves private candidate permissions after truncation and journal recovery", () => {
+  withRebuildFixture((tmp) => {
+    const candSummary = candidatesSummary(rebuildHome300m({ writeCandidates: true, rootDir: tmp }));
+    const inputDir = path.join(tmp, "pipeline/data/home-300m");
+    const candidatePath = path.join(inputDir, "conflation-rules.candidates.json");
+    const candidateBytes = readFileSync(candidatePath);
+    const candidateJournal = path.join(inputDir, ".candidates-write-journal.json");
+    const stagedCandidate = candidatePath + ".tmp.23.0";
+    const replacement = Buffer.from("[]\n");
+
+    const truncatedCandidate = Buffer.from("[");
+    writeFileSync(candidatePath, truncatedCandidate);
+    chmodSync(candidatePath, 0o600);
+    const permissionMask = process.platform === "win32" ? 0o200 : 0o777;
+    const checkPrivateCandidate = () => {
+      const regenerated = candidatesSummary(
+        rebuildHome300m({ rootDir: tmp, writeCandidates: true }),
+      );
+      expect(regenerated.candidateRuleCount).toBe(candSummary.candidateRuleCount);
+      expect(readFileSync(candidatePath).equals(candidateBytes)).toBe(true);
+      expect(statSync(candidatePath).mode & permissionMask).toBe(0o600 & permissionMask);
+      expect(existsSync(candidateJournal)).toBe(false);
+      expect(existsSync(stagedCandidate)).toBe(false);
+    };
+    checkPrivateCandidate();
+    rmSync(candidatePath);
+    stageCandidateJournal(candidatePath, truncatedCandidate, 0o600, replacement);
+    checkPrivateCandidate();
+  });
+});
+
+function updateFixtureManifest(tmp: string) {
+  return spawnSync(
+    process.execPath,
+    [
+      "-e",
+      'require(process.argv[1]).runRebuildCli(["--update-manifest"], process.cwd());',
+      path.join(import.meta.dir, "rebuild-home-300m.ts"),
+    ],
+    { cwd: tmp, encoding: "utf8" },
+  );
+}
+
+test("rejects a missing focal release without exposing the source revision", () => {
+  withRebuildFixture((tmp) => {
     const manifestPath = path.join(tmp, "pipeline/data/home-300m/manifest.json");
     const focalPath = path.join(tmp, "pipeline/data/home-300m/focal-survey-and-roads.json");
+    const originalFocalText = readFileSync(focalPath, "utf8");
+    const originalManifestBytes = readFileSync(manifestPath);
+    const invalidFocal = JSON.parse(originalFocalText) as { extractedFromRevision: string };
+    const marker = "fixture: private revision text";
+    invalidFocal.extractedFromRevision = marker;
+    writeFileSync(focalPath, JSON.stringify(invalidFocal));
+    const rejected = updateFixtureManifest(tmp);
+    expect(rejected.status).toBe(1);
+    expect(rejected.stdout.length).toBe(0);
+    expect(rejected.stderr.includes("REBUILD_INPUT_RELEASE_MISSING:focal")).toBe(true);
+    expect(rejected.stderr.includes(marker)).toBe(false);
+    expect(readFileSync(manifestPath).equals(originalManifestBytes)).toBe(true);
+  });
+});
+
+test("rebuildHome300m enforces keep-both separability", () => {
+  withRebuildFixture((tmp) => {
+    const rulesPath = path.join(tmp, "pipeline/data/home-300m/conflation-rules.json");
+    const manifestPath = path.join(tmp, "pipeline/data/home-300m/manifest.json");
     const origRulesText = readFileSync(rulesPath, "utf8");
     const origRules = JSON.parse(origRulesText) as Array<{
       primaryBuildingId: string;
@@ -1096,7 +1329,6 @@ test("rebuildHome300m enforces keep-both separability and exempts tunnels and hi
       action?: "suppress" | "keep-both";
     }>;
 
-    // Flip an explicit suppress rule with heavy coincidence into keep-both -> must fail separability gate
     const flipped = structuredClone(origRules);
     const sameSourceSuppress = flipped.find(
       (r) => (!r.action || r.action === "suppress") && r.reason.includes("same-source"),
@@ -1112,105 +1344,95 @@ test("rebuildHome300m enforces keep-both separability and exempts tunnels and hi
       .digest("hex");
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     expect(() => rebuildHome300m({ rootDir: tmp })).toThrow("CONFLATE_KEEP_BOTH_NOT_SEPARABLE");
+  });
+});
 
-    // Restore original rules and confirm tunnel / high-viaduct roads over an existing building do not drop it
-    writeFileSync(rulesPath, origRulesText);
-    manifest.inputs["conflationRulesSha256"] = createHash("sha256")
-      .update(origRulesText)
-      .digest("hex");
-    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+function addRoadsAboveBuilding(tmp: string, shallowTunnel: boolean) {
+  const focalPath = path.join(tmp, "pipeline/data/home-300m/focal-survey-and-roads.json");
+  const pkgBefore = parseWorldPackage(
+    readFileSync(path.join(tmp, "src/world/data/homeNeighborhood.json"), "utf8"),
+  );
+  if (!pkgBefore.ok) throw new Error("unexpected parse failure");
+  const sampleBuilding = pkgBefore.world.buildings.find((b) => b.provenance.source === "osm")!;
+  const ring =
+    sampleBuilding.geometry.type === "Polygon"
+      ? sampleBuilding.geometry.coordinates[0]!
+      : sampleBuilding.geometry.coordinates[0]![0]!;
+  const cx = ring.slice(0, -1).reduce((s, p) => s + p[0], 0) / (ring.length - 1);
+  const cz = ring.slice(0, -1).reduce((s, p) => s + p[1], 0) / (ring.length - 1);
+  const focal = JSON.parse(readFileSync(focalPath, "utf8")) as {
+    roads: Array<Record<string, unknown>>;
+    focalBuildings: unknown[];
+  };
+  focal.roads.push(
+    {
+      localId: "road-synthetic-tunnel-over-kept",
+      polylineENU: [
+        [cx - 12, cz],
+        [cx + 12, cz],
+      ],
+      connectorIds: [],
+      roadClass: "primary",
+      carriagewayWidth: 10,
+      elevationLayer: -1,
+      structure: "tunnel",
+      ...(shallowTunnel ? { baseElevation: -0.05 } : {}),
+      direction: "both",
+      provenance: { source: "osm", quality: "source_only" },
+    },
+    {
+      localId: "road-synthetic-viaduct-over-kept",
+      polylineENU: [
+        [cx, cz - 12],
+        [cx, cz + 12],
+      ],
+      connectorIds: [],
+      roadClass: "primary",
+      carriagewayWidth: 10,
+      elevationLayer: 1,
+      baseElevation: 20,
+      structure: "bridge",
+      direction: "both",
+      provenance: { source: "osm", quality: "source_only" },
+    },
+  );
+  writeFileSync(focalPath, `${JSON.stringify(focal, null, 2)}\n`);
+  return sampleBuilding.localId;
+}
 
-    const pkgBefore = parseWorldPackage(
+test("rebuildHome300m exempts deep tunnels and high viaducts", () => {
+  withRebuildFixture((tmp) => {
+    const keptId = addRoadsAboveBuilding(tmp, false);
+    const refreshed = updateFixtureManifest(tmp);
+    expect(refreshed.status).toBe(0);
+    const report = JSON.parse(refreshed.stdout) as Record<string, unknown>;
+    expect(Object.keys(report).sort()).toEqual([
+      "buildings",
+      "conflation",
+      "datasetRevision",
+      "home58Sha256",
+      "lots",
+      "packageSha256",
+      "roads",
+    ]);
+    const pkgAfter = parseWorldPackage(
       readFileSync(path.join(tmp, "src/world/data/homeNeighborhood.json"), "utf8"),
     );
-    if (!pkgBefore.ok) throw new Error("unexpected parse failure");
-    const sampleBuilding = pkgBefore.world.buildings.find((b) => b.provenance.source === "osm")!;
-    const ring =
-      sampleBuilding.geometry.type === "Polygon"
-        ? sampleBuilding.geometry.coordinates[0]!
-        : sampleBuilding.geometry.coordinates[0]![0]!;
-    const cx = ring.slice(0, -1).reduce((s, p) => s + p[0], 0) / (ring.length - 1);
-    const cz = ring.slice(0, -1).reduce((s, p) => s + p[1], 0) / (ring.length - 1);
+    if (!pkgAfter.ok) throw new Error("unexpected parse failure");
+    expect(pkgAfter.world.buildings.some((b) => b.localId === keptId)).toBe(true);
+  });
+});
 
-    const tmpShallow = mkdtempSync(path.join(tmpdir(), "home300m-shallow-tunnel-"));
-    try {
-      cpSync(
-        path.join(tmp, "pipeline/data/home-300m"),
-        path.join(tmpShallow, "pipeline/data/home-300m"),
-        {
-          recursive: true,
-        },
-      );
-      cpSync(path.join(tmp, "src/world/data"), path.join(tmpShallow, "src/world/data"), {
-        recursive: true,
-      });
-
-      const focal = JSON.parse(readFileSync(focalPath, "utf8")) as {
-        roads: Array<Record<string, unknown>>;
-        focalBuildings: unknown[];
-      };
-      focal.roads.push(
-        {
-          localId: "road-synthetic-tunnel-over-kept",
-          polylineENU: [
-            [cx - 12, cz],
-            [cx + 12, cz],
-          ],
-          connectorIds: [],
-          roadClass: "primary",
-          carriagewayWidth: 10,
-          elevationLayer: -1,
-          structure: "tunnel",
-          direction: "both",
-          provenance: { source: "osm", quality: "source_only" },
-        },
-        {
-          localId: "road-synthetic-viaduct-over-kept",
-          polylineENU: [
-            [cx, cz - 12],
-            [cx, cz + 12],
-          ],
-          connectorIds: [],
-          roadClass: "primary",
-          carriagewayWidth: 10,
-          elevationLayer: 1,
-          baseElevation: 20,
-          structure: "bridge",
-          direction: "both",
-          provenance: { source: "osm", quality: "source_only" },
-        },
-      );
-      writeFileSync(focalPath, `${JSON.stringify(focal, null, 2)}\n`);
-      rebuildHome300m({ rootDir: tmp, updateManifest: true });
-      const pkgAfter = parseWorldPackage(
-        readFileSync(path.join(tmp, "src/world/data/homeNeighborhood.json"), "utf8"),
-      );
-      if (!pkgAfter.ok) throw new Error("unexpected parse failure");
-      expect(pkgAfter.world.buildings.some((b) => b.localId === sampleBuilding.localId)).toBe(true);
-
-      // Lowering the synthetic tunnel to -0.05 m exposes vehicle clearance above ground and must drop the intersecting building.
-      const shallowTunnelEntry = focal.roads.find(
-        (r) => r["localId"] === "road-synthetic-tunnel-over-kept",
-      )!;
-      shallowTunnelEntry["baseElevation"] = -0.05;
-      writeFileSync(
-        path.join(tmpShallow, "pipeline/data/home-300m/focal-survey-and-roads.json"),
-        `${JSON.stringify(focal, null, 2)}\n`,
-      );
-      rebuildHome300m({ rootDir: tmpShallow, updateManifest: true });
-      const pkgAfterShallow = parseWorldPackage(
-        readFileSync(path.join(tmpShallow, "src/world/data/homeNeighborhood.json"), "utf8"),
-      );
-      if (!pkgAfterShallow.ok) throw new Error("unexpected parse failure");
-      expect(
-        pkgAfterShallow.world.buildings.some((b) => b.localId === sampleBuilding.localId),
-      ).toBe(false);
-    } finally {
-      rmSync(tmpShallow, { recursive: true, force: true });
-    }
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
+test("rebuildHome300m excludes a building intersecting a shallow tunnel", () => {
+  withRebuildFixture((tmp) => {
+    const excludedId = addRoadsAboveBuilding(tmp, true);
+    rebuildHome300m({ rootDir: tmp, updateManifest: true });
+    const pkgAfterShallow = parseWorldPackage(
+      readFileSync(path.join(tmp, "src/world/data/homeNeighborhood.json"), "utf8"),
+    );
+    if (!pkgAfterShallow.ok) throw new Error("unexpected parse failure");
+    expect(pkgAfterShallow.world.buildings.some((b) => b.localId === excludedId)).toBe(false);
+  });
 });
 
 test("buildWorldPackage rejects overlapping keep-both rules unless caller supplies canKeepBoth", () => {
@@ -1365,6 +1587,132 @@ test("surface-road strips and vehicle sweeps respect vertical clearance for elev
   const tallIntrusion = measureRoadIntrusion(tallFootprint, elevStrips);
   expect(tallIntrusion.centroidInside).toBe(true);
   expect(tallIntrusion.totalOverlapArea).toBeCloseTo(16, 4);
+});
+
+test("rejects aliased targets and journal paths before staging files", () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "atomic-paths-"));
+  try {
+    const target = path.join(tmp, "package");
+    const journal = `${target}.write-journal.json`;
+    writeFileSync(target, "package bytes");
+    writeFileSync(journal, "journal bytes");
+    const entry = { path: target, content: "replacement" };
+    const attempted: string[] = [];
+    const renameFile: typeof renameSync = (from, to) => {
+      attempted.push(String(to));
+      renameSync(from, to);
+    };
+    for (const second of [journal, `${tmp}/unused/../package`]) {
+      expect(() =>
+        writeFilesAtomically([entry, { path: second, content: "collision" }], undefined, {
+          renameFile,
+        }),
+      ).toThrow("REBUILD_WRITE_PATH_COLLISION");
+    }
+    expect(() => writeFilesAtomically([entry], target, { renameFile })).toThrow(
+      "REBUILD_WRITE_PATH_COLLISION",
+    );
+    expect(attempted).toEqual([]);
+    expect(readFileSync(target, "utf8")).toBe("package bytes");
+    expect(readFileSync(journal, "utf8")).toBe("journal bytes");
+    expect(readdirSync(tmp).sort()).toEqual(["package", "package.write-journal.json"]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("directory aliases cannot collide with a target or journal during publication or recovery", () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "atomic-parent-alias-"));
+  try {
+    const real = path.join(tmp, "real");
+    const alias = path.join(tmp, "alias");
+    mkdirSync(real);
+    symlinkSync(real, alias, process.platform === "win32" ? "junction" : "dir");
+    const first = path.join(real, "a");
+    const journal = `${first}.write-journal.json`;
+    const staged = `${first}.tmp.23.0`;
+    writeFileSync(first, "original");
+    writeFileSync(staged, "staged");
+    let renames = 0;
+    const renameFile: typeof renameSync = (from, to) => {
+      renames += 1;
+      renameSync(from, to);
+    };
+    for (const second of [path.join(alias, "a"), path.join(alias, "a.write-journal.json")]) {
+      const paths = [first, second];
+      const journalText = JSON.stringify({
+        version: 1,
+        targets: paths.map((targetPath, index) => ({
+          targetPath,
+          tmpPath: `${targetPath}.tmp.23.${index}`,
+          backupBase64: null,
+        })),
+      });
+      writeFileSync(journal, journalText, { mode: PRIVATE_FILE_MODE });
+      const targets = paths.map((file) => ({ path: file, content: "replacement" }));
+      expect(() => writeFilesAtomically(targets, undefined, { renameFile })).toThrow(
+        /^REBUILD_WRITE_PATH_COLLISION$/,
+      );
+      expect(renames).toBe(0);
+      expect(readFileSync(first, "utf8")).toBe("original");
+      expect(readFileSync(journal, "utf8")).toBe(journalText);
+      expect(() => recoverWriteJournal(journal, new Set(paths))).toThrow(
+        /^REBUILD_WRITE_PATH_COLLISION$/,
+      );
+      expect(readFileSync(first, "utf8")).toBe("original");
+      expect(readFileSync(journal, "utf8")).toBe(journalText);
+      expect(readFileSync(staged, "utf8")).toBe("staged");
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("writeFilesAtomically requires recovery before retrying an interrupted transaction", () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "atomic-pending-journal-"));
+  try {
+    const first = path.join(tmp, "a");
+    const second = path.join(tmp, "b");
+    const journal = path.join(tmp, "transaction.json");
+    const paths = [first, second];
+    const targets = paths.map((file) => ({ path: file, content: "retry" }));
+    const readPair = () => paths.map((file) => readFileSync(file, "utf8"));
+    const journalText = JSON.stringify({
+      version: 1,
+      targets: paths.map((targetPath, index) => ({
+        targetPath,
+        tmpPath: `${targetPath}.tmp.23.${index}`,
+        backupBase64: Buffer.from(`old-${index}`).toString("base64"),
+        backupMode: 0o600,
+      })),
+    });
+    writeFileSync(first, "new-0");
+    writeFileSync(second, "old-1");
+    writeFileSync(journal, journalText, { mode: PRIVATE_FILE_MODE });
+    withRebuildLock(path.join(tmp, "writer.sqlite"), () => {
+      let syncs = 0;
+      expect(() =>
+        writeFilesAtomically(targets, journal, {
+          syncDir(dir) {
+            syncs += 1;
+            if (syncs === 1) throw new Error("EIO");
+            syncDirectory(dir);
+          },
+        }),
+      ).toThrow(/^REBUILD_PENDING_WRITE_RECOVERY$/);
+      expect(syncs).toBe(0);
+      expect(readFileSync(journal, "utf8")).toBe(journalText);
+      expect(readPair()).toEqual(["new-0", "old-1"]);
+      expect(recoverWriteJournal(journal, new Set(paths))).toBe(true);
+      expect(readPair()).toEqual(["old-0", "old-1"]);
+      expect(existsSync(journal)).toBe(false);
+      writeFilesAtomically(targets, journal);
+      expect(readPair()).toEqual(["retry", "retry"]);
+      expect(existsSync(journal)).toBe(false);
+    });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("writeFilesAtomically rolls back committed targets and removes temp siblings when a write fails", () => {
@@ -1624,7 +1972,8 @@ test.skipIf(process.platform === "win32")(
       expect(statSync(targetB).mode & 0o777).toBe(0o640);
       expect(statSync(targetNew).mode & 0o777).toBe(0o644);
 
-      expect(() =>
+      let renameCalls = 0;
+      const publishWithSecondTargetFailure = () =>
         writeFilesAtomically(
           [
             { path: targetA, content: '{"a":2}\n' },
@@ -1633,6 +1982,7 @@ test.skipIf(process.platform === "win32")(
           journalPath,
           {
             renameFile: (from, to) => {
+              renameCalls += 1;
               if (path.resolve(String(to)) === path.resolve(targetB)) {
                 const err = new Error("EIO: posix rollback") as NodeJS.ErrnoException;
                 err.code = "EIO";
@@ -1641,8 +1991,18 @@ test.skipIf(process.platform === "win32")(
               renameSync(from, to);
             },
           },
-        ),
-      ).toThrow("EIO");
+        );
+
+      chmodSync(targetB, 0o040);
+      expect(publishWithSecondTargetFailure).toThrow(/^REBUILD_TARGET_NOT_OWNER_READABLE$/);
+      expect(renameCalls).toBe(0);
+      expect(readdirSync(tmp).sort()).toEqual(["a.json", "b.json", "new.json"]);
+      expect(statSync(targetB).mode & 0o777).toBe(0o040);
+      chmodSync(targetB, 0o640);
+      expect(readFileSync(targetA, "utf8")).toBe('{"a":1}\n');
+      expect(readFileSync(targetB, "utf8")).toBe('{"b":1}\n');
+
+      expect(publishWithSecondTargetFailure).toThrow("EIO");
       expect(readFileSync(targetA, "utf8")).toBe('{"a":1}\n');
       expect(statSync(targetA).mode & 0o777).toBe(0o644);
       expect(statSync(targetB).mode & 0o777).toBe(0o640);
@@ -1669,20 +2029,175 @@ test.skipIf(process.platform === "win32")(
       expect(recoverWriteJournal(journalPath, new Set([targetA, targetB]))).toBe(true);
       expect(statSync(targetA).mode & 0o777).toBe(0o644);
       expect(statSync(targetB).mode & 0o777).toBe(0o640);
+
+      const beforeDeletion = readFileSync(targetB);
+      const pendingDeletion = stageCandidateJournal(targetB, null, null, beforeDeletion);
+      chmodSync(targetB, 0o200);
+      expect(() =>
+        recoverWriteJournal(pendingDeletion.candidateJournal, new Set([targetB]), {
+          skipMatchingRestores: true,
+        }),
+      ).toThrow(/^REBUILD_WRITE_JOURNAL_UNTRUSTED$/);
+      expect(statSync(targetB).mode & 0o777).toBe(0o200);
+      expect(readFileSync(pendingDeletion.candidateJournal, "utf8")).toBe(
+        pendingDeletion.journalText,
+      );
+      expect(readFileSync(pendingDeletion.stagedCandidate).equals(beforeDeletion)).toBe(true);
+      chmodSync(targetB, 0o640);
+      expect(readFileSync(targetB).equals(beforeDeletion)).toBe(true);
+      rmSync(pendingDeletion.candidateJournal);
+      rmSync(pendingDeletion.stagedCandidate);
+
+      chmodSync(targetA, 0o400);
+      expect(() =>
+        writeFilesAtomically([{ path: targetA, content: "pending" }], journalPath, {
+          preserveTargetModes: true,
+          renameFile(from, to) {
+            if (String(to) === journalPath) return renameSync(from, to);
+            rmSync(targetA);
+            throw new Error("TARGET_LOST");
+          },
+        }),
+      ).toThrow("TARGET_LOST");
+      expect(statSync(targetA).mode & 0o777).toBe(0o400);
+      expect(readFileSync(targetA, "utf8")).toBe('{"a":1}\n');
+      expect(existsSync(journalPath)).toBe(false);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   },
 );
 
+test("staging exhaustion keeps all originals without allocating any restore files", () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "staging-space-"));
+  try {
+    const journal = path.join(tmp, "transaction.json");
+    const targets = ["package", "companion", "manifest"].map((name) => ({
+      path: path.join(tmp, name),
+      content: "new",
+    }));
+    for (const target of targets) writeFileSync(target.path, "old");
+    for (const failAt of [1, 2, 3]) {
+      let writes = 0;
+      expect(() =>
+        writeFilesAtomically(targets, journal, {
+          fchmodFd(fd, mode) {
+            if (existsSync(journal) && ++writes >= failAt) throw new Error("STAGING_ENOSPC");
+            fchmodSync(fd, mode);
+          },
+        }),
+      ).toThrow(/^STAGING_ENOSPC$/);
+      expect(writes).toBe(failAt);
+      expect(readdirSync(tmp).sort()).toEqual(["companion", "manifest", "package"]);
+      for (const target of targets) expect(readFileSync(target.path, "utf8")).toBe("old");
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("missing-target recovery fits a single backup and resumes after directory sync failure", () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "restore-space-"));
+  try {
+    const journal = path.join(tmp, "transaction.json");
+    const target = path.join(tmp, "package");
+    const contents = Buffer.alloc(256 * 1024, 42);
+    const text = JSON.stringify({
+      version: 1,
+      targets: [
+        {
+          targetPath: target,
+          tmpPath: target + ".tmp.23.0",
+          backupBase64: contents.toString("base64"),
+          backupMode: process.platform === "win32" ? 0o666 : 0o644,
+        },
+      ],
+    });
+    writeFileSync(journal, text, { mode: PRIVATE_FILE_MODE });
+    let written = 0;
+    const restore = () =>
+      recoverWriteJournal(journal, new Set([target]), {
+        preserveTargetModes: true,
+        fchmodFd(fd, mode) {
+          written += fstatSync(fd).size;
+          if (written > contents.length * 1.1) throw new Error("ENOSPC");
+          fchmodSync(fd, mode);
+        },
+        syncDir(dir) {
+          if (existsSync(target) && existsSync(journal) && interrupt)
+            throw new Error("INTERRUPTED");
+          syncDirectory(dir);
+        },
+      });
+    let interrupt = true;
+    expect(restore).toThrow(/^INTERRUPTED$/);
+    expect(readFileSync(journal, "utf8") === text).toBe(true);
+    expect(statSync(target).mode & 0o777).toBe(statSync(journal).mode & 0o777);
+    expect(readFileSync(target).equals(contents)).toBe(true);
+    interrupt = false;
+    expect(restore()).toBe(true);
+    expect(written).toBe(contents.length);
+    expect(readdirSync(tmp)).toEqual(["package"]);
+    expect(readFileSync(target).equals(contents)).toBe(true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("rollback reclaims every staged file before restoring interrupted publication", () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "rebuild-staging-space-"));
+  try {
+    const journal = path.join(tmp, "journal.json");
+    const names = ["package", "companion", "manifest"];
+    const targets = names.map((name) => ({ path: path.join(tmp, name), content: "staged" }));
+    const orphanRestore = `${targets[0]!.path}.restore.4242.0.abcdef012345`;
+    const siblings = [path.join(tmp, "other.restore.4242.0.abcdef012345"), `${orphanRestore}.keep`];
+    for (const target of targets) writeFileSync(target.path, "original");
+    const stagedCount = () => readdirSync(tmp).filter((name) => name.includes(".tmp.")).length;
+    let stagedAtAbort = 0;
+    let restored = 0;
+    expect(() =>
+      writeFilesAtomically(targets, journal, {
+        renameFile: (from, to) => {
+          if (String(to) === journal) return renameSync(from, to);
+          stagedAtAbort = stagedCount();
+          writeFileSync(orphanRestore, Buffer.alloc(1024 * 1024, 1));
+          for (const sibling of siblings) writeFileSync(sibling, "keep");
+          throw new Error("PUBLISH_INTERRUPTED");
+        },
+        fchmodFd: (fd, mode) => {
+          if (stagedAtAbort > 0) {
+            if (stagedCount() > 0) throw new Error("ENOSPC");
+            if (existsSync(orphanRestore)) throw new Error("ENOSPC");
+            for (const sibling of siblings) expect(readFileSync(sibling, "utf8")).toBe("keep");
+            expect(existsSync(journal)).toBe(true);
+            restored += 1;
+          }
+          fchmodSync(fd, mode);
+        },
+      }),
+    ).toThrow("PUBLISH_INTERRUPTED");
+    expect(stagedAtAbort).toBe(targets.length);
+    expect(restored).toBe(targets.length);
+    expect(existsSync(orphanRestore)).toBe(false);
+    for (const sibling of siblings) {
+      expect(readFileSync(sibling, "utf8")).toBe("keep");
+      rmSync(sibling);
+    }
+    expect(readdirSync(tmp).sort()).toEqual([...names].sort());
+    for (const target of targets) expect(readFileSync(target.path, "utf8")).toBe("original");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("recoverWriteJournal restores interrupted multi-file commits before rebuildHome300m reads mixed state", async () => {
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-journal-recovery-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -1810,7 +2325,7 @@ test("recoverWriteJournal restores interrupted multi-file commits before rebuild
     expect(existsSync(journalPath)).toBe(false);
     expect(existsSync(strayTmpPath)).toBe(false);
     expect(readFileSync(pkgPath, "utf8")).toBe(origPkg);
-    expect(readFileSync(georefPath, "utf8")).toBe(origGeoref);
+    expect(readFileSync(georefPath, "utf8") === origGeoref).toBe(true);
 
     // Next force rebuildHome300m to fail at manifest check AFTER recovering the journal, proving pkgPath was restored by recovery rather than regenerated.
     const parsedOrigManifest = JSON.parse(origManifest) as { packageSha256: string };
@@ -1842,7 +2357,7 @@ test("recoverWriteJournal restores interrupted multi-file commits before rebuild
     expect(existsSync(journalPath)).toBe(false);
     expect(existsSync(strayTmpPath)).toBe(false);
     expect(readFileSync(pkgPath, "utf8")).toBe(origPkg);
-    expect(readFileSync(georefPath, "utf8")).toBe(origGeoref);
+    expect(readFileSync(georefPath, "utf8") === origGeoref).toBe(true);
 
     writeFileSync(manifestPath, origManifest);
     const summary = rebuildHome300m({ rootDir: tmp });
@@ -1986,6 +2501,11 @@ test("recoverWriteJournal restores interrupted multi-file commits before rebuild
     const orphanPkgRestore = `${pkgPath}.restore.88888.0.abcdef012345`;
     const orphanJournalTmp = `${journalPath}.tmp.88888.abcdef012345`;
     const unrelatedOutsideTmp = `${outsidePath}.tmp.88888.0.abcdef012345`;
+    const pinBase = path.join(path.dirname(lockPath), "home-300m-manifest-recovery-pin.json");
+    const orphanPinTmp = `${pinBase}.tmp.88888.abcdef012345`;
+    const unrelatedCacheTmp = `${pinBase}.tmp.keep`;
+    writeFileSync(orphanPinTmp, "incomplete");
+    writeFileSync(unrelatedCacheTmp, "preserve");
     writeFileSync(orphanPkgTmp, "killed-staging-temp");
     writeFileSync(orphanPkgRestore, "killed-restore-temp");
     writeFileSync(orphanJournalTmp, "killed-journal-temp");
@@ -1996,6 +2516,8 @@ test("recoverWriteJournal restores interrupted multi-file commits before rebuild
     expect(existsSync(orphanPkgTmp)).toBe(false);
     expect(existsSync(orphanPkgRestore)).toBe(false);
     expect(existsSync(orphanJournalTmp)).toBe(false);
+    expect(existsSync(orphanPinTmp)).toBe(false);
+    expect(readFileSync(unrelatedCacheTmp, "utf8")).toBe("preserve");
     expect(readFileSync(unrelatedOutsideTmp, "utf8")).toBe("keep-unrelated-temp");
     expect(recoverWriteJournal(journalPath, new Set([pkgPath, georefPath, manifestPath]))).toBe(
       false,
@@ -2005,6 +2527,36 @@ test("recoverWriteJournal restores interrupted multi-file commits before rebuild
       true,
     );
     expect(existsSync(orphanPkgTmp)).toBe(false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("withRebuildLock holds asynchronous writers through fulfillment and rejection", async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "rebuild-async-lock-"));
+  try {
+    const lockPath = path.join(tmp, "writer.sqlite");
+    const nextWriter = () => withRebuildLock(lockPath, () => "next");
+    for (const fail of [false, true]) {
+      const failure = new Error("writer interrupted");
+      let resume!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const pending = withRebuildLock(lockPath, async () => {
+        await gate;
+        if (fail) throw failure;
+        return "complete";
+      });
+      try {
+        expect(nextWriter).toThrow("REBUILD_LOCK_BUSY");
+      } finally {
+        resume();
+        const outcome = await pending.catch((error: unknown) => error);
+        expect(outcome).toBe(fail ? failure : "complete");
+      }
+      expect(nextWriter()).toBe("next");
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -2317,10 +2869,9 @@ test("rebuildHome300m allows refreshing candidates on unpinned inputs without mu
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-refresh-candidates-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -2386,7 +2937,7 @@ test("rebuildHome300m allows refreshing candidates on unpinned inputs without mu
     expect(refreshed.mode).toBe("write-candidates");
     expect(existsSync(candidatesPath)).toBe(true);
     expect(readFileSync(pkgPath, "utf8")).toBe(beforePkg);
-    expect(readFileSync(georefPath, "utf8")).toBe(beforeGeoref);
+    expect(readFileSync(georefPath, "utf8") === beforeGeoref).toBe(true);
     expect(readFileSync(manifestPath, "utf8")).toBe(beforeManifest);
 
     rmSync(manifestPath);
@@ -2402,7 +2953,7 @@ test("rebuildHome300m allows refreshing candidates on unpinned inputs without mu
     );
     expect(unpinnedWithoutManifest.mode).toBe("write-candidates");
     expect(readFileSync(pkgPath, "utf8")).toBe(beforePkg);
-    expect(readFileSync(georefPath, "utf8")).toBe(beforeGeoref);
+    expect(readFileSync(georefPath, "utf8") === beforeGeoref).toBe(true);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -2566,10 +3117,9 @@ test("rebuildHome300m derives Overture release provenance from pinned input head
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-release-provenance-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -2594,6 +3144,22 @@ test("rebuildHome300m derives Overture release provenance from pinned input head
       minConfidence?: number;
       features: unknown[];
     };
+
+    for (const [file, wrongDataset] of [
+      [msPath, "Google Open Buildings"],
+      [gobPath, "Microsoft ML Buildings"],
+    ] as const) {
+      const original = readSourceFixture(file);
+      const snapshot = JSON.parse(original) as {
+        features: { properties: Record<string, unknown> }[];
+      };
+      const feature = snapshot.features.at(-1);
+      if (!feature) throw new Error("Expected a populated source fixture");
+      feature.properties["primary_dataset"] = wrongDataset;
+      writeSourceFixture(file, JSON.stringify(snapshot));
+      expect(() => rebuildHome300m({ rootDir: tmp })).toThrow("dataset mismatch");
+      writeSourceFixture(file, original);
+    }
 
     msDoc.release = "2027-01-15.0";
     gobDoc.release = "2027-02-01.0";
@@ -2881,10 +3447,9 @@ test("checks bridge clearance per building part for both surface strips and elev
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-bridge-parts-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -3337,10 +3902,6 @@ test("OSM parts with building:min_level acquire and normalize above ground roads
       { type: "node" as const, id: 2, lon: -0.000026, lat: -0.000067 },
       { type: "node" as const, id: 3, lon: -0.000026, lat: 0.000053 },
       { type: "node" as const, id: 4, lon: -0.000086, lat: 0.000053 },
-      { type: "node" as const, id: 11, lon: -0.000026, lat: -0.000037 },
-      { type: "node" as const, id: 12, lon: 0.000094, lat: -0.000037 },
-      { type: "node" as const, id: 13, lon: 0.000094, lat: 0.000023 },
-      { type: "node" as const, id: 14, lon: -0.000026, lat: 0.000023 },
       {
         type: "way" as const,
         id: 700,
@@ -3350,7 +3911,7 @@ test("OSM parts with building:min_level acquire and normalize above ground roads
       {
         type: "way" as const,
         id: 701,
-        nodes: [11, 12, 13, 14, 11],
+        nodes: [1, 2, 3, 4, 1],
         tags: {
           "building:part": "yes",
           "building:parent": "way/700",
@@ -3400,10 +3961,9 @@ test("rebuildHome300m pins enrichment massing inputs independently of basePackag
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-enrichment-pin-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -3698,12 +4258,9 @@ test("keep-both candidate and rebuild gates check rendered part geometry and ver
 
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-keepboth-wing-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      {
-        recursive: true,
-      },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -3832,10 +4389,9 @@ test("quarantine enforces 12 m home exclusion and focal overlap across building 
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-part-focal-pin-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -3974,10 +4530,9 @@ test("bridge quarantine accounts for 17.2 m estimated roof cap and pinned rebuil
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-massing-manifest-check-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -4457,10 +5012,9 @@ test("rebuildHome300m isolates candidate recovery from canonical outputs and rej
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-untrusted-journal-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -4500,7 +5054,7 @@ test("rebuildHome300m isolates candidate recovery from canonical outputs and rej
 
     expect(() => rebuildHome300m({ rootDir: tmp })).toThrow("REBUILD_WRITE_JOURNAL_UNTRUSTED");
     expect(readFileSync(pkgPath, "utf8")).toBe(origPkg);
-    expect(readFileSync(georefPath, "utf8")).toBe(origGeoref);
+    expect(readFileSync(georefPath, "utf8") === origGeoref).toBe(true);
     expect(readFileSync(manifestPath, "utf8")).toBe(origManifest);
 
     // Crafted package backup with forged #58 must fail writeCandidates (pending recovery) AND canonical recovery before overwriting.
@@ -4559,7 +5113,7 @@ test("rebuildHome300m isolates candidate recovery from canonical outputs and rej
       expect(existsSync(journalPath)).toBe(true);
       expect(readFileSync(manifestPath, "utf8")).toBe(diskManifest);
       expect(readFileSync(pkgPath, "utf8")).toBe(origPkg);
-      expect(readFileSync(georefPath, "utf8")).toBe(origGeoref);
+      expect(readFileSync(georefPath, "utf8") === origGeoref).toBe(true);
     }
     rmSync(journalPath);
     rmSync(manifestPath);
@@ -4604,11 +5158,25 @@ test("rebuildHome300m isolates candidate recovery from canonical outputs and rej
     expect(existsSync(journalPath)).toBe(true);
     writeSourceFixture(releasePath, originalRelease);
     writeFileSync(journalPath, firstJournal);
+    const pendingFiles = [pkgPath, georefPath, journalPath, pinPath].map(
+      (file) => [file, readFileSync(file)] as const,
+    );
+    const heldManifest = `${manifestPath}.pending`;
+    renameSync(manifestPath, heldManifest);
+    mkdirSync(manifestPath);
+    expect(() => rebuildHome300m({ rootDir: tmp })).toThrow(/^REBUILD_WRITE_JOURNAL_UNTRUSTED$/);
+    expect(statSync(manifestPath).isDirectory()).toBe(true);
+    expect(readdirSync(manifestPath)).toEqual([]);
+    for (const [file, bytes] of pendingFiles) {
+      expect(readFileSync(file).equals(bytes)).toBe(true);
+    }
+    rmSync(manifestPath, { recursive: true });
+    renameSync(heldManifest, manifestPath);
     expect(() => rebuildHome300m({ rootDir: tmp })).toThrow("REBUILD_MANIFEST_MISSING");
     expect(existsSync(journalPath)).toBe(false);
     expect(existsSync(manifestPath)).toBe(false);
     expect(readFileSync(pkgPath, "utf8")).toBe(origPkg);
-    expect(readFileSync(georefPath, "utf8")).toBe(origGeoref);
+    expect(readFileSync(georefPath, "utf8") === origGeoref).toBe(true);
 
     expect(existsSync(pinPath)).toBe(false);
 
@@ -4776,7 +5344,7 @@ test("rebuildHome300m isolates candidate recovery from canonical outputs and rej
       );
       expect(() => rebuildHome300m({ rootDir: tmp })).toThrow("REBUILD_WRITE_JOURNAL_UNTRUSTED");
       expect(existsSync(journalPath)).toBe(true);
-      expect(readFileSync(georefPath, "utf8")).toBe(origGeoref);
+      expect(readFileSync(georefPath, "utf8") === origGeoref).toBe(true);
       expect(readFileSync(pkgPath, "utf8")).toBe(origPkg);
     }
     rmSync(journalPath, { force: true });
@@ -4837,7 +5405,7 @@ test("rebuildHome300m isolates candidate recovery from canonical outputs and rej
     );
     expect(existsSync(journalPath)).toBe(true);
     expect(readFileSync(pkgPath, "utf8")).toBe(origPkg);
-    expect(readFileSync(georefPath, "utf8")).toBe(origGeoref);
+    expect(readFileSync(georefPath, "utf8") === origGeoref).toBe(true);
     expect(readFileSync(manifestPath, "utf8")).toBe(origManifest);
 
     // Journal with authentic pkg/georef backups but tampered manifest metadata/inputs must fail before touching disk.
@@ -4894,7 +5462,7 @@ test("rebuildHome300m isolates candidate recovery from canonical outputs and rej
     );
     expect(existsSync(journalPath)).toBe(false);
     expect(readFileSync(pkgPath, "utf8")).toBe(pkgAfterFirst);
-    expect(readFileSync(georefPath, "utf8")).toBe(georefAfterFirst);
+    expect(readFileSync(georefPath, "utf8") === georefAfterFirst).toBe(true);
     expect(readFileSync(manifestPath, "utf8")).toBe(manifestAfterFirst);
 
     syncEnrichmentBasePin(tmp, firstRepin.packageSha256);
@@ -4928,7 +5496,7 @@ test("rebuildHome300m isolates candidate recovery from canonical outputs and rej
     );
     expect(existsSync(journalPath)).toBe(false);
     expect(readFileSync(pkgPath, "utf8")).toBe(pkgAfterFirst);
-    expect(readFileSync(georefPath, "utf8")).toBe(georefAfterFirst);
+    expect(readFileSync(georefPath, "utf8") === georefAfterFirst).toBe(true);
     expect(readFileSync(manifestPath, "utf8")).toBe(manifestAfterFirst);
 
     const secondRepin = packageSummary(rebuildHome300m({ rootDir: tmp, updateManifest: true }));
@@ -4984,7 +5552,7 @@ test("rebuildHome300m isolates candidate recovery from canonical outputs and rej
     expect(existsSync(journalPath)).toBe(false);
     expect(existsSync(manifestRecoveryPinPath)).toBe(false);
     expect(readFileSync(pkgPath, "utf8")).toBe(pkgAfterFirst);
-    expect(readFileSync(georefPath, "utf8")).toBe(georefAfterFirst);
+    expect(readFileSync(georefPath, "utf8") === georefAfterFirst).toBe(true);
     expect(readFileSync(manifestPath, "utf8")).toBe(manifestAfterFirst);
 
     writeFileSync(pkgPath, pkgAfterSecond);
@@ -4999,7 +5567,7 @@ test("rebuildHome300m isolates candidate recovery from canonical outputs and rej
     expect(existsSync(manifestRecoveryPinPath)).toBe(false);
     expect(rolledBackPinned.packageSha256).toBe(firstRepin.packageSha256);
     expect(readFileSync(pkgPath, "utf8")).toBe(pkgAfterFirst);
-    expect(readFileSync(georefPath, "utf8")).toBe(georefAfterFirst);
+    expect(readFileSync(georefPath, "utf8") === georefAfterFirst).toBe(true);
     expect(readFileSync(manifestPath, "utf8")).toBe(manifestAfterFirst);
 
     msDoc.release = "2026-11-18.2";
@@ -5017,10 +5585,9 @@ test("rebuildHome300m preserves manifest recovery pin until post-commit journal 
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-post-commit-pin-sync-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -5038,6 +5605,7 @@ test("rebuildHome300m preserves manifest recovery pin until post-commit journal 
     const msBeforeThird = readSourceFixture(msPath);
     const msDoc = JSON.parse(msBeforeThird) as { release: string };
 
+    if (process.platform !== "win32") chmodSync(pkgPath, 0o644);
     const pkgBeforeThird = readFileSync(pkgPath, "utf8");
     const georefBeforeThird = readFileSync(georefPath, "utf8");
     const manifestBeforeThird = readFileSync(manifestPath, "utf8");
@@ -5048,6 +5616,7 @@ test("rebuildHome300m preserves manifest recovery pin until post-commit journal 
           targetPath: pkgPath,
           tmpPath: `${pkgPath}.tmp.1.0`,
           backupBase64: Buffer.from(pkgBeforeThird, "utf8").toString("base64"),
+          backupMode: statSync(pkgPath).mode & 0o777,
         },
         {
           targetPath: georefPath,
@@ -5082,14 +5651,61 @@ test("rebuildHome300m preserves manifest recovery pin until post-commit journal 
 
     // Crash restoring the write journal while post-commit sync was unconfirmed authenticates via the preserved pin and rolls back cleanly.
     writeSourceFixture(msPath, msBeforeThird);
+    const pendingCompanion = path.join(tmp, "pending-companion.json");
+    const pinBeforeRecovery = readFileSync(manifestRecoveryPinPath);
+    const manifestBeforeRecovery = readFileSync(manifestPath);
+    renameSync(georefPath, pendingCompanion);
+    for (const backupMode of [0o000, 0o200]) {
+      const targets = thirdJournal.targets.map((entry) =>
+        entry.targetPath === georefPath ? { ...entry, backupMode } : entry,
+      );
+      const journalText = JSON.stringify({ ...thirdJournal, targets });
+      writeFileSync(journalPath, journalText, { mode: PRIVATE_FILE_MODE });
+      expect(() => rebuildHome300m({ rootDir: tmp })).toThrow("REBUILD_WRITE_JOURNAL_UNTRUSTED");
+      expect(existsSync(georefPath)).toBe(false);
+      expect(readFileSync(journalPath, "utf8") === journalText).toBe(true);
+      expect(readFileSync(manifestRecoveryPinPath).equals(pinBeforeRecovery)).toBe(true);
+      expect(readFileSync(manifestPath).equals(manifestBeforeRecovery)).toBe(true);
+    }
+    renameSync(pendingCompanion, georefPath);
     writeFileSync(journalPath, `${JSON.stringify(thirdJournal)}\n`);
+    const privateMode = statSync(manifestRecoveryPinPath).mode & 0o777;
+    rmSync(pkgPath);
+    let checkpointMode: number | undefined;
+    expect(() =>
+      rebuildHome300m({
+        rootDir: tmp,
+        syncDir(dir) {
+          if (existsSync(pkgPath)) throw new Error("RECOVERY_TARGET_SYNC_FAILED");
+          syncDirectory(dir);
+          if (path.resolve(dir) === journalDirResolved) {
+            const raw = readFileSync(journalPath, "utf8");
+            const pending = JSON.parse(raw) as typeof thirdJournal;
+            expect(raw === JSON.stringify(thirdJournal) + "\n").toBe(true);
+            const marker =
+              journalPath + ".mode." + createHash("sha256").update(raw).digest("hex") + ".0.600";
+            checkpointMode = existsSync(marker)
+              ? statSync(marker).mode & 0o777
+              : pending.targets[0]?.backupMode;
+          }
+        },
+      }),
+    ).toThrow("RECOVERY_TARGET_SYNC_FAILED");
+    expect(checkpointMode).toBe(privateMode);
+    expect(existsSync(journalPath)).toBe(true);
+    expect(existsSync(manifestRecoveryPinPath)).toBe(true);
+    expect(readFileSync(pkgPath, "utf8")).toBe(pkgBeforeThird);
+    expect(readFileSync(georefPath, "utf8") === georefBeforeThird).toBe(true);
+    expect(readFileSync(manifestPath, "utf8")).toBe(manifestBeforeThird);
+    expect(statSync(pkgPath).mode & 0o777).toBe(privateMode);
     const rolledBackAfterPostSyncFail = packageSummary(rebuildHome300m({ rootDir: tmp }));
     expect(rolledBackAfterPostSyncFail.inputReleases.overtureMsRelease).toBe("2026-11-18.0");
     expect(existsSync(journalPath)).toBe(false);
     expect(existsSync(manifestRecoveryPinPath)).toBe(false);
     expect(readFileSync(pkgPath, "utf8")).toBe(pkgBeforeThird);
-    expect(readFileSync(georefPath, "utf8")).toBe(georefBeforeThird);
+    expect(readFileSync(georefPath, "utf8") === georefBeforeThird).toBe(true);
     expect(readFileSync(manifestPath, "utf8")).toBe(manifestBeforeThird);
+    expect(statSync(pkgPath).mode & 0o777).toBe(privateMode);
 
     // Without a restored journal, retry clears the preserved pin only after journalDir sync succeeds.
     msDoc.release = "2026-11-18.1";
@@ -5114,10 +5730,9 @@ test("rebuildHome300m repins and recovers manifests written under an earlier ext
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-policy-change-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -5141,6 +5756,19 @@ test("rebuildHome300m repins and recovers manifests written under an earlier ext
     const pinnedManifest = readManifest();
     const currentPolicy = pinnedManifest.extractionPolicy;
     const pinnedPackageSha256 = pinnedManifest.packageSha256;
+    const originalManifestText = readFileSync(manifestPath, "utf8");
+    const { precedence } = packageSummary(rebuildHome300m({ rootDir: tmp })).extractionPolicy;
+    precedence.reverse();
+    try {
+      for (const updateManifest of [false, true]) {
+        const next = packageSummary(rebuildHome300m({ rootDir: tmp, updateManifest }));
+        expect(next.extractionPolicy).toEqual(currentPolicy);
+        expect(readFileSync(manifestPath, "utf8")).toBe(originalManifestText);
+      }
+    } finally {
+      precedence.reverse();
+    }
+
     const earlierPolicy = {
       ...currentPolicy,
       retainDiskRadiusMetres: 320,
@@ -5153,6 +5781,8 @@ test("rebuildHome300m repins and recovers manifests written under an earlier ext
       null,
       2,
     )}\n`;
+    if (process.platform !== "win32") chmodSync(georefPath, PRIVATE_FILE_MODE);
+    const originalGeorefMode = statSync(georefPath).mode & 0o777;
     writeFileSync(manifestPath, earlierManifestText);
     const pkgBefore = readFileSync(pkgPath, "utf8");
     const georefBefore = readFileSync(georefPath, "utf8");
@@ -5187,7 +5817,7 @@ test("rebuildHome300m repins and recovers manifests written under an earlier ext
 
     // The same commit interrupted before its journal was deleted: backups and recovery pin still
     // describe the earlier-policy manifest.
-    const interruptedJournal = (manifestBackupText: string) =>
+    const interruptedJournal = (manifestBackupText: string, backupMode?: number) =>
       `${JSON.stringify({
         version: 1,
         targets: [
@@ -5200,6 +5830,7 @@ test("rebuildHome300m repins and recovers manifests written under an earlier ext
             targetPath: georefPath,
             tmpPath: `${georefPath}.tmp.1.1`,
             backupBase64: Buffer.from(georefBefore, "utf8").toString("base64"),
+            backupMode,
           },
           {
             targetPath: manifestPath,
@@ -5222,7 +5853,7 @@ test("rebuildHome300m repins and recovers manifests written under an earlier ext
     const expectCommittedStateUntouched = () => {
       expect(existsSync(journalPath)).toBe(true);
       expect(readFileSync(pkgPath, "utf8")).toBe(pkgAfterRepin);
-      expect(readFileSync(georefPath, "utf8")).toBe(georefAfterRepin);
+      expect(readFileSync(georefPath, "utf8") === georefAfterRepin).toBe(true);
       expect(readFileSync(manifestPath, "utf8")).toBe(manifestAfterRepin);
     };
 
@@ -5250,8 +5881,17 @@ test("rebuildHome300m repins and recovers manifests written under an earlier ext
     expectCommittedStateUntouched();
 
     const genuineJournal = JSON.parse(interruptedJournal(earlierManifestText)) as {
-      targets: Array<{ targetPath: string; backupBase64: string | null }>;
+      targets: Array<{ targetPath: string; tmpPath: string; backupBase64: string | null }>;
     };
+    const stagedPackage = genuineJournal.targets[0]!.tmpPath;
+    writeFileSync(stagedPackage, "pending");
+    writeFileSync(journalPath, interruptedJournal(earlierManifestText, 0));
+    expect(() => rebuildHome300m({ rootDir: tmp })).toThrow("REBUILD_WRITE_JOURNAL_UNTRUSTED");
+    expectCommittedStateUntouched();
+    expect(existsSync(recoveryPinPath)).toBe(true);
+    expect(existsSync(stagedPackage)).toBe(true);
+    expect(statSync(georefPath).mode & 0o777).toBe(originalGeorefMode);
+
     for (const targets of [
       genuineJournal.targets.filter((t) => t.targetPath !== manifestPath),
       genuineJournal.targets.map((t) =>
@@ -5278,13 +5918,15 @@ test("rebuildHome300m repins and recovers manifests written under an earlier ext
     // The genuine journal restores the earlier-policy state byte for byte; verification then
     // reports the policy difference instead of distrusting the journal.
     writeRecoveryPin(earlierManifestText);
-    writeFileSync(journalPath, interruptedJournal(earlierManifestText));
+    writeFileSync(journalPath, interruptedJournal(earlierManifestText, originalGeorefMode));
     expect(() => rebuildHome300m({ rootDir: tmp })).toThrow("REBUILD_MANIFEST_SUMMARY_MISMATCH");
     expect(existsSync(journalPath)).toBe(false);
     expect(existsSync(recoveryPinPath)).toBe(false);
     expect(readFileSync(pkgPath, "utf8")).toBe(pkgBefore);
-    expect(readFileSync(georefPath, "utf8")).toBe(georefBefore);
+    expect(readFileSync(georefPath, "utf8") === georefBefore).toBe(true);
     expect(readFileSync(manifestPath, "utf8")).toBe(earlierManifestText);
+    expect(statSync(georefPath).mode & 0o777).toBe(originalGeorefMode);
+    expect(existsSync(stagedPackage)).toBe(false);
 
     // Recovery and repin in one run: the interrupted commit is rolled back, then redone.
     writeSourceFixture(msPath, JSON.stringify(msDoc));
@@ -5300,8 +5942,9 @@ test("rebuildHome300m repins and recovers manifests written under an earlier ext
     expect(existsSync(journalPath)).toBe(false);
     expect(existsSync(recoveryPinPath)).toBe(false);
     expect(readFileSync(pkgPath, "utf8")).toBe(pkgAfterRepin);
-    expect(readFileSync(georefPath, "utf8")).toBe(georefAfterRepin);
+    expect(readFileSync(georefPath, "utf8") === georefAfterRepin).toBe(true);
     expect(readFileSync(manifestPath, "utf8")).toBe(manifestAfterRepin);
+    expect(statSync(georefPath).mode & 0o777).toBe(originalGeorefMode);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -5362,6 +6005,14 @@ test("packagesMatchWithinFloatNoise only tolerates projected footprint vertices"
   expect(packagesMatchWithinFloatNoise(independent, shared)).toBe(true);
   Object.assign(independent.world.roads[0]!, { polylineENU: [[tuple[0] + 1e-10, tuple[1]]] });
   expect(packagesMatchWithinFloatNoise(independent, shared)).toBe(false);
+  for (const ordinate of [String(tuple[1]), [tuple[1]], null, Number.POSITIVE_INFINITY]) {
+    const invalid = structuredClone(exact);
+    Object.assign(invalid.world.buildings[0]!.geometry.coordinates[0]![0]!, { 1: ordinate });
+    const roundTrip = JSON.parse(JSON.stringify(invalid)) as WorldPackage;
+    expect(packagesMatchWithinFloatNoise(exact, invalid)).toBe(false);
+    expect(packagesMatchWithinFloatNoise(exact, roundTrip)).toBe(false);
+    expect(packagesMatchWithinFloatNoise(roundTrip, exact)).toBe(false);
+  }
   for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
     expect(packagesMatchWithinFloatNoise(exact, make(invalid))).toBe(false);
     expect(packagesMatchWithinFloatNoise(make(invalid), make(invalid))).toBe(false);
@@ -5451,10 +6102,9 @@ test("rebuildHome300m keeps a pinned package that differs from this host's rebui
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-float-noise-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -5546,7 +6196,7 @@ test("a real input change below projection tolerance is rebuilt, not reconciled"
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-subnanometre-input-"));
   try {
     const inputDir = path.join(tmp, "pipeline/data/home-300m");
-    cpSync(path.join(repoRoot, "pipeline/data/home-300m"), inputDir, { recursive: true });
+    copyRebuildInputs(path.join(repoRoot, "pipeline/data/home-300m"), inputDir);
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
     });
@@ -5598,10 +6248,9 @@ test("rebuildHome300m recovers input-only repins cleanly when manifest hashes ch
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-input-only-repin-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -5669,10 +6318,9 @@ test("rebuildHome300m filters Open Buildings confidence to the closed [0.7, 1] i
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-gob-conf-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -5974,10 +6622,9 @@ test("rebuildHome300m routes STANDALONE_OUTER_REQUIRES_REVIEW to explicit confla
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-osm-review-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -6678,10 +7325,9 @@ test("summarizeBuildings accumulates ringAreasM2 at full precision before roundi
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-ring-area-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -6800,10 +7446,9 @@ test("rebuildHome300m repairs truncated or missing homeNeighborhood.json while p
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-repair-pkg-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -6820,6 +7465,20 @@ test("rebuildHome300m repairs truncated or missing homeNeighborhood.json while p
     const truncated = '{"truncated":true\n';
     writeFileSync(pkgPath, truncated);
     expect(() => rebuildHome300m({ rootDir: tmp })).toThrow("REBUILD_WRITE_JOURNAL_UNTRUSTED");
+
+    const georefPath = path.join(tmp, "src/world/data/homeNeighborhood.georef.json");
+    const savedCompanion = path.join(tmp, "saved-companion.json");
+    const cacheDir = path.join(tmp, "pipeline/cache");
+    const cacheBefore = readdirSync(cacheDir).sort();
+    renameSync(georefPath, savedCompanion);
+    mkdirSync(georefPath);
+    expect(() => rebuildHome300m({ rootDir: tmp, repairCanonicalPackage: true })).toThrow(
+      "REBUILD_TARGET_NOT_FILE",
+    );
+    expect(readFileSync(pkgPath, "utf8")).toBe(truncated);
+    expect(readdirSync(cacheDir).sort()).toEqual(cacheBefore);
+    rmSync(georefPath, { recursive: true });
+    renameSync(savedCompanion, georefPath);
 
     const repairedTrunc = rebuildHome300m({ rootDir: tmp, repairCanonicalPackage: true });
     expect("repairedPackage" in repairedTrunc ? repairedTrunc.repairedPackage : undefined).toBe(
@@ -6989,12 +7648,9 @@ test("assertNoFinalRenderedOverlaps and rebuildHome300m reject overlapping sibli
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-part-keepboth-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      {
-        recursive: true,
-      },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -7368,10 +8024,9 @@ test("rebuildHome300m rejects keep-both rules on unrendered parts of a massed bu
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-keepboth-unrendered-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -7500,10 +8155,9 @@ test("protects surviving top-level part-rule endpoints from explicit and candida
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-part-survivor-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -7893,10 +8547,9 @@ test("rejects vertically disjoint part suppression rules while reporting stale p
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-part-stale-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -8128,10 +8781,9 @@ test("detects and validates overlaps introduced by rendered procedural massing o
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-massing-part-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -8391,10 +9043,9 @@ test("applies OSM review suppression waivers identically in candidate refresh an
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-review-waiver-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -8675,10 +9326,9 @@ test("allows valid part suppression to clear an OSM standalone outer building re
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-part-review-waiver-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -8978,12 +9628,9 @@ test("generateValidatedCandidateRules preserves valid reviewed same-source decis
 
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-cand-pin-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      {
-        recursive: true,
-      },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -9039,12 +9686,9 @@ test("sweepTargetTempFiles and rebuildHome300m clean both legacy repair.tmp and 
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-repair-sweep-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      {
-        recursive: true,
-      },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -9083,10 +9727,9 @@ test("validates part suppression rules against final surviving volumes when anot
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-surviving-part-rule-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -9212,6 +9855,11 @@ test("validates part suppression rules against final surviving volumes when anot
     const candidatesPath = path.join(inputDir, "conflation-rules.candidates.json");
 
     writeSourceFixture(snapshotPath, JSON.stringify(snapshot));
+    const missingBuildingRule = {
+      primaryBuildingId: "synthetic-missing-primary",
+      duplicateBuildingId: "synthetic-missing-duplicate",
+      reason: "synthetic-building-note",
+    };
     writeFileSync(
       rulesPath,
       `${JSON.stringify(
@@ -9228,6 +9876,7 @@ test("validates part suppression rules against final surviving volumes when anot
             action: "suppress",
             reason: "removes wing P cleanly",
           },
+          missingBuildingRule,
         ],
         null,
         2,
@@ -9260,6 +9909,33 @@ test("validates part suppression rules against final surviving volumes when anot
         reason: "removes wing P cleanly",
       },
     ]);
+
+    const api = candidatesSummary(cand);
+    expect(api.staleBuildingRules).toEqual([
+      { ...missingBuildingRule, action: "suppress", staleCode: "CONFLATE_RULE_TARGET_NOT_FOUND" },
+    ]);
+    const entry = path.join(import.meta.dir, "rebuild-home-300m.ts");
+    const invoke =
+      'const { runRebuildCli } = require(process.argv[1]); runRebuildCli(["--write-candidates", "--allow-unpinned-inputs"], process.cwd());';
+    const result = spawnSync(process.execPath, ["-e", invoke, entry], {
+      cwd: tmp,
+      encoding: "utf8",
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    const report = JSON.parse(result.stdout) as Record<string, unknown>;
+    expect(report).toMatchObject({
+      mode: "write-candidates",
+      candidateRuleCount: 1,
+      stalePartRuleCount: 1,
+      staleBuildingRuleCount: 1,
+    });
+    expect(report["stalePartRules"]).toEqual([{ staleCode: "CONFLATE_STALE_SUPPRESS_RULE" }]);
+    expect(report["staleBuildingRules"]).toEqual([{ staleCode: "CONFLATE_RULE_TARGET_NOT_FOUND" }]);
+    expect(report["candidatesPath"]).toBeUndefined();
+    for (const note of [api.stalePartRules[0]!.reason, missingBuildingRule.reason]) {
+      expect(result.stdout + result.stderr).not.toContain(note);
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -9440,10 +10116,9 @@ test("rejects suppressing an OSM building that still carries unsuppressed parts"
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-suppress-with-parts-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -9779,10 +10454,9 @@ test("quarantines and rejects buildings that intersect unclipped bridge sidewalk
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-bridge-sidewalk-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -10069,10 +10743,9 @@ test("quarantines buildings intersecting only raised sidewalks on elevated surfa
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-elevated-surface-sw-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -10227,10 +10900,9 @@ test("rejects suppressing Overture or Open Buildings buildings that carry surviv
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-secondary-parts-gate-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -10617,6 +11289,31 @@ test("rejects suppressing Overture or Open Buildings buildings that carry surviv
     const gobHostBasePartId = gobProjNorm.parts![0]!.localId;
     const gobHostProjPartId = gobProjNorm.parts![1]!.localId;
     writeSourceFixture(gobPath, JSON.stringify(gobProjCollection));
+    const msBeforeWaiverConflict = readFileSync(msPath);
+    writeSourceFixture(msPath, JSON.stringify(msProjCollection));
+    const strictWingRule: ConflationRule = {
+      primaryBuildingId: msHostParentId,
+      duplicateBuildingId: gobHostProjPartId,
+      reason: "The duplicate wing overlaps the primary projecting part",
+    };
+    const waivedWingRule = { ...strictWingRule, allowNonOverlapping: true };
+    const suppressPrimaryWing: ConflationRule = {
+      primaryBuildingId: osmBuildingId,
+      duplicateBuildingId: msHostProjPartId,
+      reason: "Remove the sole overlapping part of the primary host",
+    };
+    const wingPair = [msHostParentId, gobHostProjPartId].sort().join("::");
+    for (const decisions of [
+      [strictWingRule, waivedWingRule],
+      [waivedWingRule, strictWingRule],
+    ]) {
+      writeFileSync(rulesPath, JSON.stringify([...decisions, suppressPrimaryWing]));
+      expect(() => rebuildHome300m({ rootDir: tmp, updateManifest: true })).toThrow(
+        `REBUILD_CONFLICTING_OSM_REVIEW_RULE:${wingPair}`,
+      );
+    }
+    writeFileSync(msPath, msBeforeWaiverConflict);
+
     writeFileSync(
       rulesPath,
       `${JSON.stringify(
@@ -10690,10 +11387,9 @@ test("rebuildHome300m skips journaling during the post-update-manifest window be
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-post-repin-window-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -10859,10 +11555,9 @@ test("allows a validated top-level building suppression to clear an OSM part-rev
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-part-review-bldg-suppress-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -11381,10 +12076,9 @@ test("rebuildHome300m validates malformed conflation rule entries before classif
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-malformed-rules-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -11432,10 +12126,9 @@ test("rebuildHome300m validates OSM snapshot source and licence before repinning
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-osm-attribution-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -11478,10 +12171,9 @@ test("rebuildHome300m reports raw feature counts separately from normalized buil
   const repoRoot = path.resolve(import.meta.dir, "../..");
   const tmp = mkdtempSync(path.join(tmpdir(), "home300m-feature-vs-building-counts-"));
   try {
-    cpSync(
+    copyRebuildInputs(
       path.join(repoRoot, "pipeline/data/home-300m"),
       path.join(tmp, "pipeline/data/home-300m"),
-      { recursive: true },
     );
     cpSync(path.join(repoRoot, "src/world/data"), path.join(tmp, "src/world/data"), {
       recursive: true,
@@ -11621,4 +12313,15 @@ test("rebuildHome300m reports raw feature counts separately from normalized buil
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("rejects unknown rebuild options without disclosing caller input", () => {
+  const marker = "synthetic-private-marker";
+  const script = path.join(import.meta.dir, "rebuild-home-300m.ts");
+  const result = spawnSync(process.execPath, [script, "--unknown=" + marker], { encoding: "utf8" });
+
+  expect(result.error).toBeUndefined();
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toContain("Unknown rebuild option");
+  expect(result.stdout + result.stderr).not.toContain(marker);
 });

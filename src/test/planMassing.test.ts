@@ -400,11 +400,11 @@ describe("planMassing", () => {
 
     expect(infill.origin).toBe("estimated_infill");
     expect(infill.items.length).toBe(148);
-    const massingSourceIds = new Set(massing.items.map((item) => item.sourceBuildingId));
+    const massingIds = new Set(massing.items.map((item) => item.localId));
     for (const item of infill.items) {
       expect(item.origin).toBe("estimated_infill");
       expect(canonicalIds.has(item.localId)).toBe(false);
-      expect(massingSourceIds.has(item.localId)).toBe(false);
+      expect(massingIds.has(item.localId)).toBe(false);
     }
     expect(HOME_NEIGHBORHOOD.buildings).toHaveLength(742);
   });

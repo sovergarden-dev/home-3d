@@ -27,6 +27,8 @@ import {
   sampleWalkerSupportSurface,
   createRaisedSidewalkElevationIndex,
   createRoadSurfaceIndex,
+  groundSurfaceElevation,
+  ROAD_AGENT_LIFT_METRES,
   isElevatedFootprintStepSupported,
   isInterpolatedFootprintSupported,
   isElevatedSegmentContinuouslySupported,
@@ -53,6 +55,7 @@ import type {
 } from "@/world/schema";
 
 import { provenance, road, world } from "./fixtures/p9-longrun-world";
+import { assessWallHeight } from "@/world/wallHeight";
 
 const vehicles = new Set<LifeKind>(["motorbike", "car", "bus", "tricycle", "bicycle"]);
 
@@ -192,6 +195,60 @@ const minObbDistance = (
 };
 
 describe("P9 life long-run invariants", () => {
+  it("keeps bus clearance when an earlier vehicle crosses a grid boundary in the same tick", () => {
+    const { halfLength: busHalfLength, halfWidth: busHalfWidth } = LIFE_DIMENSIONS.bus;
+    const cornerRadius = Math.hypot(busHalfLength, busHalfWidth),
+      alongX = busHalfLength / cornerRadius,
+      alongZ = busHalfWidth / cornerRadius;
+    const halfSpan = 200;
+
+    // Align the road with the bus diagonal so translating it changes only the grid bucket.
+    function measureBusClearance(offset = 0, shift = 0) {
+      const path = (id: string, start: number, end: number, lateral: number): RoadSegment => ({
+        ...road(
+          id,
+          [start, end].map(
+            (t) =>
+              [offset + alongX * t - alongZ * lateral, alongZ * t + alongX * lateral] as Position2,
+          ),
+          8,
+        ),
+        direction: "forward",
+      });
+      const sim = createLifeSimulation(
+        world([
+          path("one", -halfSpan, halfSpan, 0),
+          path("two", halfSpan + shift, shift - halfSpan, 0.002 - 2 * busHalfWidth),
+        ]),
+        12,
+      );
+      const step = () => sim.update(1 / 30, { speed: 1, density: 1, hour: 12, tier: "high" });
+      for (let tick = 0; tick < 51; tick++) step();
+      const buses = sim.agents.filter((v) => v.active && v.kind === "bus");
+      const pair = buses
+        .flatMap((leftBus) => buses.map((rightBus) => [leftBus, rightBus] as const))
+        .find(
+          ([leftBus, rightBus]) =>
+            leftBus.edge === 0 && rightBus.edge === 1 && leftBus.x < rightBus.x,
+        );
+      if (!pair) throw new Error("Expected opposing buses on distinct edges");
+      const [leftBus, rightBus] = pair;
+      const align = -leftBus.x - 0.0005;
+      step();
+      return [
+        align,
+        2 * busHalfLength -
+          0.001 -
+          (rightBus.x - leftBus.x) * alongX -
+          (rightBus.z - leftBus.z) * alongZ,
+        minObbDistance(leftBus, rightBus),
+      ] as const;
+    }
+
+    const [align, shift] = measureBusClearance();
+    expect(measureBusClearance(align, shift)[2]).toBeGreaterThan(0);
+  });
+
   it("runs 600 seconds over a synthetic crossing with separation on every sampled step", () => {
     const crossing = world([
       road("east-west", [
@@ -4261,6 +4318,38 @@ it("checks 3D vertical clearance for overpasses and underpasses in createWorldSa
       ],
     ],
   });
+  {
+    const span = LIFE_DIMENSIONS.pedestrian.length * 8;
+    const source = { source: "osm", quality: "source_only" } as const;
+    const wing = {
+      localId: "partial-wing",
+      geometry: rectPoly(span / 2, -span, span, span),
+      wallHeight: 3,
+      roofType: "flat" as const,
+      provenance: source,
+    };
+    const parent: Building = {
+      localId: "unknown-parent",
+      geometry: rectPoly(-span, -span, span, span),
+      footprintKind: "footprint",
+      wallHeight: 6,
+      roofType: "flat",
+      provenance: source,
+      parts: [wing],
+    };
+    const fixture = world([]);
+    const scene: WorldData = {
+      ...fixture,
+      manifest: { ...fixture.manifest, isSynthetic: false },
+      buildings: [parent],
+      lots: [],
+    };
+    expect(assessWallHeight(parent, false).status).toBe("unknown");
+    const safe = createWorldSafePose(scene);
+    const center = 0;
+    expect(safe(center, center, 0, "pedestrian", 0, 0)).toBe(false);
+    expect(safe(span * 2, center, 0, "pedestrian", 0, 0)).toBe(true);
+  }
   const mkBuilding = (
     localId: string,
     baseElevation: number,
@@ -4394,8 +4483,20 @@ it("checks 3D vertical clearance for overpasses and underpasses in createWorldSa
     );
   expect(underpassTurn).toBe(true);
 
-  const lowOverhangWorld = {
+  // The overhang clips the sidewalk. At the exposed end the curb meets ground, not the road deck.
+  const clippedOverhang = {
     ...world(underpassRoads),
+    buildings: [mkBuilding("low-overhang", 2.0, 4.0)],
+  };
+  const clippedNetwork = buildRoutingNetwork(
+    buildLifeGraph(clippedOverhang),
+    createWorldSafePose(clippedOverhang),
+    null,
+    clippedOverhang,
+  );
+  expect(clippedNetwork.forKind("pedestrian").suitableDir).toContain(0);
+  const lowOverhangWorld = {
+    ...world(mkTJunctionRoads("under", "surface", 0, 0.014)),
     buildings: [mkBuilding("low-overhang", 2.0, 4.0)],
   };
   const lowOverhangSafe = createWorldSafePose(lowOverhangWorld);
@@ -5035,7 +5136,7 @@ it("allows grade-separated bridge traffic and ground traffic to pass simultaneou
   sim.dispose();
 });
 
-it("scopes intersection signals to the matching deck so bridge traffic and pedestrians cross freely during ground red phases", () => {
+function stackedSignalFixture() {
   const levelRoad = (
     id: string,
     pts: [number, number][],
@@ -5051,7 +5152,7 @@ it("scopes intersection signals to the matching deck so bridge traffic and pedes
     baseElevation,
     sidewalkWidths: [1.2, 1.2],
   });
-  const stackedSignalWorld = world([
+  const ground = [
     levelRoad(
       "g-w",
       [
@@ -5092,6 +5193,8 @@ it("scopes intersection signals to the matching deck so bridge traffic and pedes
       "surface",
       0.02,
     ),
+  ];
+  const bridge = [
     levelRoad(
       "b-w",
       [
@@ -5132,9 +5235,13 @@ it("scopes intersection signals to the matching deck so bridge traffic and pedes
       "bridge",
       4.5,
     ),
-  ]);
+  ];
+  return { ground, bridge, signalCfg: { centerX: 0, centerZ: 0, innerRadius: 14 } };
+}
 
-  const signalCfg = { centerX: 0, centerZ: 0, innerRadius: 14 };
+it("scopes intersection signals to the matching deck while bridge vehicles cross during ground red phases", () => {
+  const { ground, bridge, signalCfg } = stackedSignalFixture();
+  const stackedSignalWorld = world([...ground, ...bridge]);
   const graph = buildLifeGraph(stackedSignalWorld);
   const { signalNode, signalAxis } = computeSignalApproachState(graph, signalCfg);
   const groundCenter = graph.nodes.find((n) => Math.hypot(n.x, n.z) < 1 && n.elevationLayer === 0)!;
@@ -5245,49 +5352,11 @@ it("scopes intersection signals to the matching deck so bridge traffic and pedes
   expect(simultaneousStackedOverlaps).toBeGreaterThan(0);
   expect(sameLevelVisualOverlaps).toBe(0);
   sim.dispose();
+});
 
-  const bridgePedWorld = world([
-    levelRoad(
-      "b-w",
-      [
-        [-60, 0],
-        [0, 0],
-      ],
-      1,
-      "bridge",
-      4.5,
-    ),
-    levelRoad(
-      "b-e",
-      [
-        [0, 0],
-        [60, 0],
-      ],
-      1,
-      "bridge",
-      4.5,
-    ),
-    levelRoad(
-      "b-n",
-      [
-        [0, -60],
-        [0, 0],
-      ],
-      1,
-      "bridge",
-      4.5,
-    ),
-    levelRoad(
-      "b-s",
-      [
-        [0, 0],
-        [0, 60],
-      ],
-      1,
-      "bridge",
-      4.5,
-    ),
-  ]);
+it("lets pedestrians on the bridge enter during the ground signal cutoff", () => {
+  const { bridge, signalCfg } = stackedSignalFixture();
+  const bridgePedWorld = world(bridge);
   const pedSim = createLifeSimulation(bridgePedWorld, 71, {
     motorbikeToCarRatio: 0,
     pedestriansPer100m: 30,
@@ -5313,6 +5382,91 @@ it("scopes intersection signals to the matching deck so bridge traffic and pedes
   expect(bridgePedEntriesDuringGroundCutoff).toBeGreaterThan(0);
   pedSim.dispose();
 });
+
+function trackPedestrianCrossings(
+  graph: ReturnType<typeof buildLifeGraph>,
+  from: number,
+  to: number,
+) {
+  const approach = graph.edges[from]!;
+  const exit = graph.edges[to]!;
+  const shared = [approach.from, approach.to].filter(
+    (node) => node === exit.from || node === exit.to,
+  );
+  expect(shared).toHaveLength(1);
+  const junction = shared[0]!;
+  const approachDirection = approach.to === junction ? 1 : -1;
+  const exitDirection = exit.from === junction ? 1 : -1;
+  const approaches = new Map<
+    number,
+    {
+      transitions: number;
+      height: number;
+      entered: boolean;
+      observed: boolean;
+      landing?: { distance: number; x: number; z: number };
+    }
+  >();
+  let completed = 0;
+  let maxStep = 0;
+  return {
+    observe(agent: LifeAgent, atCheckpoint = true) {
+      if (agent.kind !== "pedestrian") return;
+      if (!agent.active || agent.ending) {
+        approaches.delete(agent.id);
+        return;
+      }
+      if (agent.junction === -1 && agent.edge === from && agent.direction === approachDirection) {
+        approaches.set(agent.id, {
+          transitions: agent.transitions,
+          height: agent.y,
+          entered: false,
+          observed: false,
+        });
+        return;
+      }
+      const trip = approaches.get(agent.id);
+      if (!trip) return;
+      const onConnector =
+        !trip.landing &&
+        agent.junction === junction &&
+        agent.edge === from &&
+        agent.direction === approachDirection &&
+        agent.plannedTargetEdge === to &&
+        agent.transitions === trip.transitions;
+      const onExit =
+        trip.entered &&
+        agent.junction === -1 &&
+        agent.edge === to &&
+        agent.transitions === trip.transitions + 1;
+      if (!onConnector && !onExit) {
+        approaches.delete(agent.id);
+        return;
+      }
+      maxStep = Math.max(maxStep, Math.abs(agent.y - trip.height));
+      trip.height = agent.y;
+      if (onConnector) {
+        trip.entered = true;
+        trip.observed ||= atCheckpoint;
+        return;
+      }
+      expect(agent.direction).toBe(exitDirection);
+      trip.landing ??= { distance: agent.distance, x: agent.x, z: agent.z };
+      const advance = (agent.distance - trip.landing.distance) * exitDirection;
+      const travel = Math.hypot(agent.x - trip.landing.x, agent.z - trip.landing.z);
+      if (advance > 1e-3 && travel > 1e-3) {
+        if (trip.observed) completed++;
+        approaches.delete(agent.id);
+      }
+    },
+    get completed() {
+      return completed;
+    },
+    get maxStep() {
+      return maxStep;
+    },
+  };
+}
 
 it("does not mistake a higher same-layer carriageway for a bridge sidewalk on unequal connectors", () => {
   const mkPrimary = (
@@ -5366,24 +5520,39 @@ it("does not mistake a higher same-layer carriageway for a bridge sidewalk on un
   expect(sampleRoadSurfaceElevation(rsa, 2.26, -4.22, probeY + 0.1, 0, false)).toBeCloseTo(0.6, 5);
   expect(sampleRoadSurfaceElevation(rsa, 2.26, -4.22, probeY, 0, true)).toBeNull();
   expect(sampleBridgeSidewalkElevation(rsa, 2.26, -4.22, probeY, 0)).toBeNull();
+  expect(
+    resolveWalkerSurfaceElevation(2.26, -4.22, probeY, 0, true, swIdx, rsa).agentY,
+  ).toBeCloseTo(-0.016, 8);
 
   const sim = createLifeSimulation(spoofWorld, 41, {
     motorbikeToCarRatio: 0,
     pedestriansPer100m: 30,
   });
-  let spoofWindowSamples = 0;
+  const east = sim.graph.edges.find((edge) => edge.roadId === "surf-e")!;
+  const west = sim.graph.edges.find((edge) => edge.roadId === "surf-w")!;
+  const crossing = trackPedestrianCrossings(sim.graph, east.id, west.id);
+  let safeCrossingSamples = 0;
   let maxWindowY = -Infinity;
   for (let step = 0; step < 1200; step += 1) {
     sim.update(1 / 30, { tier: "high", density: 1, hour: 12, speed: 1 });
     for (const a of sim.agents) {
+      const crossingEast = a.x > 0.4 && a.x < 2.8;
+      const atLanding = crossingEast && a.z > 0 && a.z < 1;
+      crossing.observe(a, atLanding);
       if (!a.active || a.kind !== "pedestrian" || a.junction === -1) continue;
-      if (a.x > 0.4 && a.x < 2.8 && a.z < -3.2 && a.z > -5.2) {
-        spoofWindowSamples += 1;
+      if (crossingEast && a.z < -3.2 && a.z > -5.2)
+        throw new Error("Walker inside raised carriageway");
+      if (atLanding) {
+        expect(a.z).toBeGreaterThanOrEqual(LIFE_DIMENSIONS.pedestrian.halfWidth);
+        expect(a.y).toBeCloseTo(0.09 + ROAD_AGENT_LIFT_METRES, 8);
+        safeCrossingSamples += 1;
         if (a.y > maxWindowY) maxWindowY = a.y;
       }
     }
   }
-  expect(spoofWindowSamples).toBeGreaterThan(0);
+  expect(safeCrossingSamples).toBeGreaterThan(0);
+  expect(crossing.completed).toBeGreaterThan(0);
+  expect(crossing.maxStep).toBeLessThanOrEqual(MAX_SUPPORT_SURFACE_STEP_METRES);
   expect(maxWindowY).toBeLessThan(0.1);
   sim.dispose();
 });
@@ -6360,9 +6529,40 @@ describe("elevated support at resolved surface boundaries", () => {
     ).toBe(false);
   });
 
-  it("checks a winner switch inside overlapping ramp faces", () => {
+  it("anchors overlapping ramp ties to the actual nearest deck in any order", () => {
+    const a = run("a", 0.5, -2, 2, 0.64, 0.64);
+    const b = run("b", 0.500075, -2, 2, 0.61, 0.69);
+    const c = run("c", 0.50015, -2, 2, 0.98, 0.98);
+    for (const order of [
+      [a, b, c],
+      [a, c, b],
+      [b, a, c],
+      [b, c, a],
+      [c, a, b],
+      [c, b, a],
+    ]) {
+      const sw = walks(...order);
+      const height = (x: number) =>
+        resolveWalkerSurfaceElevation(x, 0.25, 0.5, 0, false, sw, empty).agentY;
+      expect(height(-0.501)).toBeCloseTo(0.64, 8);
+      expect(height(-0.499)).toBeCloseTo(0.64002, 8);
+      expect(
+        isElevatedSegmentContinuouslySupported(
+          sw,
+          empty,
+          [-0.75, 0.25],
+          [-0.25, 0.25],
+          0.5,
+          0,
+          false,
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it("rejects the step where the closest ramp ends and a higher surface becomes eligible", () => {
     const sw = walks(
-      run("a", 0.5, -2, 2, 0.64, 0.64),
+      run("a", 0.5, -2, -0.5, 0.64, 0.64),
       run("b", 0.500075, -2, 2, 0.61, 0.69),
       run("c", 0.50015, -2, 2, 0.98, 0.98),
     );
@@ -6400,6 +6600,40 @@ describe("elevated support at resolved surface boundaries", () => {
         false,
       ),
     ).toBe(false);
+  });
+
+  it("keeps the road elevation tie window fixed across insertion orders", () => {
+    const a = deck("low", -4, 4, 0, 3, 0.5);
+    const b = deck("near", -4, 4, 0, 3, 1.00008);
+    const c = deck("far", -4, 4, 0, 3, 1.00016);
+    for (const order of [
+      [a, b, c],
+      [a, c, b],
+      [b, a, c],
+      [b, c, a],
+      [c, a, b],
+      [c, b, a],
+    ]) {
+      const surfaces = createRoadSurfaceIndex(world(order));
+      expect(sampleRoadSurfaceElevation(surfaces, 0, 0, 0.75, 0, true)).toBeCloseTo(1.00008, 8);
+    }
+  });
+
+  it("checks the sidewalk step before a rising connector clears ground level", () => {
+    const crosses = (height: number) =>
+      isInterpolatedFootprintSupported(
+        walks(run("approach", 0.11, 0, 2, height, height)),
+        empty,
+        pose(-0.8, 0),
+        pose(0.8, 0),
+        0.3,
+        0.2,
+        (t) => ({ y: 0.02 + 0.09 * t, layer: 0 }),
+        false,
+        true,
+      );
+    expect(crosses(0.25)).toBe(false);
+    expect(crosses(0.12)).toBe(true);
   });
 
   it("uses the actual expected deck at the first and last point rather than the cut midpoint", () => {
@@ -6697,280 +6931,430 @@ it("detects destination carriageway elevation changes along sloped connectors fo
   sim.dispose();
 });
 
-it("prevents deadlock when a turning vehicle sweeps over a held walker stationary body", () => {
-  const mkMain = (id: string, pts: [number, number][]): RoadSegment => ({
-    ...road(id, pts, 9),
-    roadClass: "secondary",
-    direction: "both",
-    elevationLayer: 0,
-    structure: "surface",
-    sidewalkWidths: [2.2, 2.2],
-  });
-  const mkSide = (id: string, pts: [number, number][]): RoadSegment => ({
-    ...road(id, pts, 4),
-    roadClass: "service",
-    direction: "both",
-    elevationLayer: 0,
-    structure: "surface",
-    sidewalkWidths: [0, 0],
-  });
-  const tWorld = world([
-    mkMain("main-n", [
-      [0, -90],
-      [0, 0],
-    ]),
-    mkMain("main-s", [
-      [0, 0],
-      [0, 90],
-    ]),
-    mkSide("side-w", [
-      [-90, 0],
-      [0, 0],
-    ]),
-    mkSide("side-e", [
-      [0, 0],
-      [90, 0],
-    ]),
-  ]);
+it.each([
+  { seed: 43, conflictingRequest: false, scenario: "a second walker arriving" },
+  { seed: 110, conflictingRequest: true, scenario: "a car requesting the conflicting turn" },
+])(
+  "prevents deadlock when a turning vehicle can sweep a held walker with $scenario",
+  ({ seed, conflictingRequest }) => {
+    const mkMain = (id: string, pts: [number, number][]): RoadSegment => ({
+      ...road(id, pts, 9),
+      roadClass: "secondary",
+      direction: "both",
+      elevationLayer: 0,
+      structure: "surface",
+      sidewalkWidths: [2.2, 2.2],
+    });
+    const mkSide = (id: string, pts: [number, number][]): RoadSegment => ({
+      ...road(id, pts, 4),
+      roadClass: "service",
+      direction: "both",
+      elevationLayer: 0,
+      structure: "surface",
+      sidewalkWidths: [0, 0],
+    });
+    const armLength = 45;
+    const tWorld = world([
+      mkMain("main-n", [
+        [0, -armLength],
+        [0, 0],
+      ]),
+      mkMain("main-s", [
+        [0, 0],
+        [0, armLength],
+      ]),
+      mkSide("side-w", [
+        [-armLength, 0],
+        [0, 0],
+      ]),
+      mkSide("side-e", [
+        [0, 0],
+        [armLength, 0],
+      ]),
+    ]);
 
-  const g = buildLifeGraph(tWorld);
-  const net = buildRoutingNetwork(g, () => true, null, tWorld);
-  const rsa = createRoadSurfaceIndex(tWorld);
-  const pedKr = net.forKind("pedestrian");
-  const carKr = net.forKind("car");
-  const mainEdgeIds = new Set(g.edges.filter((e) => e.roadId.startsWith("main")).map((e) => e.id));
-  const sideEdgeIds = new Set(g.edges.filter((e) => e.roadId.startsWith("side")).map((e) => e.id));
-  const pedHalfL = LIFE_DIMENSIONS.pedestrian.halfLength;
-  const pedHalfW = LIFE_DIMENSIONS.pedestrian.halfWidth;
+    const g = buildLifeGraph(tWorld);
+    const net = buildRoutingNetwork(g, () => true, null, tWorld);
+    const rsa = createRoadSurfaceIndex(tWorld);
+    const pedKr = net.forKind("pedestrian");
+    const carKr = net.forKind("car");
+    const mainEdgeIds = new Set(
+      g.edges.filter((e) => e.roadId.startsWith("main")).map((e) => e.id),
+    );
+    const sideEdgeIds = new Set(
+      g.edges.filter((e) => e.roadId.startsWith("side")).map((e) => e.id),
+    );
+    const pedHalfL = LIFE_DIMENSIONS.pedestrian.halfLength;
+    const pedHalfW = LIFE_DIMENSIONS.pedestrian.halfWidth;
 
-  const mainToSideConns: (typeof net.connectors)[number][] = [];
-  for (let d = 0; d < net.dCount; d++) {
-    if (!mainEdgeIds.has(carKr.lanes[d]!.edgeId)) continue;
-    for (const l of carKr.transitions[d] ?? []) {
-      if (sideEdgeIds.has(carKr.lanes[l.toDId]!.edgeId)) {
-        mainToSideConns.push(net.connectors[l.connectorId]!);
+    const mainToSideConns: (typeof net.connectors)[number][] = [];
+    for (let d = 0; d < net.dCount; d++) {
+      if (!mainEdgeIds.has(carKr.lanes[d]!.edgeId)) continue;
+      for (const l of carKr.transitions[d] ?? []) {
+        if (sideEdgeIds.has(carKr.lanes[l.toDId]!.edgeId)) {
+          mainToSideConns.push(net.connectors[l.connectorId]!);
+        }
       }
     }
-  }
-  const carSweep: { x: number; z: number; angle: number }[] = [];
-  const carPose = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
-  for (const turn of mainToSideConns) {
-    for (let s = 0; s <= turn.length; s += 0.15) {
-      samplePieceChain(turn.pieces, s, carPose);
-      carSweep.push({ x: carPose.x, z: carPose.z, angle: carPose.angle });
+    const carSweep: {
+      x: number;
+      z: number;
+      angle: number;
+      fromEdgeId: number;
+      toEdgeId: number;
+    }[] = [];
+    const carPose = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+    for (const turn of mainToSideConns) {
+      for (let s = 0; s <= turn.length; s += 0.15) {
+        samplePieceChain(turn.pieces, s, carPose);
+        carSweep.push({
+          x: carPose.x,
+          z: carPose.z,
+          angle: carPose.angle,
+          fromEdgeId: turn.fromEdgeId,
+          toEdgeId: turn.toEdgeId,
+        });
+      }
     }
-  }
-  const carSweepsPose = (x: number, z: number, rot: number): boolean =>
-    carSweep.some(
-      (p) =>
-        !orientedBoxesSeparated(
-          x,
-          z,
-          rot,
-          pedHalfL,
-          pedHalfW,
-          p.x,
-          p.z,
-          p.angle,
-          LIFE_DIMENSIONS.car.halfLength,
-          LIFE_DIMENSIONS.car.halfWidth,
-          0.2,
-        ),
-    );
-
-  let staticSweptOffRoadPose = false;
-  const probePose = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
-  for (let d = 0; d < net.dCount; d++) {
-    if (!mainEdgeIds.has(pedKr.lanes[d]!.edgeId)) continue;
-    for (const pl of pedKr.transitions[d] ?? []) {
-      if (!mainEdgeIds.has(pedKr.lanes[pl.toDId]!.edgeId)) continue;
-      const pc = net.connectors[pl.connectorId]!;
-      let lastOffRoadS = -1;
-      for (let s = 0; s <= pc.length; s += 0.1) {
-        samplePieceChain(pc.pieces, s, probePose);
-        const onRoad =
-          sampleRoadCarriagewayAxesForBox(
-            rsa,
-            probePose.x,
-            probePose.z,
-            probePose.angle,
+    const carSweepsPose = (x: number, z: number, rot: number, car?: LifeAgent): boolean =>
+      carSweep.some(
+        (p) =>
+          (!car || (car.edge === p.fromEdgeId && car.plannedTargetEdge === p.toEdgeId)) &&
+          !orientedBoxesSeparated(
+            x,
+            z,
+            rot,
             pedHalfL,
             pedHalfW,
-            0.02,
-            0,
-          ) !== 0;
-        if (onRoad) break;
-        lastOffRoadS = s;
-      }
-      if (lastOffRoadS < 0) continue;
-      samplePieceChain(pc.pieces, lastOffRoadS, probePose);
-      if (carSweepsPose(probePose.x, probePose.z, probePose.angle)) {
-        staticSweptOffRoadPose = true;
+            p.x,
+            p.z,
+            p.angle,
+            LIFE_DIMENSIONS.car.halfLength,
+            LIFE_DIMENSIONS.car.halfWidth,
+            0.2,
+          ),
+      );
+
+    let staticSweptOffRoadPose = false;
+    const probePose = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+    for (let d = 0; d < net.dCount; d++) {
+      if (!mainEdgeIds.has(pedKr.lanes[d]!.edgeId)) continue;
+      for (const pl of pedKr.transitions[d] ?? []) {
+        if (!mainEdgeIds.has(pedKr.lanes[pl.toDId]!.edgeId)) continue;
+        const pc = net.connectors[pl.connectorId]!;
+        let lastOffRoadS = -1;
+        for (let s = 0; s <= pc.length; s += 0.1) {
+          samplePieceChain(pc.pieces, s, probePose);
+          const onRoad =
+            sampleRoadCarriagewayAxesForBox(
+              rsa,
+              probePose.x,
+              probePose.z,
+              probePose.angle,
+              pedHalfL,
+              pedHalfW,
+              0.02,
+              0,
+            ) !== 0;
+          if (onRoad) break;
+          lastOffRoadS = s;
+        }
+        if (lastOffRoadS < 0) continue;
+        samplePieceChain(pc.pieces, lastOffRoadS, probePose);
+        if (carSweepsPose(probePose.x, probePose.z, probePose.angle)) {
+          staticSweptOffRoadPose = true;
+        }
       }
     }
-  }
-  expect(staticSweptOffRoadPose).toBe(true);
+    expect(staticSweptOffRoadPose).toBe(true);
 
-  const sim = createLifeSimulation(tWorld, 43, {
-    motorbikeToCarRatio: 0.2,
-    pedestriansPer100m: 20,
-    signalIntersection: { centerX: 0, centerZ: 0, innerRadius: 14 },
-  });
-  const settings: LifeSettings = { tier: "high", density: 1, hour: 12, weather: "sunny", speed: 1 };
-  sim.update(1 / 30, settings);
-  const centerNode = sim.graph.nodes.find((n) => Math.hypot(n.x, n.z) < 1)!.id;
-  const pedBoxOnRoad = (a: LifeAgent) =>
-    sampleRoadCarriagewayAxesForBox(rsa, a.x, a.z, a.rotation, pedHalfL, pedHalfW, 0.02, 0) !== 0;
-
-  const vendor = sim.agents.find((a) => a.active && a.kind === "vendor");
-  expect(vendor).toBeDefined();
-  const parkVendor = () => {
-    if (vendor) {
-      vendor.x = 75;
-      vendor.z = 75;
-    }
-  };
-  parkVendor();
-
-  let watchedPedId = -1;
-  let watchedApproachEdge = -1;
-  let blockX = 0;
-  let blockZ = 0;
-  let blockRot = 0;
-  let observedHeldOffRoad = false;
-  let sweepingTurnMatchesHeldBody = false;
-  let completedDelayedCrossing = false;
-  let vehicleTurnsCompleted = 0;
-  let visualOverlaps = 0;
-  const byX: LifeAgent[] = [];
-  const maxHalfExtent = Math.max(
-    ...Object.values(LIFE_DIMENSIONS).map((d) => d.halfLength + d.halfWidth),
-  );
-  let maxStationaryFrames = 0;
-  const prevEdge = new Map<number, number>();
-  const stationary = new Map<number, { x: number; z: number; streak: number }>();
-
-  for (let frame = 0; frame < 2400; frame += 1) {
+    const sim = createLifeSimulation(tWorld, seed, {
+      motorbikeToCarRatio: 0.2,
+      pedestriansPer100m: 20,
+      signalIntersection: { centerX: 0, centerZ: 0, innerRadius: 14 },
+    });
+    const settings: LifeSettings = {
+      tier: "high",
+      density: 1,
+      hour: 12,
+      weather: "sunny",
+      speed: 1,
+    };
     sim.update(1 / 30, settings);
-    const phase = resolveTrafficSignalPhase(sim.clock);
-    if (watchedPedId < 0) {
-      const cand =
-        phase.ns === "green"
-          ? sim.agents.find(
-              (a) =>
-                a.active &&
-                a.kind === "pedestrian" &&
-                a.junction === centerNode &&
-                a.committedConnectorCrosswalk &&
-                mainEdgeIds.has(a.edge) &&
-                mainEdgeIds.has(a.plannedTargetEdge ?? -1) &&
-                !pedBoxOnRoad(a) &&
-                carSweepsPose(a.x, a.z, a.rotation),
-            )
-          : undefined;
-      if (cand) {
-        watchedPedId = cand.id;
-        watchedApproachEdge = cand.edge;
-        blockX = cand.x + Math.cos(cand.rotation) * 0.65;
-        blockZ = cand.z + Math.sin(cand.rotation) * 0.65;
-        blockRot = cand.rotation;
-        if (vendor) {
+    const centerNode = sim.graph.nodes.find((n) => Math.hypot(n.x, n.z) < 1)!.id;
+    const pedBoxOnRoad = (a: LifeAgent) =>
+      sampleRoadCarriagewayAxesForBox(rsa, a.x, a.z, a.rotation, pedHalfL, pedHalfW, 0.02, 0) !== 0;
+
+    const vendor = sim.agents.find((a) => a.active && a.kind === "vendor");
+    expect(vendor).toBeDefined();
+    const parkVendor = () => {
+      if (vendor) {
+        vendor.x = 75;
+        vendor.z = 75;
+      }
+    };
+    parkVendor();
+
+    let watchedPedId = -1;
+    let watchedApproachEdge = -1;
+    let watchedExit: (typeof sim.graph.edges)[number] | undefined;
+    let blockX = 0;
+    let blockZ = 0;
+    let blockRot = 0;
+    let observedHeldOffRoad = false;
+    let sweepingTurnMatchesHeldBody = false;
+    type CarLane = (typeof carKr.lanes)[number];
+    let conflictingCar:
+      { car: LifeAgent; approach: CarLane; target: number; transitions: number } | undefined;
+    let yieldedOnGreen = false;
+    let chosenExit: CarLane | undefined;
+    let clearedConflict = false;
+    let completedDelayedCrossing = false;
+    let vehicleTurnsCompleted = 0;
+    let visualOverlaps = 0;
+    const byX: LifeAgent[] = [];
+    const maxHalfExtent = Math.max(
+      ...Object.values(LIFE_DIMENSIONS).map((d) => d.halfLength + d.halfWidth),
+    );
+    let maxStationaryFrames = 0;
+    const pendingTurns = new Map<number, { target: number; transitions: number }>();
+    const stationary = new Map<number, { x: number; z: number; streak: number }>();
+
+    const conflictingApproach = (car: LifeAgent, ped: LifeAgent): CarLane | undefined => {
+      if (!car.active || car.kind !== "car" || car.junction !== -1 || car.speed !== 0)
+        return undefined;
+      const lane = carKr.lanes[car.edge * 2 + (car.direction < 0 ? 1 : 0)]!;
+      if (lane.toNode !== centerNode) return undefined;
+      const progress = car.direction > 0 ? car.distance : g.edges[car.edge]!.length - car.distance;
+      const gap = lane.stopLineS - progress - LIFE_DIMENSIONS.car.halfLength;
+      return Math.abs(gap - 0.25) < 0.05 && carSweepsPose(ped.x, ped.z, ped.rotation, car)
+        ? lane
+        : undefined;
+    };
+
+    for (let frame = 0; frame < 2400; frame += 1) {
+      const stepPhase = resolveTrafficSignalPhase(sim.clock);
+      const request = conflictingCar;
+      const blocker = sim.agents[watchedPedId];
+      const waitBefore = request?.car.waitTicks ?? 0;
+      const distanceBefore = request?.car.distance;
+      const blockedOnGreen =
+        !yieldedOnGreen &&
+        request !== undefined &&
+        stepPhase.ns === "green" &&
+        request.car.plannedTargetEdge === request.target &&
+        (request.car.committedJunction ?? -1) < 0 &&
+        blocker?.active === true &&
+        blocker.kind === "pedestrian" &&
+        blocker.junction === centerNode &&
+        blocker.edge === watchedApproachEdge &&
+        blocker.committedConnectorCrosswalk === true &&
+        conflictingApproach(request.car, blocker) === request.approach;
+      sim.update(1 / 30, settings);
+      const phase = resolveTrafficSignalPhase(sim.clock);
+      if (watchedPedId < 0) {
+        const cand =
+          phase.ns === "green"
+            ? sim.agents.find(
+                (a) =>
+                  a.active &&
+                  a.kind === "pedestrian" &&
+                  a.junction === centerNode &&
+                  a.committedConnectorCrosswalk &&
+                  mainEdgeIds.has(a.edge) &&
+                  mainEdgeIds.has(a.plannedTargetEdge ?? -1) &&
+                  !pedBoxOnRoad(a) &&
+                  carSweepsPose(a.x, a.z, a.rotation),
+              )
+            : undefined;
+        if (cand) {
+          expect(vendor?.active).toBe(true);
+          watchedPedId = cand.id;
+          watchedApproachEdge = cand.edge;
+          watchedExit = sim.graph.edges.find((edge) => edge.id === cand.plannedTargetEdge);
+          blockX = cand.x + Math.cos(cand.rotation) * 0.65;
+          blockZ = cand.z + Math.sin(cand.rotation) * 0.65;
+          blockRot = cand.rotation;
+          if (vendor) {
+            vendor.x = blockX;
+            vendor.z = blockZ;
+            vendor.rotation = blockRot;
+          }
+        }
+      } else if (!watchedExit) {
+        parkVendor();
+      } else {
+        const ped = sim.agents.find(
+          (a) => a.id === watchedPedId && a.active && a.kind === "pedestrian",
+        );
+        const onRoad = ped ? pedBoxOnRoad(ped) : false;
+        if (
+          phase.ns === "green" &&
+          !observedHeldOffRoad &&
+          vendor &&
+          ped?.junction === centerNode &&
+          !onRoad
+        ) {
           vendor.x = blockX;
           vendor.z = blockZ;
           vendor.rotation = blockRot;
+        } else {
+          parkVendor();
         }
-      }
-    } else {
-      const ped = sim.agents.find((a) => a.id === watchedPedId);
-      const onRoad = ped && ped.active ? pedBoxOnRoad(ped) : false;
-      if (
-        phase.ns === "green" &&
-        !observedHeldOffRoad &&
-        vendor &&
-        ped?.junction === centerNode &&
-        !onRoad
-      ) {
-        vendor.x = blockX;
-        vendor.z = blockZ;
-        vendor.rotation = blockRot;
-      } else {
-        parkVendor();
-      }
-      if (ped && ped.active) {
-        if (!onRoad && phase.ns !== "green" && ped.junction === centerNode) {
+        if (!ped) {
+          observedHeldOffRoad = false;
+          sweepingTurnMatchesHeldBody = false;
+          watchedExit = undefined;
+        } else if (ped.junction !== centerNode || ped.edge !== watchedApproachEdge) {
+          completedDelayedCrossing =
+            observedHeldOffRoad &&
+            ped.junction === -1 &&
+            ped.edge !== watchedApproachEdge &&
+            ped.edge === watchedExit.id &&
+            ped.direction === (watchedExit.from === centerNode ? 1 : -1);
+          watchedExit = undefined;
+        } else if (!onRoad && stepPhase.ns !== "green") {
           observedHeldOffRoad = true;
           if (carSweepsPose(ped.x, ped.z, ped.rotation)) {
             sweepingTurnMatchesHeldBody = true;
+            if (conflictingRequest && !conflictingCar) {
+              for (const car of sim.agents) {
+                const approach = conflictingApproach(car, ped);
+                if (!approach || car.plannedTargetEdge === undefined) continue;
+                conflictingCar = {
+                  car,
+                  approach,
+                  target: car.plannedTargetEdge,
+                  transitions: car.transitions,
+                };
+                break;
+              }
+            }
           }
         }
-        if (observedHeldOffRoad && ped.junction === -1 && ped.edge !== watchedApproachEdge) {
-          completedDelayedCrossing = true;
+      }
+
+      byX.length = 0;
+      for (const a of sim.agents) {
+        if (conflictingCar && a === conflictingCar.car && !clearedConflict) {
+          expect(a.active).toBe(true);
+          const { approach, target, transitions } = conflictingCar;
+          if (!yieldedOnGreen) {
+            expect(a.junction).toBe(-1);
+            expect(a.plannedTargetEdge).toBe(target);
+            if (
+              blockedOnGreen &&
+              a.speed === 0 &&
+              a.distance === distanceBefore &&
+              (a.waitTicks ?? 0) > waitBefore
+            ) {
+              yieldedOnGreen = true;
+            }
+          }
+          if (a.transitions === transitions) {
+            expect(a.edge).toBe(approach.edgeId);
+            expect(a.direction).toBe(approach.dir);
+            if (a.junction !== -1 || chosenExit) {
+              expect(a.junction).toBe(centerNode);
+              if (!chosenExit) {
+                const link = carKr.transitions[approach.dId]!.find(
+                  ({ toDId }) => carKr.lanes[toDId]!.edgeId === a.plannedTargetEdge,
+                );
+                if (!link) throw new Error("Missing directed exit for the yielding car");
+                chosenExit = carKr.lanes[link.toDId]!;
+                expect(chosenExit.fromNode).toBe(centerNode);
+              }
+              expect(a.plannedTargetEdge).toBe(chosenExit.edgeId);
+            }
+          } else {
+            expect(a.transitions).toBe(transitions + 1);
+            expect(a.junction).toBe(-1);
+            expect(a.edge).toBe(chosenExit?.edgeId);
+            expect(a.direction).toBe(chosenExit?.dir);
+            clearedConflict = true;
+          }
+        }
+        if (!a.active) {
+          pendingTurns.delete(a.id);
+          stationary.delete(a.id);
+          continue;
+        }
+        if (a.kind !== "vendor") {
+          byX.push(a);
+          const last = stationary.get(a.id);
+          if (last && Math.hypot(a.x - last.x, a.z - last.z) < 0.01) {
+            last.streak += 1;
+            if (last.streak > maxStationaryFrames) maxStationaryFrames = last.streak;
+          } else {
+            stationary.set(a.id, { x: a.x, z: a.z, streak: 0 });
+          }
+        }
+        if (vehicles.has(a.kind)) {
+          const turn = pendingTurns.get(a.id);
+          const target = a.plannedTargetEdge ?? -1;
+          if (a.junction === centerNode && mainEdgeIds.has(a.edge) && sideEdgeIds.has(target)) {
+            if (!turn || turn.target !== target || turn.transitions !== a.transitions) {
+              pendingTurns.set(a.id, { target, transitions: a.transitions });
+            }
+          } else if (turn) {
+            if (
+              a.junction === -1 &&
+              a.edge === turn.target &&
+              a.transitions === turn.transitions + 1
+            ) {
+              vehicleTurnsCompleted++;
+            }
+            pendingTurns.delete(a.id);
+          }
+        }
+      }
+
+      byX.sort((a, b) => a.x - b.x);
+      for (let i = 0; i < byX.length; i += 1) {
+        const a = byX[i]!;
+        const da = LIFE_DIMENSIONS[a.kind];
+        const farthest = a.x + 2 * (da.halfLength + da.halfWidth + maxHalfExtent + 0.01);
+        for (let j = i + 1; j < byX.length; j += 1) {
+          const b = byX[j]!;
+          if (b.x > farthest) break;
+          const db = LIFE_DIMENSIONS[b.kind];
+          const reach = 2 * (da.halfLength + da.halfWidth + db.halfLength + db.halfWidth + 0.01);
+          if (Math.abs(a.x - b.x) > reach || Math.abs(a.z - b.z) > reach) continue;
+          if (
+            !orientedBoxesSeparated(
+              a.x,
+              a.z,
+              a.rotation,
+              da.halfLength,
+              da.halfWidth,
+              b.x,
+              b.z,
+              b.rotation,
+              db.halfLength,
+              db.halfWidth,
+              0.01,
+            )
+          ) {
+            visualOverlaps += 1;
+          }
         }
       }
     }
 
-    byX.length = 0;
-    for (const a of sim.agents) {
-      if (!a.active) continue;
-      if (a.kind !== "vendor") {
-        byX.push(a);
-        const last = stationary.get(a.id);
-        if (last && Math.hypot(a.x - last.x, a.z - last.z) < 0.01) {
-          last.streak += 1;
-          if (last.streak > maxStationaryFrames) maxStationaryFrames = last.streak;
-        } else {
-          stationary.set(a.id, { x: a.x, z: a.z, streak: 0 });
-        }
-      }
-      if (vehicles.has(a.kind)) {
-        const pE = prevEdge.get(a.id);
-        if (pE !== undefined && mainEdgeIds.has(pE) && sideEdgeIds.has(a.edge)) {
-          vehicleTurnsCompleted += 1;
-        }
-      }
-      prevEdge.set(a.id, a.edge);
+    expect(observedHeldOffRoad).toBe(true);
+    expect(sweepingTurnMatchesHeldBody).toBe(true);
+    expect(completedDelayedCrossing).toBe(true);
+    expect(vehicleTurnsCompleted).toBeGreaterThan(0);
+    if (conflictingRequest) {
+      expect(conflictingCar).toBeDefined();
+      expect(yieldedOnGreen).toBe(true);
+      expect(clearedConflict).toBe(true);
     }
-
-    byX.sort((a, b) => a.x - b.x);
-    for (let i = 0; i < byX.length; i += 1) {
-      const a = byX[i]!;
-      const da = LIFE_DIMENSIONS[a.kind];
-      const farthest = a.x + 2 * (da.halfLength + da.halfWidth + maxHalfExtent + 0.01);
-      for (let j = i + 1; j < byX.length; j += 1) {
-        const b = byX[j]!;
-        if (b.x > farthest) break;
-        const db = LIFE_DIMENSIONS[b.kind];
-        const reach = 2 * (da.halfLength + da.halfWidth + db.halfLength + db.halfWidth + 0.01);
-        if (Math.abs(a.x - b.x) > reach || Math.abs(a.z - b.z) > reach) continue;
-        if (
-          !orientedBoxesSeparated(
-            a.x,
-            a.z,
-            a.rotation,
-            da.halfLength,
-            da.halfWidth,
-            b.x,
-            b.z,
-            b.rotation,
-            db.halfLength,
-            db.halfWidth,
-            0.01,
-          )
-        ) {
-          visualOverlaps += 1;
-        }
-      }
-    }
-  }
-
-  expect(observedHeldOffRoad).toBe(true);
-  expect(sweepingTurnMatchesHeldBody).toBe(true);
-  expect(completedDelayedCrossing).toBe(true);
-  expect(vehicleTurnsCompleted).toBeGreaterThan(0);
-  expect(visualOverlaps).toBe(0);
-  expect(maxStationaryFrames).toBeLessThan(900);
-  sim.dispose();
-});
+    expect(visualOverlaps).toBe(0);
+    expect(maxStationaryFrames).toBeLessThan(900);
+    sim.dispose();
+  },
+);
 
 it("rejects unsupported explicit bridge corner vehicle connectors while allowing supported inferred bridge turns", () => {
   const mkCornerRoads = (
@@ -7546,6 +7930,139 @@ it("uses actual carriageway surface elevation in walker junction clearance check
   expect(southAfterClearEntries).toBeGreaterThan(0);
 });
 
+it.each([false, true])(
+  "retires vehicles with a lost continuation and restores traffic through portals (on connector %s)",
+  (onConnector) => {
+    const deck = (id: string, start: number, end: number): RoadSegment => ({
+      ...road(
+        id,
+        [
+          [start, 0],
+          [end, 0],
+        ],
+        8,
+      ),
+      direction: "both",
+      structure: "surface",
+      elevationLayer: 0,
+      baseElevation: 10,
+    });
+    const base = world([deck("r0", -72, -24), deck("r1", -24, 24), deck("r2", 24, 72)]);
+    const footprint: PolygonGeometry = {
+      type: "Polygon",
+      coordinates: [
+        [
+          [42, -5],
+          [54, -5],
+          [54, 5],
+          [42, 5],
+          [42, -5],
+        ],
+      ],
+    };
+    const scene: WorldData = {
+      ...base,
+      manifest: { ...base.manifest, isSynthetic: false },
+      buildings: [
+        {
+          localId: "b0",
+          geometry: footprint,
+          footprintKind: "footprint",
+          wallHeight: 0,
+          roofType: "unknown",
+          provenance: { source: "osm", quality: "source_only" },
+          attributes: { wallHeight: { source: "osm", quality: "unknown" } },
+        },
+      ],
+    };
+    const massingPlan: MassingPlan = {
+      seed: 1,
+      skippedSourceBuildingIds: [],
+      items: [
+        {
+          localId: "m0",
+          sourceBuildingId: "b0",
+          footprint,
+          position: [48, 0],
+          levels: 2,
+          wallHeight: 6,
+          roofType: "flat",
+          origin: "estimated_procedural",
+        },
+      ],
+    };
+    const sim = createLifeSimulation(scene, 9, {
+      motorbikeToCarRatio: 20,
+      pedestriansPer100m: 0,
+      massingPlan,
+    });
+    try {
+      const open = buildRoutingNetwork(
+        sim.graph,
+        createWorldSafePose(scene, massingPlan),
+        null,
+        scene,
+      ).forKind("motorbike");
+      const blocked = buildRoutingNetwork(
+        sim.graph,
+        createWorldSafePose(scene),
+        null,
+        scene,
+        undefined,
+        undefined,
+        false,
+      ).forKind("motorbike");
+      expect(open.transitions[2]).toHaveLength(1);
+      expect(blocked.lanes[2]!.isPerimeterExit).toBe(false);
+      expect(blocked.suitableDir[2]).toBe(1);
+      expect(blocked.transitions[2]).toHaveLength(0);
+      expect(blocked.entryDIds).toHaveLength(0);
+
+      const bike = sim.agents.find(
+        (a) => a.active && a.kind === "motorbike" && a.edge === 0 && a.direction === 1,
+      );
+      if (!bike) throw new Error("Expected an incoming vehicle");
+      const running = { speed: 1, density: 1, hour: 8 } as const;
+      for (let tick = 0; tick < 360; tick++) {
+        if (onConnector ? bike.junction >= 0 : bike.edge === 1) break;
+        sim.update(1 / 30, running);
+      }
+      expect(bike.active).toBe(true);
+      expect(bike.edge).toBe(onConnector ? 0 : 1);
+      expect(bike.junction >= 0).toBe(onConnector);
+      expect(bike.plannedTargetEdge).toBe(onConnector ? 1 : 2);
+
+      const hidden = { ...running, hideEstimatedSidewalks: true };
+      sim.update(0, { ...hidden, speed: 0 });
+      expect(bike.active).toBe(false);
+      expect(bike.fade).toBe(0);
+      expect(bike.committedJunction).toBe(-1);
+      expect(bike.plannedTargetEdge).toBe(-1);
+      for (let tick = 0; tick < 900; tick++) sim.update(1 / 30, hidden);
+      expect(sim.agents.filter((a) => a.active && vehicles.has(a.kind))).toHaveLength(0);
+
+      sim.update(1 / 30, running);
+      expect(bike.active).toBe(true);
+      expect(Math.abs(bike.x)).toBeGreaterThan(65);
+      let crossed = false;
+      for (let tick = 0; tick < 720 && !crossed; tick++) {
+        sim.update(1 / 30, running);
+        crossed = sim.agents.some(
+          (a) =>
+            a.active &&
+            a.kind === "motorbike" &&
+            a.edge === 2 &&
+            a.direction === 1 &&
+            a.transitions >= 2,
+        );
+      }
+      expect(crossed).toBe(true);
+    } finally {
+      sim.dispose();
+    }
+  },
+);
+
 it("blocks elevated poses above bare inferred buildings with no supporting height evidence", () => {
   const poly = (x0: number, x1: number, z0: number, z1: number): PolygonGeometry => ({
     type: "Polygon",
@@ -7870,11 +8387,12 @@ it("holds a pedestrian delayed on a median refuge from entering a second carriag
     ...road(id, pts, width),
     sidewalkWidths: [3.0, 3.0],
   });
+  const armLength = 30;
   const refugeWorld = world([
     mkRefugeRoad(
       "west",
       [
-        [-45, 0],
+        [-armLength, 0],
         [0, 0],
       ],
       6,
@@ -7883,14 +8401,14 @@ it("holds a pedestrian delayed on a median refuge from entering a second carriag
       "east",
       [
         [0, 0],
-        [45, 0],
+        [armLength, 0],
       ],
       6,
     ),
     mkRefugeRoad(
       "north-left",
       [
-        [-2.4, -45],
+        [-2.4, -armLength],
         [-2.4, -3.5],
         [0, 0],
       ],
@@ -7899,7 +8417,7 @@ it("holds a pedestrian delayed on a median refuge from entering a second carriag
     mkRefugeRoad(
       "north-right",
       [
-        [2.4, -45],
+        [2.4, -armLength],
         [2.4, -3.5],
         [0, 0],
       ],
@@ -7910,7 +8428,7 @@ it("holds a pedestrian delayed on a median refuge from entering a second carriag
       [
         [0, 0],
         [-2.4, 3.5],
-        [-2.4, 45],
+        [-2.4, armLength],
       ],
       2.4,
     ),
@@ -7919,7 +8437,7 @@ it("holds a pedestrian delayed on a median refuge from entering a second carriag
       [
         [0, 0],
         [2.4, 3.5],
-        [2.4, 45],
+        [2.4, armLength],
       ],
       2.4,
     ),
@@ -7996,6 +8514,7 @@ it("holds a pedestrian delayed on a median refuge from entering a second carriag
         }
         const sign = touchedFirstCarriageway.get(a.id);
         if (sign !== undefined && mask === 0 && Math.abs(a.x) < 0.7 && Math.abs(a.z) >= 3.5) {
+          expect(vendor?.active).toBe(true);
           watchedPedId = a.id;
           entrySign = sign;
           reachedRefuge = true;
@@ -10912,7 +11431,19 @@ it("drops ground walkers and hides elevated walkers on hidden estimated sidewalk
       expect(a.y).toBeLessThan(estTopY - 0.05);
     }
 
+    const groundFootY = groundSurfaceElevation(rsIdx) + ROAD_AGENT_LIFT_METRES;
+    let maxRestoredHeightError = 0;
+    const observeRestoredHeights = () => {
+      for (const a of sim.agents) {
+        if (!a.active || a.kind !== "pedestrian" || (a.edge !== estEdgeId && a.edge !== srcEdgeId))
+          continue;
+        const support = sampleWalkerSupportSurface(swIdx, rsIdx, a.x, a.z, roadY, 0, true);
+        const expectedY = support?.agentY ?? groundFootY;
+        maxRestoredHeightError = Math.max(maxRestoredHeightError, Math.abs(a.y - expectedY));
+      }
+    };
     sim.update(0, { tier: "high", density: 1, hour: 12, speed: 0, hideEstimatedSidewalks: false });
+    observeRestoredHeights();
     for (const a of walkersOnEst()) {
       expect(a.y).toBeGreaterThanOrEqual(estTopY - 1e-3);
     }
@@ -10924,6 +11455,7 @@ it("drops ground walkers and hides elevated walkers on hidden estimated sidewalk
         speed: 4,
         hideEstimatedSidewalks: false,
       });
+      observeRestoredHeights();
     }
     expect(walkersOnEst().length).toBeGreaterThan(0);
     for (const a of walkersOnEst()) {
@@ -10933,6 +11465,21 @@ it("drops ground walkers and hides elevated walkers on hidden estimated sidewalk
     for (const a of walkersOnElevEst()) {
       expect(a.y).toBeGreaterThanOrEqual(elevTopY - 1e-3);
     }
+    const crossing = trackPedestrianCrossings(sim.graph, estEdgeId, srcEdgeId);
+    for (let step = 0; step < 300; step++) {
+      sim.update(1 / 30, {
+        tier: "high",
+        density: 1,
+        hour: 12,
+        speed: 1,
+        hideEstimatedSidewalks: false,
+      });
+      observeRestoredHeights();
+      for (const agent of sim.agents) crossing.observe(agent);
+    }
+    expect(crossing.completed).toBeGreaterThan(0);
+    expect(crossing.maxStep).toBeLessThanOrEqual(MAX_SUPPORT_SURFACE_STEP_METRES);
+    expect(maxRestoredHeightError).toBeLessThanOrEqual(1e-3);
   } finally {
     sim.dispose();
   }
@@ -11326,6 +11873,61 @@ it("gates walkers landing from an unsignalized connector into a downstream signa
   }
 }, 20_000);
 
+it("restores moving pedestrians after a tier change with inferred elevated sidewalks hidden", () => {
+  const bridge: RoadSegment = {
+    ...road(
+      "r0",
+      [
+        [-60, 0],
+        [60, 0],
+      ],
+      8,
+    ),
+    direction: "both",
+    structure: "bridge",
+    elevationLayer: 1,
+    baseElevation: 5,
+    sidewalkWidths: [1.5, 1.5],
+    provenance: { source: "osm", quality: "source_only" },
+    attributes: { sidewalkWidths: { source: "osm", quality: "inferred" } },
+  };
+  const sim = createLifeSimulation(world([bridge]), 29, {
+    motorbikeToCarRatio: 2,
+    pedestriansPer100m: 18,
+  });
+  const walkers = () => sim.agents.filter((a) => a.active && a.kind === "pedestrian");
+  const running = { tier: "low", speed: 1, density: 1, hour: 8 } as const;
+  try {
+    expect(walkers().length).toBeGreaterThan(0);
+    sim.update(0, { speed: 0, hideEstimatedSidewalks: true });
+    expect(walkers()).toHaveLength(0);
+    sim.update(0, { ...running, speed: 0, hideEstimatedSidewalks: true });
+    expect(sim.diagnostics.tier).toBe("low");
+    expect(walkers()).toHaveLength(0);
+    const vehicle = sim.agents.find((a) => a.active && vehicles.has(a.kind));
+    if (!vehicle) throw new Error("Expected traffic on the elevated road");
+    const before = { ...vehicle };
+
+    sim.update(0.1, { ...running, visible: false, hideEstimatedSidewalks: false });
+    expect(sim.agents[vehicle.id]).toBe(vehicle);
+    expect(vehicle).toEqual(before);
+    expect(walkers()).toHaveLength(0);
+    sim.update(1 / 30, running);
+    const restored = walkers();
+    expect(restored.length).toBeGreaterThan(0);
+    for (const walker of restored) {
+      expect(Math.abs(walker.x)).toBeGreaterThan(55);
+      expect(walker.y).toBeGreaterThan(4);
+    }
+    const initialX = restored.map((a) => a.x);
+    for (let tick = 0; tick < 60; tick++) sim.update(1 / 30, running);
+    expect(restored.some((a, i) => a.active && Math.abs(a.x - initialX[i]!) > 0.2)).toBe(true);
+    expect(sim.agents.some((a) => a.active && vehicles.has(a.kind))).toBe(true);
+  } finally {
+    sim.dispose();
+  }
+});
+
 it("hides elevated bridge walkers when inferred sidewalkWidths are hidden in confidence mode", () => {
   const mkBridgeRoad = (
     id: string,
@@ -11581,7 +12183,7 @@ it("does not yield vehicles to disabled inferred walker crosswalk links when hid
   }
 }, 20_000);
 
-it("deactivates lowered walkers overlapping a low ground obstacle immediately when hideEstimatedSidewalks toggles", () => {
+function loweredSidewalkWorld(span: number, cross: number, arm: number): WorldData {
   const mkSlab = (id: string, minZ: number, maxZ: number): Building => ({
     localId: id,
     geometry: {
@@ -11610,8 +12212,8 @@ it("deactivates lowered walkers overlapping a low ground obstacle immediately wh
     ...road(
       "sw-drop-road",
       [
-        [-55, 0],
-        [55, 0],
+        [-span, 0],
+        [span, 0],
       ],
       8,
     ),
@@ -11625,54 +12227,75 @@ it("deactivates lowered walkers overlapping a low ground obstacle immediately wh
     ...road(
       "clear-cross",
       [
-        [-35, -35],
-        [-35, 35],
+        [-cross, -arm],
+        [-cross, arm],
       ],
       8,
     ),
     sidewalkWidths: [1.5, 1.5],
-    baseElevation: 0.06,
+    baseElevation: 0.014,
     provenance: { source: "osm", quality: "source_only" },
     attributes: {
       sidewalkWidths: { source: "osm", quality: "source_only" },
     },
   };
-  const dropWorld: WorldData = {
+  return {
     ...world([dropRoad, clearCross]),
     buildings: [mkSlab("low-slab-south", 4.1, 6.2), mkSlab("low-slab-north", -6.2, -4.1)],
   };
+}
+
+function slabEdgeOf(graph: ReturnType<typeof buildLifeGraph>) {
+  return graph.edges.find(
+    (edge) =>
+      edge.roadId === "sw-drop-road" &&
+      Math.max(graph.nodes[edge.from]!.x, graph.nodes[edge.to]!.x) > 0,
+  )!;
+}
+
+it("rejects a low slab and an abrupt curb when routing without estimated sidewalks", () => {
+  const dropWorld = loweredSidewalkWorld(55, 35, 35);
+  const abruptWorld = {
+    ...dropWorld,
+    roads: dropWorld.roads.map((r) => ({ ...r, baseElevation: 0.06 })),
+  };
+  const abrupt = buildRoutingNetwork(
+    buildLifeGraph(abruptWorld),
+    createWorldSafePose(abruptWorld),
+    null,
+    abruptWorld,
+    undefined,
+    undefined,
+    false,
+  );
+  expect(abrupt.forKind("pedestrian").spawnableDIds).toHaveLength(0);
+  const safePose = createWorldSafePose(dropWorld);
+  const graph = buildLifeGraph(dropWorld);
+  const slabEdge = slabEdgeOf(graph);
+  const normNet = buildRoutingNetwork(graph, safePose, null, dropWorld, undefined, undefined, true);
+  const confNet = buildRoutingNetwork(
+    graph,
+    safePose,
+    null,
+    dropWorld,
+    undefined,
+    undefined,
+    false,
+  );
+  expect(normNet.forKind("pedestrian").suitableDir[slabEdge.id * 2]).toBe(1);
+  expect(confNet.forKind("pedestrian").suitableDir[slabEdge.id * 2]).toBe(0);
+  expect(confNet.forKind("pedestrian").suitableDir[slabEdge.id * 2 + 1]).toBe(0);
+});
+
+it("deactivates lowered walkers overlapping a low ground obstacle immediately when hideEstimatedSidewalks toggles", () => {
+  const dropWorld = loweredSidewalkWorld(46, 30, 30);
   const safePose = createWorldSafePose(dropWorld);
   const sim = createLifeSimulation(dropWorld, 19, {
     motorbikeToCarRatio: 0,
     pedestriansPer100m: 45,
   });
   try {
-    const slabEdge = sim.graph.edges.find(
-      (e) =>
-        e.roadId === "sw-drop-road" &&
-        Math.max(sim.graph.nodes[e.from]!.x, sim.graph.nodes[e.to]!.x) > 0,
-    )!;
-    const normNet = buildRoutingNetwork(
-      sim.graph,
-      safePose,
-      null,
-      dropWorld,
-      undefined,
-      undefined,
-      true,
-    );
-    const confNet = buildRoutingNetwork(
-      sim.graph,
-      safePose,
-      null,
-      dropWorld,
-      undefined,
-      undefined,
-      false,
-    );
-    expect(normNet.forKind("pedestrian").suitableDir[slabEdge.id * 2]).toBe(1);
-    expect(confNet.forKind("pedestrian").suitableDir[slabEdge.id * 2]).toBe(0);
-    expect(confNet.forKind("pedestrian").suitableDir[slabEdge.id * 2 + 1]).toBe(0);
+    const slabEdge = slabEdgeOf(sim.graph);
 
     let overlappingIds: number[] = [];
     let approachingIds: number[] = [];
@@ -11952,7 +12575,8 @@ it("does not trigger reverse-yield for waiting lane agents beneath a stalled ove
       6,
     ),
   ]);
-  const sim = createLifeSimulation(deckYieldWorld, 5, {
+  // This seed puts a waiting ground vehicle underneath a stalled bridge turn with both levels walkable.
+  const sim = createLifeSimulation(deckYieldWorld, 21, {
     motorbikeToCarRatio: 1,
     pedestriansPer100m: 0,
     signalIntersection: {
@@ -12811,6 +13435,110 @@ it("holds vehicles upstream of a degree-two connector feeding a short signalized
   }
 });
 
+function stormCrossing(southClosed: boolean): WorldData {
+  const armLength = 18;
+  const mkSurfaceArm = (
+    id: string,
+    pts: [number, number][],
+    width: number,
+    baseElevation: number,
+    sidewalkQuality: "source_only" | "inferred",
+  ): RoadSegment => ({
+    ...road(id, pts, width),
+    baseElevation,
+    sidewalkWidths: southClosed && id === "s-south" ? [0, 0] : [1.5, 1.5],
+    provenance: { source: "osm", quality: "source_only" },
+    attributes: { sidewalkWidths: { source: "osm", quality: sidewalkQuality } },
+  });
+  return world([
+    mkSurfaceArm(
+      "g-west",
+      [
+        [-armLength, 0],
+        [0, 0],
+      ],
+      6,
+      -0.02,
+      "source_only",
+    ),
+    mkSurfaceArm(
+      "g-east",
+      [
+        [0, 0],
+        [armLength, 0],
+      ],
+      6,
+      -0.02,
+      "source_only",
+    ),
+    mkSurfaceArm(
+      "g-north",
+      [
+        [0, -armLength],
+        [0, 0],
+      ],
+      9.5,
+      -0.02,
+      "source_only",
+    ),
+    mkSurfaceArm(
+      "s-south",
+      [
+        [0, 0],
+        [0, armLength],
+      ],
+      9.5,
+      0.102,
+      "inferred",
+    ),
+  ]);
+}
+
+it.each([false, true])(
+  "routes walkers from the west according to southern sidewalk access (south closed %s)",
+  (southClosed) => {
+    const stormConfWorld = stormCrossing(southClosed);
+    const graph = buildLifeGraph(stormConfWorld);
+    const westEdge = graph.edges.find((e) => e.roadId === "g-west")!;
+    const eastEdge = graph.edges.find((e) => e.roadId === "g-east")!;
+    const southEdge = graph.edges.find((e) => e.roadId === "s-south")!;
+    const net = buildRoutingNetwork(graph, () => true, null, stormConfWorld);
+    const westTargets = new Set(
+      (net.forKind("pedestrian").transitions[westEdge.id * 2] ?? []).map((l) => l.toDId >> 1),
+    );
+    expect(westTargets.has(eastEdge.id)).toBe(true);
+    expect(westTargets.has(southEdge.id)).toBe(!southClosed);
+  },
+);
+
+function observeWestRedHold(
+  hold: { ticks: number },
+  phase: ReturnType<typeof resolveTrafficSignalPhase>,
+  stationaryAtCrossing: boolean,
+): number {
+  const precedingTicks = hold.ticks;
+  hold.ticks = stationaryAtCrossing && phase.ew === "red" ? precedingTicks + 1 : 0;
+  return hold.ticks;
+}
+
+it("counts only consecutive stationary red ticks at the west crossing", () => {
+  const hold = { ticks: 0 };
+  let longest = 0;
+  for (let tick = 31; tick > 0; tick--) {
+    const phase = resolveTrafficSignalPhase(22 - tick / 30);
+    longest = Math.max(longest, observeWestRedHold(hold, phase, true));
+  }
+  longest = Math.max(longest, observeWestRedHold(hold, resolveTrafficSignalPhase(22), true));
+  expect(longest).toBe(0);
+  for (let tick = 0; tick < 31; tick++) {
+    const phase = resolveTrafficSignalPhase(24 + tick / 30);
+    longest = Math.max(longest, observeWestRedHold(hold, phase, true));
+  }
+  expect(longest).toBe(31);
+  expect(observeWestRedHold(hold, resolveTrafficSignalPhase(26), false)).toBe(0);
+  expect(observeWestRedHold(hold, resolveTrafficSignalPhase(27), true)).toBe(1);
+  expect(observeWestRedHold(hold, resolveTrafficSignalPhase(36), true)).toBe(0);
+});
 it.each([
   { hideEstimatedSidewalks: true, southClosed: false },
   { hideEstimatedSidewalks: false, southClosed: false },
@@ -12818,61 +13546,7 @@ it.each([
 ])(
   "enables dry-pace crosswalk fallback without signal stalls (hide estimated sidewalks $hideEstimatedSidewalks, south closed $southClosed)",
   ({ hideEstimatedSidewalks, southClosed }) => {
-    const mkSurfaceArm = (
-      id: string,
-      pts: [number, number][],
-      width: number,
-      baseElevation: number,
-      sidewalkQuality: "source_only" | "inferred",
-    ): RoadSegment => ({
-      ...road(id, pts, width),
-      baseElevation,
-      sidewalkWidths: southClosed && id === "s-south" ? [0, 0] : [1.5, 1.5],
-      provenance: { source: "osm", quality: "source_only" },
-      attributes: { sidewalkWidths: { source: "osm", quality: sidewalkQuality } },
-    });
-    const stormConfWorld = world([
-      mkSurfaceArm(
-        "g-west",
-        [
-          [-40, 0],
-          [0, 0],
-        ],
-        6,
-        -0.02,
-        "source_only",
-      ),
-      mkSurfaceArm(
-        "g-east",
-        [
-          [0, 0],
-          [40, 0],
-        ],
-        6,
-        -0.02,
-        "source_only",
-      ),
-      mkSurfaceArm(
-        "g-north",
-        [
-          [0, -40],
-          [0, 0],
-        ],
-        9.5,
-        -0.02,
-        "source_only",
-      ),
-      mkSurfaceArm(
-        "s-south",
-        [
-          [0, 0],
-          [0, 40],
-        ],
-        9.5,
-        0.102,
-        "inferred",
-      ),
-    ]);
+    const stormConfWorld = stormCrossing(southClosed);
     const sig = { centerX: 0, centerZ: 0, innerRadius: 14 };
     const sim = createLifeSimulation(stormConfWorld, 13, {
       motorbikeToCarRatio: 0,
@@ -12883,12 +13557,6 @@ it.each([
       const westEdge = sim.graph.edges.find((e) => e.roadId === "g-west")!;
       const eastEdge = sim.graph.edges.find((e) => e.roadId === "g-east")!;
       const southEdge = sim.graph.edges.find((e) => e.roadId === "s-south")!;
-      const net = buildRoutingNetwork(sim.graph, () => true, null, stormConfWorld);
-      const westTargets = new Set(
-        (net.forKind("pedestrian").transitions[westEdge.id * 2] ?? []).map((l) => l.toDId >> 1),
-      );
-      expect(westTargets.has(eastEdge.id)).toBe(true);
-      expect(westTargets.has(southEdge.id)).toBe(!southClosed);
 
       // Walkers heading for the signal travel g-west towards whichever end sits on the junction.
       const signalNode = sim.graph.nodes.find(
@@ -12896,7 +13564,23 @@ it.each([
       )!;
       expect([westEdge.from, westEdge.to]).toContain(signalNode.id);
       const approachDirection = westEdge.to === signalNode.id ? 1 : -1;
-      const prev = new Map<number, { active: boolean; fromWest: boolean }>();
+      const westLane = buildRoutingNetwork(
+        sim.graph,
+        createWorldSafePose(stormConfWorld),
+        null,
+        stormConfWorld,
+        undefined,
+        undefined,
+        !hideEstimatedSidewalks,
+      ).forKind("pedestrian").lanes[westEdge.id * 2 + (approachDirection < 0 ? 1 : 0)]!;
+      const stopS = Math.max(
+        0.1,
+        westLane.stopLineS - LIFE_DIMENSIONS.pedestrian.halfLength - 0.25,
+      );
+      const redHolds = new Map<number, { ticks: number; distance: number }>();
+      const eastExitDirection = eastEdge.from === signalNode.id ? 1 : -1;
+      const southExitDirection = southEdge.from === signalNode.id ? 1 : -1;
+      const prev = new Map<number, { tick: number; enteredSignal: boolean }>();
       // A signal hold never advances waitTicks, so stalls are measured from displacement instead.
       const approachAnchor = new Map<number, { x: number; z: number; ticks: number }>();
       const approachIds = new Set<number>();
@@ -12907,6 +13591,7 @@ it.each([
       let longestStationaryTicks = 0;
       let longestRedHoldTicks = 0;
       for (let tick = 0; tick < 2400; tick += 1) {
+        const phase = resolveTrafficSignalPhase(sim.clock);
         sim.update(1 / 30, {
           tier: "high",
           density: 1,
@@ -12916,75 +13601,145 @@ it.each([
           floodLevel: 0.6,
           hideEstimatedSidewalks,
         });
-        const ewAspect = resolveTrafficSignalPhase(sim.clock).ew;
         for (const a of sim.agents) {
           if (a.kind !== "pedestrian") continue;
           const state = prev.get(a.id);
           const approaching =
             a.active && a.edge === westEdge.id && a.direction === approachDirection;
+          const progress = approachDirection > 0 ? a.distance : westEdge.length - a.distance;
+          const laneS = (progress / westEdge.length) * westLane.length;
+          const atCrossing =
+            approaching &&
+            a.junction === -1 &&
+            (a.committedJunction ?? -1) < 0 &&
+            a.plannedTargetEdge === eastEdge.id &&
+            Math.abs(laneS - stopS) <= 0.05;
+          if (atCrossing) {
+            const hold = redHolds.get(a.id);
+            if (hold) {
+              const stationary = a.speed === 0 && a.distance === hold.distance;
+              longestRedHoldTicks = Math.max(
+                longestRedHoldTicks,
+                observeWestRedHold(hold, phase, stationary),
+              );
+              hold.distance = a.distance;
+            } else {
+              redHolds.set(a.id, { ticks: 0, distance: a.distance });
+            }
+          } else {
+            redHolds.delete(a.id);
+          }
           if (!approaching) {
             approachAnchor.delete(a.id);
           } else {
-            approachIds.add(a.id);
+            if (laneS >= stopS - 3) approachIds.add(a.id);
             const anchor = approachAnchor.get(a.id);
             if (anchor && Math.hypot(a.x - anchor.x, a.z - anchor.z) < 0.15) {
               anchor.ticks += 1;
               longestStationaryTicks = Math.max(longestStationaryTicks, anchor.ticks);
-              if (ewAspect !== "green") {
-                longestRedHoldTicks = Math.max(longestRedHoldTicks, anchor.ticks);
-              }
             } else {
               approachAnchor.set(a.id, { x: a.x, z: a.z, ticks: 0 });
             }
           }
           if (!a.active) {
-            prev.set(a.id, { active: false, fromWest: false });
+            prev.delete(a.id);
             continue;
           }
-          const fromWest = (state?.active && state.fromWest) || a.edge === westEdge.id;
           if (a.edge === westEdge.id && a.junction === -1 && a.plannedTargetEdge === southEdge.id) {
             plannedSouth += 1;
           }
           if (a.edge === westEdge.id && a.junction === -1 && (a.waitTicks ?? 0) >= 300) {
             stalledWest += 1;
           }
-          if (state?.active && state.fromWest && a.edge === southEdge.id && a.junction === -1) {
-            crossedSouth++;
-            prev.set(a.id, { active: true, fromWest: false });
-          } else if (
-            state?.active &&
-            state.fromWest &&
-            a.edge === eastEdge.id &&
-            a.junction === -1
-          ) {
-            crossedWE += 1;
-            prev.set(a.id, { active: true, fromWest: false });
+          if (approaching && a.junction === -1) {
+            prev.set(a.id, { tick, enteredSignal: false });
+          } else if (approaching && a.junction === signalNode.id && state?.tick === tick - 1) {
+            state.tick = tick;
+            state.enteredSignal = true;
           } else {
-            prev.set(a.id, {
-              active: true,
-              fromWest: a.edge === eastEdge.id ? false : fromWest,
-            });
+            prev.delete(a.id);
+            if (state?.tick !== tick - 1 || !state.enteredSignal || a.junction !== -1) continue;
+            if (a.edge === eastEdge.id && a.direction === eastExitDirection) crossedWE++;
+            if (a.edge === southEdge.id && a.direction === southExitDirection) crossedSouth++;
           }
         }
       }
       if (hideEstimatedSidewalks || southClosed) {
         expect(plannedSouth).toBe(0);
         expect(crossedWE).toBeGreaterThan(0);
+        expect(longestRedHoldTicks).toBeGreaterThan(30);
       }
       if (!hideEstimatedSidewalks && !southClosed) {
         expect(plannedSouth).toBeGreaterThan(0);
         expect(crossedSouth).toBeGreaterThan(0);
+        expect(longestRedHoldTicks).toBe(0);
       }
       expect(stalledWest).toBe(0);
       // The normal red hold is shorter than a full 24-second signal cycle.
       expect(approachIds.size).toBeGreaterThan(0);
-      expect(longestRedHoldTicks).toBeGreaterThan(30);
       expect(longestStationaryTicks).toBeLessThan(25 * 30);
     } finally {
       sim.dispose();
     }
   },
 );
+
+it("preserves a supported walker through both routing switches on a lane, connector and exit fade", () => {
+  const segment = (id: string, start: number, end: number): RoadSegment => ({
+    ...road(
+      id,
+      [
+        [start, 0],
+        [end, 0],
+      ],
+      8,
+    ),
+    direction: "both",
+    structure: "surface",
+    elevationLayer: 0,
+    sidewalkWidths: [2, 2],
+    provenance: { source: "survey", quality: "verified" },
+    attributes: { sidewalkWidths: { source: "survey", quality: "verified" } },
+  });
+  const sim = createLifeSimulation(world([segment("r0", -20, 0), segment("r1", 0, 20)]), 10, {
+    motorbikeToCarRatio: 1,
+    pedestriansPer100m: 6,
+  });
+  try {
+    const walker = sim.agents.find(
+      (a) => a.active && a.kind === "pedestrian" && a.edge === 0 && a.plannedTargetEdge === 1,
+    );
+    if (!walker) throw new Error("Expected a pedestrian with an onward route");
+    const roundTrip = () => {
+      const before = { ...walker };
+      for (const hideEstimatedSidewalks of [true, false]) {
+        sim.update(0, { speed: 0, hideEstimatedSidewalks });
+        expect(sim.agents[walker.id]).toBe(walker);
+        expect(walker).toEqual(before);
+      }
+    };
+    expect(walker.junction).toBe(-1);
+    roundTrip();
+    for (let tick = 0; tick < 900 && walker.junction < 0; tick++) {
+      sim.update(1 / 30, { hour: 8 });
+    }
+    expect(walker.junction).toBeGreaterThanOrEqual(0);
+    expect(walker.committedConnectorLength).toBeGreaterThan(0);
+    roundTrip();
+    for (let tick = 0; tick < 900 && !walker.ending; tick++) {
+      sim.update(1 / 30, { hour: 8 });
+    }
+    expect(walker.active).toBe(true);
+    expect(walker.ending).toBe(true);
+    expect(walker.edge).toBe(1);
+    expect(walker.transitions).toBe(1);
+    roundTrip();
+    sim.update(1 / 30, { hour: 8 });
+    expect(walker.fade).toBeLessThan(1);
+  } finally {
+    sim.dispose();
+  }
+});
 
 it("deactivates or holds fading walkers without sideways jumps when confidence toggles switch routing bundles", () => {
   const fadeRoad: RoadSegment = {

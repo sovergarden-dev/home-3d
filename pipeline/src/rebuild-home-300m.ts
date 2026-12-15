@@ -12,6 +12,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -367,11 +368,12 @@ export function packagesMatchWithinFloatNoise(pinned: unknown, rebuilt: WorldPac
     if (b === null || typeof b !== "object") return false;
     if (Array.isArray(a) || Array.isArray(b)) {
       if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-      if (typeof b[0] === "number" && isProjectedVertex(path)) {
-        return b.every(
-          (v: number, i) =>
-            typeof a[i] === "number" && Math.abs(v - a[i]) <= HOST_FLOAT_NOISE_TOLERANCE_METRES,
-        );
+      if (isProjectedVertex(path)) {
+        for (let i = 0; i < b.length; i += 1) {
+          if (!Number.isFinite(a[i]) || !Number.isFinite(b[i])) return false;
+          if (Math.abs(b[i] - a[i]) > HOST_FLOAT_NOISE_TOLERANCE_METRES) return false;
+        }
+        return true;
       }
       return b.every((v, i) => matches(a[i], v, [...path, i]));
     }
@@ -2138,6 +2140,15 @@ function assertValidConflationRuleEntry(rule: unknown): asserts rule is Conflati
   }
 }
 
+function sameConflationDecision(a: ConflationRule, b: ConflationRule): boolean {
+  return (
+    a.primaryBuildingId === b.primaryBuildingId &&
+    a.duplicateBuildingId === b.duplicateBuildingId &&
+    (a.action ?? "suppress") === (b.action ?? "suppress") &&
+    Boolean(a.allowNonOverlapping) === Boolean(b.allowNonOverlapping)
+  );
+}
+
 export function generateValidatedCandidateRules(
   tierWorlds: WorldData[],
   enrichmentTemplate: EnrichmentLayer,
@@ -2217,12 +2228,7 @@ export function generateValidatedCandidateRules(
     const key = pairKey(rule.primaryBuildingId, rule.duplicateBuildingId);
     const existing = explicitRuleByKey.get(key);
     if (existing) {
-      const sameDecision =
-        existing.primaryBuildingId === rule.primaryBuildingId &&
-        existing.duplicateBuildingId === rule.duplicateBuildingId &&
-        (existing.action ?? "suppress") === action &&
-        Boolean(existing.allowNonOverlapping) === Boolean(rule.allowNonOverlapping);
-      if (!sameDecision) {
+      if (!sameConflationDecision(existing, rule)) {
         if (requiredReviewKeys.has(key)) {
           throw new Error(`REBUILD_CONFLICTING_OSM_REVIEW_RULE:${key}`);
         }
@@ -2537,6 +2543,10 @@ function isValidPosixMode(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0o777;
 }
 
+function hasOwnerReadBit(mode: number): boolean {
+  return (mode & 0o400) !== 0;
+}
+
 interface WriteJournalTarget {
   targetPath: string;
   tmpPath: string;
@@ -2744,16 +2754,21 @@ export function sweepTargetTempFiles(
 function sweepOrphanWriteTemps(
   resolvedJournalPath: string,
   allowedNormalized: ReadonlySet<string>,
+  keepModeMarkers = false,
 ): boolean {
   let removedAny = false;
   const dirtyDirs = new Set<string>();
   const journalDir = path.dirname(resolvedJournalPath);
   const journalTmpPrefix = `${path.basename(resolvedJournalPath)}.tmp.`;
+  const modePrefix = `${path.basename(resolvedJournalPath)}.mode.`;
   if (existsSync(journalDir)) {
     for (const entry of readdirSync(journalDir)) {
       if (
-        entry.startsWith(journalTmpPrefix) &&
-        /^\d+\.[0-9a-f]{12}$/.test(entry.slice(journalTmpPrefix.length))
+        (entry.startsWith(journalTmpPrefix) &&
+          /^\d+\.[0-9a-f]{12}$/.test(entry.slice(journalTmpPrefix.length))) ||
+        (!keepModeMarkers &&
+          entry.startsWith(modePrefix) &&
+          /^[a-f0-9]{64}\.\d+\.[0-7]{3}$/.test(entry.slice(modePrefix.length)))
       ) {
         const full = path.join(journalDir, entry);
         if (lstatSync(full).isFile()) {
@@ -2771,16 +2786,33 @@ function sweepOrphanWriteTemps(
   return removedAny;
 }
 
+function assertDistinctWritePaths(resolvedPaths: readonly string[]) {
+  const destinations = new Set<string>();
+  for (const name of resolvedPaths) {
+    const canonical = path.join(realpathSync(path.dirname(name)), path.basename(name));
+    const key = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+    if (destinations.has(key)) throw new Error("REBUILD_WRITE_PATH_COLLISION");
+    destinations.add(key);
+  }
+}
+
 export function recoverWriteJournal(
   journalPath: string,
   allowedTargetPaths: ReadonlySet<string>,
   options?: {
     fchmodFd?: (fd: number, fileMode: number) => void;
     syncDir?: (dirPath: string) => void;
+    preserveTargetModes?: boolean;
+    skipMatchingRestores?: boolean;
     validateEntries?: (
       entries: ReadonlyArray<{ targetPath: string; backupBytes: Buffer | null }>,
     ) => void;
-    discardInvalidBackup?: (entry: { targetPath: string; backupBytes: Buffer | null }) => boolean;
+    discardInvalidBackup?: (entry: {
+      targetPath: string;
+      backupBytes: Buffer | null;
+      backupMode: number | null;
+      targetMode: number | null;
+    }) => boolean;
   },
 ): boolean {
   const syncDir = options?.syncDir ?? syncDirectory;
@@ -2797,8 +2829,10 @@ export function recoverWriteJournal(
     throw new Error("REBUILD_WRITE_JOURNAL_UNTRUSTED");
   }
   let parsed: unknown;
+  let journalText: string;
   try {
-    parsed = JSON.parse(readFileSync(resolvedJournalPath, "utf8"));
+    journalText = readFileSync(resolvedJournalPath, "utf8");
+    parsed = JSON.parse(journalText);
   } catch {
     throw new Error("REBUILD_WRITE_JOURNAL_INVALID");
   }
@@ -2810,14 +2844,7 @@ export function recoverWriteJournal(
     throw new Error("REBUILD_WRITE_JOURNAL_INVALID");
   }
   const seenTargets = new Set<string>();
-  const validatedEntries: Array<{
-    resolvedTarget: string;
-    resolvedTmp: string;
-    backupBytes: Buffer | null;
-    backupMode: number | null;
-  }> = [];
-
-  for (const entry of doc.targets) {
+  const validatedEntries = doc.targets.map((entry) => {
     const validModeField =
       entry?.backupMode === undefined ||
       entry?.backupMode === null ||
@@ -2858,14 +2885,24 @@ export function recoverWriteJournal(
     ) {
       throw new Error("REBUILD_WRITE_JOURNAL_TMP_INVALID");
     }
-    validatedEntries.push({
+    const target = lstatSync(resolvedTarget, { throwIfNoEntry: false });
+    const backupMode = entry.backupMode ?? null;
+    if (
+      (target && (!target.isFile() || !hasOwnerReadBit(target.mode))) ||
+      (backupMode !== null && !hasOwnerReadBit(backupMode))
+    ) {
+      throw new Error("REBUILD_WRITE_JOURNAL_UNTRUSTED");
+    }
+    return {
       resolvedTarget,
-      resolvedTmp,
+      target,
+      restored: false,
       backupBytes: entry.backupBase64 !== null ? Buffer.from(entry.backupBase64, "base64") : null,
-      backupMode: entry.backupMode ?? null,
-    });
-  }
+      backupMode,
+    };
+  });
 
+  assertDistinctWritePaths([resolvedJournalPath, ...seenTargets]);
   options?.validateEntries?.(
     validatedEntries.map((item) => ({
       targetPath: item.resolvedTarget,
@@ -2873,24 +2910,77 @@ export function recoverWriteJournal(
     })),
   );
 
-  for (const item of validatedEntries) {
+  const modeMarkers: string[] = [];
+  let restoringMissingTarget = false;
+  const journalHash =
+    options?.preserveTargetModes && process.platform !== "win32" ? sha256(journalText) : undefined;
+  for (const [index, item] of validatedEntries.entries()) {
     if (
       item.backupBytes !== null &&
       options?.discardInvalidBackup?.({
         targetPath: item.resolvedTarget,
         backupBytes: item.backupBytes,
+        backupMode: item.backupMode,
+        targetMode: item.target ? item.target.mode & 0o777 : null,
       })
     ) {
       item.backupBytes = null;
       item.backupMode = null;
     }
+    if (item.backupBytes === null) continue;
+    if (!options?.preserveTargetModes && !options?.skipMatchingRestores) continue;
+    const { target } = item;
+    if (options?.preserveTargetModes) {
+      if (!target) restoringMissingTarget = true;
+      const privateMode = (item.backupMode ?? PRIVATE_FILE_MODE) & PRIVATE_FILE_MODE;
+      if (journalHash && item.backupMode !== privateMode) {
+        // The empty marker binds the restricted mode to this exact journal without duplicating its backups.
+        const marker =
+          resolvedJournalPath +
+          ".mode." +
+          journalHash +
+          "." +
+          index +
+          "." +
+          privateMode.toString(8).padStart(3, "0");
+        const existing = lstatSync(marker, { throwIfNoEntry: false });
+        if (
+          existing &&
+          (!existing.isFile() || existing.size !== 0 || (existing.mode & 0o077) !== 0)
+        ) {
+          throw new Error("REBUILD_WRITE_JOURNAL_UNTRUSTED");
+        }
+        if (existing || !target) {
+          modeMarkers.push(marker);
+          item.backupMode = privateMode;
+        }
+      }
+      if (target && item.backupMode !== null && item.backupMode !== (target.mode & 0o777)) {
+        throw new Error("REBUILD_WRITE_JOURNAL_UNTRUSTED");
+      }
+      item.backupMode = target ? target.mode & 0o777 : privateMode;
+    }
+    const restoreMode = item.backupMode ?? DEFAULT_PUBLISHED_FILE_MODE;
+    const modeMask = process.platform === "win32" ? 0o200 : 0o777;
+    item.restored =
+      target !== undefined &&
+      (target.mode & modeMask) === (restoreMode & modeMask) &&
+      target.size === item.backupBytes.length &&
+      readFileSync(item.resolvedTarget).equals(item.backupBytes);
   }
+
+  sweepOrphanWriteTemps(resolvedJournalPath, seenTargets, true);
+  for (const marker of modeMarkers) {
+    if (!existsSync(marker)) writeExclusiveTempFile(marker, "", PRIVATE_FILE_MODE, options);
+  }
+  if (restoringMissingTarget || modeMarkers.length) syncDir(path.dirname(resolvedJournalPath));
 
   const reversed = [...validatedEntries].reverse();
   const targetDirs = new Set<string>();
   for (let i = 0; i < reversed.length; i += 1) {
     const entry = reversed[i]!;
     targetDirs.add(path.dirname(entry.resolvedTarget));
+    if (entry.restored) continue;
     if (entry.backupBytes !== null) {
       const restoreTmp = `${entry.resolvedTarget}.restore.${process.pid}.${i}.${randomBytes(6).toString("hex")}`;
       const restoreMode = entry.backupMode ?? DEFAULT_PUBLISHED_FILE_MODE;
@@ -2905,24 +2995,39 @@ export function recoverWriteJournal(
     } else if (existsSync(entry.resolvedTarget) && lstatSync(entry.resolvedTarget).isFile()) {
       rmSync(entry.resolvedTarget, { force: true });
     }
-    if (existsSync(entry.resolvedTmp) && lstatSync(entry.resolvedTmp).isFile()) {
-      rmSync(entry.resolvedTmp, { force: true });
-    }
   }
   for (const dir of targetDirs) syncDir(dir);
   rmSync(resolvedJournalPath, { force: true });
   syncDir(path.dirname(resolvedJournalPath));
-  sweepOrphanWriteTemps(resolvedJournalPath, allowedNormalized);
+  if (modeMarkers.length) {
+    for (const marker of modeMarkers) rmSync(marker, { force: true });
+    syncDir(path.dirname(resolvedJournalPath));
+  }
+  sweepTargetTempFiles([...allowedNormalized].filter((target) => !seenTargets.has(target)));
   return true;
 }
 
+function statRegularTarget(targetPath: string) {
+  const stat = lstatSync(targetPath, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) throw new Error("REBUILD_TARGET_NOT_FILE");
+  if (stat && !hasOwnerReadBit(stat.mode)) throw new Error("REBUILD_TARGET_NOT_OWNER_READABLE");
+  return stat;
+}
+
 export function writeFilesAtomically(
-  targets: ReadonlyArray<{ path: string; content: string }>,
+  targets: ReadonlyArray<{
+    path: string;
+    content: string;
+    modeIfMissing?: number | null;
+    isValidBackup?: (bytes: Buffer) => boolean;
+  }>,
   journalPath?: string,
   options?: {
     renameFile?: typeof renameSync;
     syncDir?: (dirPath: string) => void;
     fchmodFd?: (fd: number, fileMode: number) => void;
+    preserveTargetModes?: boolean;
+    skipMatchingRestores?: boolean;
     validateEntries?: NonNullable<Parameters<typeof recoverWriteJournal>[2]>["validateEntries"];
   },
 ) {
@@ -2930,29 +3035,35 @@ export function writeFilesAtomically(
   const renameFile = options?.renameFile ?? renameSync;
   const syncDir = options?.syncDir ?? syncDirectory;
   const nonce = randomBytes(6).toString("hex");
-  const resolvedJournalPath = journalPath ?? `${targets[0]!.path}.write-journal.json`;
-  const journalDir = path.dirname(path.resolve(resolvedJournalPath));
+  const resolvedJournalPath = path.resolve(journalPath ?? `${targets[0]!.path}.write-journal.json`);
+  const journalDir = path.dirname(resolvedJournalPath);
+  assertDistinctWritePaths([
+    resolvedJournalPath,
+    ...targets.map((target) => path.resolve(target.path)),
+  ]);
+  if (lstatSync(resolvedJournalPath, { throwIfNoEntry: false })) {
+    throw new Error("REBUILD_PENDING_WRITE_RECOVERY");
+  }
   const journalTmpPath = `${resolvedJournalPath}.tmp.${process.pid}.${nonce}`;
   const staged = targets.map((target, idx) => {
     const resolvedTarget = path.resolve(target.path);
-    let targetStat: ReturnType<typeof lstatSync> | null = null;
-    try {
-      targetStat = lstatSync(resolvedTarget);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+    const targetStat = statRegularTarget(resolvedTarget);
+    const targetMode = targetStat ? targetStat.mode & 0o777 : null;
+    const publishMode = targetMode ?? target.modeIfMissing ?? DEFAULT_PUBLISHED_FILE_MODE;
+    if (!isValidPosixMode(publishMode) || !hasOwnerReadBit(publishMode)) {
+      throw new Error("REBUILD_TARGET_MODE_INVALID");
     }
-    if (targetStat && !targetStat.isFile()) {
-      throw new Error("REBUILD_TARGET_NOT_FILE");
+    let backup = targetStat ? readFileSync(resolvedTarget) : null;
+    if (backup !== null && target.isValidBackup && !target.isValidBackup(backup)) {
+      backup = null;
     }
-    const backup = targetStat ? readFileSync(resolvedTarget) : null;
-    const backupMode = targetStat ? targetStat.mode & 0o777 : null;
     return {
       targetPath: resolvedTarget,
       tmpPath: `${resolvedTarget}.tmp.${process.pid}.${idx}.${nonce}`,
       content: target.content,
-      backupBase64: backup ? backup.toString("base64") : null,
-      backupMode,
-      publishMode: backupMode ?? DEFAULT_PUBLISHED_FILE_MODE,
+      backupBase64: backup?.toString("base64") ?? null,
+      backupMode: backup === null ? null : targetMode,
+      publishMode,
     };
   });
   const allowedTargetPaths = new Set(staged.map((item) => item.targetPath));
@@ -2968,6 +3079,8 @@ export function writeFilesAtomically(
   };
   const tempWriteOpts = options?.fchmodFd ? { fchmodFd: options.fchmodFd } : undefined;
   let journalCommitted = false;
+  let publishing = false;
+  const stagedPaths: string[] = [];
   try {
     // Install and sync the journal before staging any target temps so crashes during staging stay recoverable.
     writeExclusiveTempFile(
@@ -2981,7 +3094,9 @@ export function writeFilesAtomically(
     syncDir(journalDir);
     for (const item of staged) {
       writeExclusiveTempFile(item.tmpPath, item.content, item.publishMode, tempWriteOpts);
+      stagedPaths.push(item.tmpPath);
     }
+    publishing = true;
     for (const item of staged) {
       renameFile(item.tmpPath, item.targetPath);
     }
@@ -2990,10 +3105,19 @@ export function writeFilesAtomically(
   } catch (error) {
     if (journalCommitted) {
       try {
-        recoverWriteJournal(resolvedJournalPath, allowedTargetPaths, {
-          ...tempWriteOpts,
-          ...(options?.validateEntries ? { validateEntries: options.validateEntries } : {}),
-        });
+        if (publishing) {
+          recoverWriteJournal(resolvedJournalPath, allowedTargetPaths, {
+            ...tempWriteOpts,
+            preserveTargetModes: options?.preserveTargetModes ?? false,
+            skipMatchingRestores: options?.skipMatchingRestores ?? false,
+            ...(options?.validateEntries ? { validateEntries: options.validateEntries } : {}),
+          });
+        } else {
+          for (const stagedPath of stagedPaths) rmSync(stagedPath, { force: true });
+          for (const dir of new Set(stagedPaths.map((p) => path.dirname(p)))) syncDir(dir);
+          rmSync(resolvedJournalPath, { force: true });
+          syncDir(journalDir);
+        }
       } catch (rollbackError) {
         const origMsg = error instanceof Error ? error.message : String(error);
         const rbMsg =
@@ -3019,15 +3143,7 @@ export function writeFilesAtomically(
 
 function writeTargetFileAtomically(targetPath: string, content: string, tmpIndex = 0) {
   const resolvedTarget = path.resolve(targetPath);
-  let targetStat: ReturnType<typeof lstatSync> | null = null;
-  try {
-    targetStat = lstatSync(resolvedTarget);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-  }
-  if (targetStat && !targetStat.isFile()) {
-    throw new Error("REBUILD_TARGET_NOT_FILE");
-  }
+  const targetStat = statRegularTarget(resolvedTarget);
   const targetDir = path.dirname(resolvedTarget);
   mkdirSync(targetDir, { recursive: true });
   const publishMode = targetStat ? targetStat.mode & 0o777 : DEFAULT_PUBLISHED_FILE_MODE;
@@ -3050,23 +3166,35 @@ export function resolveRebuildLockPath(repoRoot: string): string {
   return path.join(path.resolve(repoRoot), "pipeline/cache/home-300m-rebuild.lock.sqlite");
 }
 
-export function withRebuildLock<T>(lockPath: string, fn: () => T): T {
-  const handle = acquireRebuildLock(lockPath);
+export function withRebuildLock<T>(lockPath: string, fn: () => PromiseLike<T>): Promise<T>;
+export function withRebuildLock<T>(lockPath: string, fn: () => T): T;
+export function withRebuildLock(lockPath: string, fn: () => unknown): unknown {
+  const lock = acquireRebuildLock(lockPath);
+  const release = () => releaseRebuildLock(lock);
+  let asyncResult = false;
   try {
-    return fn();
+    const result = fn();
+    if (
+      result !== null &&
+      (typeof result === "object" || typeof result === "function") &&
+      "then" in result &&
+      typeof result.then === "function"
+    ) {
+      const pending = Promise.resolve(result).finally(release);
+      asyncResult = true;
+      return pending;
+    }
+    return result;
   } finally {
-    releaseRebuildLock(handle);
+    if (!asyncResult) release();
   }
 }
 
 export async function withRebuildLockAsync<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
-  const handle = acquireRebuildLock(lockPath);
-  try {
-    return await fn();
-  } finally {
-    releaseRebuildLock(handle);
-  }
+  return withRebuildLock(lockPath, fn);
 }
+
+const DEFAULT_REBUILD_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 export function rebuildHome300m(options?: {
   writeCandidates?: boolean;
@@ -3088,10 +3216,7 @@ export function rebuildHome300m(options?: {
   if (options?.allowUnpinnedInputs && !options?.writeCandidates) {
     throw new Error("REBUILD_ALLOW_UNPINNED_REQUIRES_CANDIDATES");
   }
-  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-  const repoRoot = options?.rootDir
-    ? path.resolve(options.rootDir)
-    : path.resolve(scriptDir, "../..");
+  const repoRoot = options?.rootDir ? path.resolve(options.rootDir) : DEFAULT_REBUILD_ROOT;
   const inputDir = path.join(repoRoot, "pipeline/data/home-300m");
   const georefPath = path.join(repoRoot, "src/world/data/homeNeighborhood.georef.json");
   const enrichmentPath = path.join(repoRoot, "src/world/data/homeNeighborhood.enrichment.json");
@@ -3119,6 +3244,8 @@ export function rebuildHome300m(options?: {
   const candidateOutputPaths = new Set([resolvedCandidatesPath]);
   const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
     Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  const isFocalRevision = (value: unknown): value is string =>
+    typeof value === "string" && /^h\d+-osm-[a-z]+-focal-\d+m-\d{4}-\d{2}-\d{2}$/.test(value);
   const REQUIRED_MANIFEST_INPUT_KEYS = [
     "focalAndRoadsSha256",
     "osmBuildingsSha256",
@@ -3301,8 +3428,7 @@ export function rebuildHome300m(options?: {
           (s) => s.kind === "open_buildings",
         );
         if (
-          typeof restoredReleases["focalExtractedFromRevision"] !== "string" ||
-          !restoredReleases["focalExtractedFromRevision"].trim() ||
+          !isFocalRevision(restoredReleases["focalExtractedFromRevision"]) ||
           typeof restoredReleases["osmFetchedAt"] !== "string" ||
           restoredReleases["osmFetchedAt"] !== osmSource?.observedAt ||
           osmSource?.revision !== `osm-api-0.6-${restoredReleases["osmFetchedAt"]}` ||
@@ -3354,9 +3480,10 @@ export function rebuildHome300m(options?: {
   };
   const readInput = (fileName: string) => readFileSync(path.join(inputDir, fileName), "utf8");
   const parseOvertureRelease = (
-    raw: { release?: unknown; licence?: unknown },
+    raw: GeoJsonFeatureCollection & { release?: unknown; licence?: unknown },
     sourceLabel: string,
     expectedLicence: string,
+    expectedDataset: string,
   ) => {
     const release = typeof raw.release === "string" ? raw.release.trim() : "";
     if (!/^\d{4}-\d{2}-\d{2}\.\d+$/.test(release)) {
@@ -3365,6 +3492,12 @@ export function rebuildHome300m(options?: {
     const licence = typeof raw.licence === "string" ? raw.licence.trim() : "";
     if (licence !== expectedLicence) {
       throw new Error(`REBUILD_INPUT_LICENCE_MISMATCH:${sourceLabel}`);
+    }
+    for (const feature of raw.features) {
+      const dataset = feature.properties?.["primary_dataset"];
+      if (dataset !== undefined && dataset !== expectedDataset) {
+        throw new Error(sourceLabel + " dataset mismatch");
+      }
     }
     return { release, releaseDate: release.replace(/\.\d+$/, ""), licence };
   };
@@ -3396,7 +3529,7 @@ export function rebuildHome300m(options?: {
       typeof focalData.extractedFromRevision === "string"
         ? focalData.extractedFromRevision.trim()
         : "";
-    if (!focalExtractedFromRevision) {
+    if (!isFocalRevision(focalExtractedFromRevision)) {
       throw new Error("REBUILD_INPUT_RELEASE_MISSING:focal");
     }
     const osmSnapshot = JSON.parse(osmRawText) as OsmOverpassSnapshot & {
@@ -3425,8 +3558,18 @@ export function rebuildHome300m(options?: {
       release?: unknown;
       licence?: unknown;
     };
-    const msRelease = parseOvertureRelease(msCollection, "overtureMs", "ODbL-1.0");
-    const gobRelease = parseOvertureRelease(gobCollection, "openBuildings", "CC-BY-4.0");
+    const msRelease = parseOvertureRelease(
+      msCollection,
+      "overtureMs",
+      "ODbL-1.0",
+      "Microsoft ML Buildings",
+    );
+    const gobRelease = parseOvertureRelease(
+      gobCollection,
+      "openBuildings",
+      "CC-BY-4.0",
+      "Google Open Buildings",
+    );
     const actualInputReleases = {
       focalExtractedFromRevision,
       osmFetchedAt,
@@ -3519,6 +3662,13 @@ export function rebuildHome300m(options?: {
     }
   };
 
+  const canonicalRecovery: NonNullable<Parameters<typeof recoverWriteJournal>[2]> = {
+    preserveTargetModes: true,
+    validateEntries: (entries) =>
+      validateCanonicalJournalEntries(entries, readCanonicalRecoveryAnchor()),
+    ...(options?.syncDir ? { syncDir } : {}),
+  };
+
   return withRebuildLock(lockPath, () => {
     if (options?.writeCandidates) {
       if (existsSync(writeJournalPath)) {
@@ -3527,12 +3677,7 @@ export function rebuildHome300m(options?: {
       sweepTargetTempFiles([resolvedOsmInputPath]);
     } else {
       const hadJournal = existsSync(writeJournalPath);
-      recoverWriteJournal(writeJournalPath, canonicalOutputPaths, {
-        validateEntries: (entries) => {
-          validateCanonicalJournalEntries(entries, readCanonicalRecoveryAnchor());
-        },
-        ...(options?.syncDir ? { syncDir } : {}),
-      });
+      recoverWriteJournal(writeJournalPath, canonicalOutputPaths, canonicalRecovery);
       if (existsSync(manifestRecoveryPinPath)) {
         if (!hadJournal) {
           syncDir(path.dirname(writeJournalPath));
@@ -3543,6 +3688,12 @@ export function rebuildHome300m(options?: {
       if (!options?.repairCanonicalPackage && !existsSync(resolvedOutputPackagePath)) {
         throw new Error("REBUILD_CANONICAL_PACKAGE_MISSING");
       }
+    }
+    sweepTargetTempFiles([manifestRecoveryPinPath]);
+
+    if (options?.repairCanonicalPackage) {
+      statRegularTarget(resolvedOutputPackagePath);
+      statRegularTarget(resolvedGeorefPath);
     }
 
     const parsedGeoref = parsePackageGeoreference(readFileSync(georefPath, "utf8"));
@@ -4012,11 +4163,7 @@ export function rebuildHome300m(options?: {
       const key = partPairKey(rule.primaryBuildingId, rule.duplicateBuildingId);
       const existing = partRuleByKey.get(key);
       if (existing) {
-        const sameDecision =
-          existing.primaryBuildingId === rule.primaryBuildingId &&
-          existing.duplicateBuildingId === rule.duplicateBuildingId &&
-          (existing.action ?? "suppress") === action;
-        if (!sameDecision) {
+        if (!sameConflationDecision(existing, rule)) {
           throw new Error(`REBUILD_CONFLICTING_OSM_REVIEW_RULE:${key}`);
         }
         continue;
@@ -4444,7 +4591,7 @@ export function rebuildHome300m(options?: {
       },
       inputs: actualInputHashes,
       inputReleases: actualInputReleases,
-      extractionPolicy: CANONICAL_EXTRACTION_POLICY,
+      extractionPolicy: structuredClone(CANONICAL_EXTRACTION_POLICY),
     };
     if (
       requirePinnedInputs &&
@@ -4454,29 +4601,33 @@ export function rebuildHome300m(options?: {
       throw new Error("REBUILD_MANIFEST_SUMMARY_MISMATCH");
     }
     if (options?.writeCandidates) {
+      const candidateRecovery = { skipMatchingRestores: true, syncDir };
+      let modeIfMissing: number | null = null;
       recoverWriteJournal(candidatesJournalPath, candidateOutputPaths, {
-        discardInvalidBackup: (entry) =>
-          entry.targetPath === resolvedCandidatesPath &&
-          entry.backupBytes !== null &&
-          !isValidCandidateRulesJson(entry.backupBytes),
+        ...candidateRecovery,
+        discardInvalidBackup({ targetPath, backupBytes, backupMode, targetMode }) {
+          if (
+            targetPath !== resolvedCandidatesPath ||
+            backupBytes === null ||
+            isValidCandidateRulesJson(backupBytes)
+          ) {
+            return false;
+          }
+          modeIfMissing = backupMode === null ? targetMode : backupMode & (targetMode ?? 0o777);
+          return true;
+        },
       });
-      let existingCandStat: ReturnType<typeof lstatSync> | null = null;
-      try {
-        existingCandStat = lstatSync(resolvedCandidatesPath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-      }
-      if (
-        existingCandStat &&
-        existingCandStat.isFile() &&
-        !isValidCandidateRulesJson(readFileSync(resolvedCandidatesPath))
-      ) {
-        rmSync(resolvedCandidatesPath, { force: true });
-        syncDirectory(path.dirname(resolvedCandidatesPath));
-      }
       writeFilesAtomically(
-        [{ path: candidatesPath, content: `${JSON.stringify(candidateOutputRules, null, 2)}\n` }],
+        [
+          {
+            path: candidatesPath,
+            content: `${JSON.stringify(candidateOutputRules, null, 2)}\n`,
+            modeIfMissing,
+            isValidBackup: isValidCandidateRulesJson,
+          },
+        ],
         candidatesJournalPath,
+        candidateRecovery,
       );
       return {
         mode: "write-candidates" as const,
@@ -4509,18 +4660,7 @@ export function rebuildHome300m(options?: {
     const assertRegularFileTargets = (
       targets: ReadonlyArray<{ path: string; content: string }>,
     ) => {
-      for (const target of targets) {
-        const resolved = path.resolve(target.path);
-        let stat: ReturnType<typeof lstatSync> | null = null;
-        try {
-          stat = lstatSync(resolved);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-        }
-        if (stat && !stat.isFile()) {
-          throw new Error("REBUILD_TARGET_NOT_FILE");
-        }
-      }
+      for (const target of targets) statRegularTarget(path.resolve(target.path));
     };
     const writeChangedTargetsAtomically = (
       targets: ReadonlyArray<{ path: string; content: string }>,
@@ -4551,15 +4691,8 @@ export function rebuildHome300m(options?: {
         }
       }
       if (!existingHealthy) {
-        let pkgStat: ReturnType<typeof lstatSync> | null = null;
-        try {
-          pkgStat = lstatSync(resolvedOutputPackagePath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-        }
-        if (pkgStat && !pkgStat.isFile()) {
-          throw new Error("REBUILD_TARGET_NOT_FILE");
-        }
+        const pkgStat = statRegularTarget(resolvedOutputPackagePath);
+        statRegularTarget(resolvedGeorefPath);
         let preservedDamagedPath: string | null = null;
         if (pkgStat) {
           const damagedBytes = readFileSync(resolvedOutputPackagePath);
@@ -4617,11 +4750,7 @@ export function rebuildHome300m(options?: {
       writeManifestRecoveryPin(enrichmentTemplate.basePackageSha256, manifestBackup!.backupBytes);
       let journalDeletionDurable = false;
       try {
-        writeFilesAtomically(writeTargets, writeJournalPath, {
-          validateEntries: (entries) =>
-            validateCanonicalJournalEntries(entries, readCanonicalRecoveryAnchor()),
-          ...(options?.syncDir ? { syncDir } : {}),
-        });
+        writeFilesAtomically(writeTargets, writeJournalPath, canonicalRecovery);
         journalDeletionDurable = true;
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
@@ -4642,8 +4771,7 @@ export function rebuildHome300m(options?: {
   });
 }
 
-if ((import.meta as ImportMeta & { main?: boolean }).main) {
-  const args = process.argv.slice(2);
+export function runRebuildCli(args: readonly string[], rootDir: string) {
   let writeCandidates = false;
   let allowUnpinnedInputs = false;
   let updateManifest = false;
@@ -4655,14 +4783,41 @@ if ((import.meta as ImportMeta & { main?: boolean }).main) {
     else if (arg === "--update-manifest") updateManifest = true;
     else if (arg === "--repair-package") repairCanonicalPackage = true;
     else if (arg === "--exact-floats") exactFloats = true;
-    else throw new Error(`REBUILD_UNKNOWN_ARG:${arg}`);
+    else throw new Error("Unknown rebuild option");
   }
   const summary = rebuildHome300m({
+    rootDir,
     writeCandidates,
     allowUnpinnedInputs,
     updateManifest,
     repairCanonicalPackage,
     exactFloats,
   });
-  console.log(JSON.stringify(summary, null, 2));
+  const report = {
+    datasetRevision: summary.datasetRevision,
+    packageSha256: summary.packageSha256,
+    home58Sha256: summary.home58Sha256,
+    roads: summary.roads,
+    lots: summary.lots,
+    buildings: summary.buildings,
+    conflation: summary.conflation,
+    ...("repairedPackage" in summary ? { repairedPackage: summary.repairedPackage } : {}),
+  };
+  const output =
+    "mode" in summary && summary.mode === "write-candidates"
+      ? {
+          mode: summary.mode,
+          candidateRuleCount: summary.candidateRuleCount,
+          stalePartRuleCount: summary.stalePartRules.length,
+          staleBuildingRuleCount: summary.staleBuildingRules.length,
+          stalePartRules: summary.stalePartRules.map(({ staleCode }) => ({ staleCode })),
+          staleBuildingRules: summary.staleBuildingRules.map(({ staleCode }) => ({ staleCode })),
+          ...report,
+        }
+      : report;
+  console.log(JSON.stringify(output, null, 2));
+}
+
+if ((import.meta as ImportMeta & { main?: boolean }).main) {
+  runRebuildCli(process.argv.slice(2), DEFAULT_REBUILD_ROOT);
 }

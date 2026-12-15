@@ -1,0 +1,409 @@
+import * as THREE from "three";
+import { describe, expect, it } from "vitest";
+import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
+import { buildWorldMeshes } from "./buildWorldMeshes";
+
+function paintFootprint(bounds: THREE.Box3, matrix: THREE.Matrix4) {
+  const center = bounds.getCenter(new THREE.Vector3()).applyMatrix4(matrix);
+  const size = bounds.getSize(new THREE.Vector3());
+  const elements = matrix.elements;
+  return {
+    center: new THREE.Vector2(center.x, center.z),
+    halfX: new THREE.Vector2(elements[0], elements[2]).multiplyScalar(size.x / 2),
+    halfZ: new THREE.Vector2(elements[8], elements[10]).multiplyScalar(size.z / 2),
+  };
+}
+
+type PaintFootprint = ReturnType<typeof paintFootprint>;
+
+function sharesPaintArea(a: PaintFootprint, b: PaintFootprint) {
+  const separation = b.center.clone().sub(a.center);
+  const halfEdges = [a.halfX, a.halfZ, b.halfX, b.halfZ];
+  return halfEdges.every((edge) => {
+    const reach = halfEdges.reduce((sum, side) => sum + Math.abs(edge.cross(side)), 0);
+    return Math.abs(edge.cross(separation)) < reach;
+  });
+}
+
+function visibleInScene(root: THREE.Object3D, target: THREE.Object3D): boolean {
+  let visible = false;
+  root.traverseVisible((object) => {
+    if (object === target) visible = true;
+  });
+  return visible;
+}
+
+describe("surveyed street openings", () => {
+  it("keeps all zebra stripes on the road paint layer and separates the lane dashes", () => {
+    const world = buildWorldMeshes(
+      HOME_NEIGHBORHOOD,
+      (color, roughness = 1, metalness = 0) =>
+        new THREE.MeshStandardMaterial({ color, roughness, metalness }),
+    );
+    try {
+      const stripes = world.group.getObjectByName("focal-streetscape:crossings");
+      const dashes = world.group.getObjectByName("street-trim:instanced");
+      if (!(stripes instanceof THREE.InstancedMesh) || !(dashes instanceof THREE.InstancedMesh)) {
+        throw new Error("Missing crossing or lane markings");
+      }
+      expect(stripes.count).toBe(40);
+      const roads: THREE.Mesh[] = [];
+      world.layers.roads.traverseVisible((object) => {
+        if (
+          object instanceof THREE.Mesh &&
+          (object.userData["mergedStatic"] || object.parent?.userData["featureType"] === "road")
+        )
+          roads.push(object);
+      });
+      expect(roads.length).toBeGreaterThan(0);
+      expect(stripes.material.polygonOffset).toBe(true);
+      expect(stripes.material.polygonOffsetFactor).toBeLessThanOrEqual(
+        dashes.material.polygonOffsetFactor,
+      );
+      expect(stripes.material.depthTest).toBe(true);
+      world.group.updateWorldMatrix(true, true);
+      stripes.geometry.computeBoundingBox();
+      dashes.geometry.computeBoundingBox();
+      const stripeFootprints: PaintFootprint[] = [];
+      const ray = new THREE.Raycaster();
+      const matrix = new THREE.Matrix4();
+      const down = new THREE.Vector3(0, -1, 0);
+      for (let index = 0; index < stripes.count; index++) {
+        stripes.getMatrixAt(index, matrix);
+        matrix.premultiply(stripes.matrixWorld);
+        stripeFootprints.push(paintFootprint(stripes.geometry.boundingBox!, matrix));
+        const center = new THREE.Vector3().setFromMatrixPosition(matrix);
+        ray.set(center.clone().setY(1), down);
+        const [stripe] = ray.intersectObject(stripes);
+        const [surface] = ray.intersectObjects(roads, false);
+        expect(stripe?.instanceId).toBe(index);
+        if (!stripe || !surface) throw new Error("Missing paint or road surface");
+        const gap = stripe.point.y - surface.point.y;
+        expect(gap).toBeGreaterThanOrEqual(-1e-6);
+        expect(gap).toBeLessThan(0.05);
+      }
+      const dash = new THREE.Matrix4();
+      const point = new THREE.Vector3();
+      let checkedDashes = 0;
+      for (let index = 0; index < dashes.count; index++) {
+        dashes.getMatrixAt(index, dash);
+        dash.premultiply(dashes.matrixWorld);
+        point.setFromMatrixPosition(dash);
+        if (point.y > 0.1) continue;
+        for (const end of [-0.5, 0.5]) {
+          point.set(end, 0, 0).applyMatrix4(dash);
+          ray.set(point.setY(1), down);
+          expect(ray.intersectObject(stripes)).toHaveLength(0);
+        }
+        const marking = paintFootprint(dashes.geometry.boundingBox!, dash);
+        if (marking.halfX.cross(marking.halfZ) === 0) continue;
+        checkedDashes++;
+        expect(
+          stripeFootprints.some((stripe) => sharesPaintArea(marking, stripe)),
+          `Ground marking ${index}`,
+        ).toBe(false);
+      }
+      expect(checkedDashes).toBeGreaterThan(0);
+    } finally {
+      world.dispose();
+    }
+  });
+
+  it("follows the authored opening axes and leaves the lanterns attached to their mounts", () => {
+    const world = buildWorldMeshes(
+      HOME_NEIGHBORHOOD,
+      (color, roughness = 1, metalness = 0) =>
+        new THREE.MeshStandardMaterial({ color, roughness, metalness }),
+    );
+    try {
+      const windows = world.group.getObjectByName("focal-streetscape:details");
+      const lanterns = world.group.getObjectByName("focal-streetscape:lanterns");
+      const trim = world.group.getObjectByName("focal-streetscape:joinery");
+      expect(trim).toBeInstanceOf(THREE.InstancedMesh);
+      if (
+        !(trim instanceof THREE.InstancedMesh) ||
+        !(windows instanceof THREE.InstancedMesh) ||
+        !(lanterns instanceof THREE.InstancedMesh)
+      ) {
+        throw new Error("Missing surveyed street meshes");
+      }
+      expect(trim.parent).toBe(windows.parent);
+      world.group.updateWorldMatrix(true, true);
+      const matrix = new THREE.Matrix4();
+      const parent = new THREE.Matrix4();
+      const center = new THREE.Vector3();
+      const bounds = new THREE.Box3();
+      expect(trim.parent).toBe(lanterns.parent);
+      trim.geometry.computeBoundingBox();
+      const hangers: THREE.Matrix4[] = [];
+      const color = new THREE.Color();
+      for (let index = 0; index < trim.count; index++) {
+        trim.getMatrixAt(index, matrix);
+        matrix.premultiply(trim.matrixWorld);
+        expect(matrix.determinant()).toBeGreaterThan(0);
+        trim.getColorAt(index, color);
+        if (color.getHex() === 0x42342d) hangers.push(matrix.clone().invert());
+      }
+      let doors = 0;
+      let panes = 0;
+      const axis = new THREE.Vector3();
+      const dimensions = new THREE.Vector3();
+      const local = new THREE.Matrix4();
+      for (let index = 0; index < windows.count; index++) {
+        windows.getMatrixAt(index, parent);
+        parent.premultiply(windows.matrixWorld);
+        dimensions.setFromMatrixScale(parent);
+        center.setFromMatrixPosition(parent);
+        if (dimensions.z > 0.1 || dimensions.x < 0.7 || dimensions.y < 0.9) continue;
+        const door = center.y - dimensions.y / 2 < 0.5 && dimensions.y >= 2;
+        const window = center.y - dimensions.y / 2 > 2 && dimensions.y <= 1.6;
+        if (!door && !window) continue;
+        const inverse = parent.clone().invert();
+        let left = false;
+        let right = false;
+        for (let i = 0; i < trim.count && !(left && right); i++) {
+          trim.getMatrixAt(i, matrix);
+          matrix.premultiply(trim.matrixWorld);
+          local.multiplyMatrices(inverse, matrix);
+          axis.setFromMatrixPosition(local);
+          if (Math.abs(axis.y) > 0.05 || Math.abs(axis.z) > 1) continue;
+          if (Math.abs(local.elements[5]!) < 0.8) continue;
+          if (Math.abs(axis.x + 0.5) < 0.07) left = true;
+          if (Math.abs(axis.x - 0.5) < 0.07) right = true;
+        }
+        expect(left && right).toBe(true);
+        if (door) doors++;
+        if (window) panes++;
+      }
+      expect(doors).toBeGreaterThanOrEqual(15);
+      expect(panes).toBeGreaterThan(100);
+      expect(lanterns.count).toBeGreaterThan(0);
+      expect(hangers).toHaveLength(lanterns.count);
+      lanterns.geometry.computeBoundingBox();
+      for (let index = 0; index < lanterns.count; index++) {
+        lanterns.getMatrixAt(index, parent);
+        parent.premultiply(lanterns.matrixWorld);
+        bounds.copy(lanterns.geometry.boundingBox!).applyMatrix4(parent);
+        bounds.getCenter(center).setY(bounds.max.y);
+        const matches = hangers.filter((inverse) =>
+          trim.geometry.boundingBox!.containsPoint(center.clone().applyMatrix4(inverse)),
+        );
+        expect(matches).toHaveLength(1);
+      }
+    } finally {
+      world.dispose();
+    }
+  });
+
+  it("lights only the glass inside fitted upper window frames at night", () => {
+    const world = buildWorldMeshes(
+      HOME_NEIGHBORHOOD,
+      (color, roughness = 1, metalness = 0) =>
+        new THREE.MeshStandardMaterial({ color, roughness, metalness }),
+    );
+    try {
+      const panels = world.group.getObjectByName("focal-streetscape:details");
+      const windows = world.group.getObjectByName("night-building-windows");
+      if (!(panels instanceof THREE.InstancedMesh) || !(windows instanceof THREE.InstancedMesh)) {
+        throw new Error("Missing facade panels or night windows");
+      }
+      world.setAtmospherePresentation("dry", true);
+      expect(windows.parent?.visible).toBe(true);
+      expect(visibleInScene(world.group, windows)).toBe(true);
+      world.group.updateWorldMatrix(true, true);
+      const pane = new THREE.Matrix4();
+      const panel = new THREE.Matrix4();
+      const size = new THREE.Vector3();
+      const fitted = new Set<number>();
+      windows.geometry.computeBoundingBox();
+      const paneBounds = windows.geometry.boundingBox!;
+      const box = paneBounds.getSize(new THREE.Vector3());
+      panels.geometry.computeBoundingBox();
+      const frameBounds = panels.geometry.boundingBox!;
+      const frames = Array.from({ length: panels.count }, (_, index) => {
+        panels.getMatrixAt(index, panel);
+        const { x: width, y: height, z: depth } = size.setFromMatrixScale(panel);
+        const upperWindow =
+          depth <= 0.1 &&
+          width >= 0.7 &&
+          height >= 0.9 &&
+          height <= 1.6 &&
+          panel.elements[13]! - height / 2 > 2;
+        panel.premultiply(panels.matrixWorld);
+        return {
+          index,
+          center: new THREE.Vector3().setFromMatrixPosition(panel),
+          inverse: upperWindow ? panel.clone().invert() : null,
+        };
+      });
+      const local = new THREE.Matrix4();
+      const projected = new THREE.Box3();
+      const center = new THREE.Vector3();
+      for (let i = 0; i < windows.count; i++) {
+        windows.getMatrixAt(i, pane);
+        pane.premultiply(windows.matrixWorld);
+        size.setFromMatrixScale(pane).multiply(box);
+        center.setFromMatrixPosition(pane);
+        let match = -1;
+        for (const frame of frames) {
+          if (!frame.inverse) {
+            if (center.distanceToSquared(frame.center) <= 1e-8)
+              throw new Error("Night glass centered on a non-window panel");
+            continue;
+          }
+          local.multiplyMatrices(frame.inverse, pane);
+          projected.copy(paneBounds).applyMatrix4(local);
+          if (!frameBounds.intersectsBox(projected)) continue;
+          expect(match).toBe(-1);
+          match = frame.index;
+          expect(center.distanceTo(frame.center)).toBeLessThanOrEqual(1e-4);
+          expect(center.y).toBeGreaterThan(3);
+          expect(size.distanceTo(box)).toBeGreaterThan(1e-5);
+          const extents = new THREE.Vector3().setFromMatrixScale(local).multiply(box);
+          expect(Math.abs(local.elements[2]!)).toBeLessThan(1e-4);
+          expect(extents.x).toBeGreaterThan(0);
+          expect(extents.y).toBeGreaterThan(0);
+          expect(extents.x).toBeLessThan(1);
+          expect(extents.y).toBeLessThan(1);
+          expect(extents.z).toBeGreaterThan(1);
+          expect(extents.z).toBeLessThan(1.5);
+          const { elements } = local;
+          const edgeX = new THREE.Vector2(elements[0], elements[1]).multiplyScalar(box.x);
+          const edgeY = new THREE.Vector2(elements[4], elements[5]).multiplyScalar(box.y);
+          expect(Math.abs(edgeX.cross(edgeY))).toBeGreaterThan(1e-6);
+          for (const axis of ["x", "y"] as const) {
+            expect(projected.min[axis]).toBeGreaterThan(frameBounds.min[axis]);
+            expect(projected.max[axis]).toBeLessThan(frameBounds.max[axis]);
+          }
+        }
+        if (match < 0) {
+          expect(size.distanceTo(box)).toBeLessThan(1e-5);
+          continue;
+        }
+        expect(fitted.has(match)).toBe(false);
+        fitted.add(match);
+      }
+      expect(fitted.size).toBeGreaterThan(0);
+      expect(fitted.size).toBeLessThan(163);
+      world.setAtmospherePresentation("wet", false);
+      expect(windows.parent?.visible).toBe(false);
+      world.setAtmospherePresentation("wet", true);
+      expect(windows.parent?.visible).toBe(true);
+      expect(visibleInScene(world.group, windows)).toBe(true);
+      for (const weather of ["wet", "dry"] as const) {
+        world.setAtmospherePresentation(weather, false);
+        expect(windows.parent?.visible).toBe(false);
+      }
+    } finally {
+      world.dispose();
+    }
+  });
+
+  it("illuminates each lantern row with non-pickable additive spill quads at night and adds zero PointLights", () => {
+    const world = buildWorldMeshes(
+      HOME_NEIGHBORHOOD,
+      (color) => new THREE.MeshStandardMaterial({ color }),
+    );
+    let disposedCount = 0;
+    try {
+      const pointLights: THREE.PointLight[] = [];
+      const spills: THREE.Mesh[] = [];
+      world.group.traverse((object) => {
+        if (object instanceof THREE.PointLight) pointLights.push(object);
+        if (object instanceof THREE.Mesh && object.name === "focal-streetscape:lantern-spill") {
+          spills.push(object);
+        }
+      });
+      expect(pointLights).toHaveLength(0);
+      expect(spills).toHaveLength(2);
+      expect(spills.every((spill) => spill.visible === false)).toBe(true);
+      const lanterns = world.group.getObjectByName("focal-streetscape:lanterns");
+      if (!(lanterns instanceof THREE.InstancedMesh)) throw new Error("Missing lantern rows");
+      world.group.updateWorldMatrix(true, true);
+      lanterns.geometry.computeBoundingBox();
+      const matrix = new THREE.Matrix4();
+      const centers = Array.from({ length: lanterns.count }, (_, i) => {
+        lanterns.getMatrixAt(i, matrix);
+        return lanterns.geometry
+          .boundingBox!.getCenter(new THREE.Vector3())
+          .applyMatrix4(matrix)
+          .applyMatrix4(lanterns.matrixWorld);
+      });
+      const rows = spills.map(() => [] as THREE.Vector3[]);
+      const positions = spills.map((spill) => spill.getWorldPosition(new THREE.Vector3()));
+      for (const center of centers) {
+        const d0 = Math.hypot(center.x - positions[0]!.x, center.z - positions[0]!.z);
+        const d1 = Math.hypot(center.x - positions[1]!.x, center.z - positions[1]!.z);
+        rows[d0 < d1 ? 0 : 1]!.push(center);
+      }
+      expect(rows.map((row) => row.length).sort()).toEqual([4, 6]);
+      const seenMaterials = new Set<THREE.Material>();
+      for (const [i, spill] of spills.entries()) {
+        const row = rows[i]!;
+        const midpoint = row
+          .reduce((sum, point) => sum.add(point), new THREE.Vector3())
+          .divideScalar(row.length);
+        expect(Math.hypot(midpoint.x - positions[i]!.x, midpoint.z - positions[i]!.z)).toBeLessThan(
+          1e-4,
+        );
+        const spillBounds = new THREE.Box3().setFromObject(spill);
+        for (const point of row) {
+          expect(point.x).toBeGreaterThanOrEqual(spillBounds.min.x);
+          expect(point.x).toBeLessThanOrEqual(spillBounds.max.x);
+          expect(point.z).toBeGreaterThanOrEqual(spillBounds.min.z);
+          expect(point.z).toBeLessThanOrEqual(spillBounds.max.z);
+        }
+        expect(spill.castShadow).toBe(false);
+        expect(spill.receiveShadow).toBe(false);
+        expect(spill.userData["nonPickable"]).toBe(true);
+        const hits: THREE.Intersection[] = [];
+        spill.raycast(
+          new THREE.Raycaster(
+            new THREE.Vector3(positions[i]!.x, 5, positions[i]!.z),
+            new THREE.Vector3(0, -1, 0),
+          ),
+          hits,
+        );
+        expect(hits).toHaveLength(0);
+        const mat = spill.material as THREE.MeshBasicMaterial;
+        expect(mat).toBeInstanceOf(THREE.MeshBasicMaterial);
+        expect(mat.blending).toBe(THREE.AdditiveBlending);
+        expect(mat.depthWrite).toBe(false);
+        expect(mat.transparent).toBe(true);
+        expect(mat.opacity).toBe(0);
+        const origGeoDispose = spill.geometry.dispose.bind(spill.geometry);
+        spill.geometry.dispose = () => {
+          disposedCount += 1;
+          origGeoDispose();
+        };
+        if (!seenMaterials.has(mat)) {
+          seenMaterials.add(mat);
+          const origMatDispose = mat.dispose.bind(mat);
+          mat.dispose = () => {
+            disposedCount += 1;
+            origMatDispose();
+          };
+        }
+      }
+      for (const weather of ["dry", "wet"] as const) {
+        for (const night of [true, false]) {
+          world.setAtmospherePresentation(weather, night);
+          for (const spill of spills) {
+            const mat = spill.material as THREE.MeshBasicMaterial;
+            if (night) {
+              expect(visibleInScene(world.group, spill)).toBe(true);
+              expect(mat.opacity).toBeGreaterThan(0);
+            } else {
+              expect(spill.visible).toBe(false);
+              expect(mat.opacity).toBe(0);
+            }
+          }
+        }
+      }
+      expect(spills.every((spill) => spill.visible === false)).toBe(true);
+    } finally {
+      world.dispose();
+    }
+    expect(disposedCount).toBe(3);
+  });
+});

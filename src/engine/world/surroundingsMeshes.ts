@@ -68,7 +68,9 @@ function treeParts(tree: PlannedTree, trunk: Part[], broad: Part[], round: Part[
   const h = tree.height;
   const w = h * 0.3 + 0.5;
   const yaw = (tree.localId.length * 0.37) % (Math.PI * 2);
-  trunk.push({ matrix: compose(x, h * 0.25, z, 0.32, h * 0.5, 0.32), color: 0x5e4632 });
+  const palmCrownCenter = h * 0.86;
+  const trunkHeight = tree.archetype === "palm" ? palmCrownCenter : h * 0.5;
+  trunk.push({ matrix: compose(x, trunkHeight / 2, z, 0.32, trunkHeight, 0.32), color: 0x5e4632 });
   const green = pick(GREENS, tree.localId);
   switch (tree.archetype) {
     case "broadleaf":
@@ -88,7 +90,10 @@ function treeParts(tree: PlannedTree, trunk: Part[], broad: Part[], round: Part[
       });
       break;
     case "palm":
-      cone.push({ matrix: compose(x, h * 0.86, z, w * 0.9, w * 0.35, w * 0.9, yaw), color: green });
+      cone.push({
+        matrix: compose(x, palmCrownCenter, z, w * 0.9, w * 0.35, w * 0.9, yaw),
+        color: green,
+      });
       break;
     case "conifer":
       cone.push({

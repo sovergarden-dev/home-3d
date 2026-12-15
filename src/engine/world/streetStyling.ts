@@ -10,7 +10,8 @@ import {
   partitionConvexDomain,
   type PlanarCut,
   pointInPolygon,
-  polygonHasUncoveredOverlap,
+  pointInPolygonXZ,
+  createConvexIntersectionAreaSampler,
   polygonsHaveAreaOverlap,
   polygonsOf,
   renderedBuildingElementTopElevation,
@@ -107,6 +108,7 @@ const SIDEWALK_WIDTH_TIERS: Partial<Record<RoadClass, readonly number[]>> = {
 };
 
 export const WORLD_GROUND_SURFACE_Y = -0.02;
+const DEFAULT_ROAD_DECK_Y = 0.02;
 export const RAISED_ROAD_DECK_THRESHOLD_METRES = 0.12;
 
 export function isRaisedRoadDeck(elevationLayer: number, roadRenderY: number): boolean {
@@ -137,14 +139,13 @@ const LANE_MARK_JUNCTION_CLEARANCE_METRES = 3.6;
 const LANE_MARK_END_MARGIN_METRES = 2.4;
 const SAME_ELEVATION_TOLERANCE_METRES = 0.5;
 const ROAD_CLASS_SURFACE_OFFSETS = Object.values(ROAD_SURFACE_ELEVATION_OFFSET_BY_CLASS);
+const ROAD_CLASS_SURFACE_SPAN_METRES =
+  Math.max(...ROAD_CLASS_SURFACE_OFFSETS) - Math.min(...ROAD_CLASS_SURFACE_OFFSETS);
 // Tallest step between adjoining support surfaces an agent may take: one kerb between two decks
 // whose class surface offsets differ the most, plus flush-ramp and round3 slack. Anything taller
 // is a cliff with no connecting surface.
 export const MAX_SUPPORT_SURFACE_STEP_METRES =
-  SIDEWALK_RISE_METRES +
-  (Math.max(...ROAD_CLASS_SURFACE_OFFSETS) - Math.min(...ROAD_CLASS_SURFACE_OFFSETS)) +
-  SIDEWALK_RAMP_END_OFFSET_METRES +
-  0.004;
+  SIDEWALK_RISE_METRES + ROAD_CLASS_SURFACE_SPAN_METRES + SIDEWALK_RAMP_END_OFFSET_METRES + 0.004;
 export const ROAD_AGENT_LIFT_METRES = 0.004;
 export const SIDEWALK_PEDESTRIAN_HEADROOM_METRES = 2.2;
 export const ROAD_VEHICLE_CLEARANCE_METRES = LIFE_DIMENSIONS.bus.height;
@@ -509,7 +510,7 @@ export function roadDisplayElevation(road: RoadSegment): number {
       : road.structure === "bridge"
         ? Math.max(road.elevationLayer, 1)
         : road.elevationLayer;
-  return road.baseElevation ?? 0.02 + structuralLayer * 4.5;
+  return road.baseElevation ?? DEFAULT_ROAD_DECK_Y + structuralLayer * 4.5;
 }
 
 export function roadSurfaceRenderElevation(road: RoadSegment): number {
@@ -622,6 +623,8 @@ export function resolveRoadSurfaceStyle(road: RoadSegment): RoadSurfaceStyle {
   }
 }
 
+const EMPTY_GRID_RESULTS: readonly never[] = Object.freeze([]);
+
 export class SpatialGrid<T> {
   private readonly columns = new Map<number, Map<number, T[]>>();
 
@@ -646,12 +649,15 @@ export class SpatialGrid<T> {
     }
   }
 
-  queryPoint(point: Position2): readonly T[] {
+  queryXZ(x: number, z: number): readonly T[] {
     return (
-      this.columns
-        .get(Math.floor(point[0] / this.cellMetres))
-        ?.get(Math.floor(point[1] / this.cellMetres)) ?? []
+      this.columns.get(Math.floor(x / this.cellMetres))?.get(Math.floor(z / this.cellMetres)) ??
+      EMPTY_GRID_RESULTS
     );
+  }
+
+  queryPoint(point: Position2): readonly T[] {
+    return this.queryXZ(point[0], point[1]);
   }
 
   querySurfaceBounds(minX: number, minZ: number, maxX: number, maxZ: number): readonly T[] {
@@ -659,10 +665,40 @@ export class SpatialGrid<T> {
     const endX = Math.floor(maxX / this.cellMetres);
     const startZ = Math.floor(minZ / this.cellMetres);
     const endZ = Math.floor(maxZ / this.cellMetres);
-    if (startX === endX && startZ === endZ) return this.columns.get(startX)?.get(startZ) ?? [];
+    if (startX === endX && startZ === endZ)
+      return this.columns.get(startX)?.get(startZ) ?? EMPTY_GRID_RESULTS;
     return this.queryBounds(minX, minZ, maxX, maxZ);
   }
 
+  querySurfaceBoundsInto(
+    minX: number,
+    minZ: number,
+    maxX: number,
+    maxZ: number,
+    entries: T[],
+    start: number,
+  ): number {
+    const startX = Math.floor(minX / this.cellMetres);
+    const endX = Math.floor(maxX / this.cellMetres);
+    const startZ = Math.floor(minZ / this.cellMetres);
+    const endZ = Math.floor(maxZ / this.cellMetres);
+    let end = start;
+    for (let x = startX; x <= endX; x++) {
+      const column = this.columns.get(x);
+      if (!column) continue;
+      for (let z = startZ; z <= endZ; z++) {
+        const bucket = column.get(z);
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const item = bucket[i]!;
+          let previous = start;
+          while (previous < end && entries[previous] !== item) previous++;
+          if (previous === end) entries[end++] = item;
+        }
+      }
+    }
+    return end;
+  }
   queryBounds(minX: number, minZ: number, maxX: number, maxZ: number): T[] {
     const startX = Math.floor(minX / this.cellMetres),
       endX = Math.floor(maxX / this.cellMetres);
@@ -707,24 +743,6 @@ interface IndexedSegment {
 interface IndexedJunction {
   point: Position2;
   y: number;
-}
-
-function distanceSqToSegment(
-  px: number,
-  pz: number,
-  ax: number,
-  az: number,
-  bx: number,
-  bz: number,
-): number {
-  const dx = bx - ax;
-  const dz = bz - az;
-  const lengthSq = dx * dx + dz * dz;
-  const t =
-    lengthSq === 0 ? 0 : Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / lengthSq));
-  const rx = px - (ax + t * dx);
-  const rz = pz - (az + t * dz);
-  return rx * rx + rz * rz;
 }
 
 function closestPointOnSegment(
@@ -1390,7 +1408,7 @@ function dedupeSeamFracs(raw: readonly number[], curbFrac: number, tol: number):
     }
     const prev = out[out.length - 1];
     if (prev !== undefined && Math.abs(val - prev) <= tol) continue;
-    if (hasCurb && val > curbFrac && Math.abs(val - curbFrac) <= tol) continue;
+
     out.push(val);
   }
   if (out.length === 0 || out[0]! > 1e-6) out.unshift(0);
@@ -2481,7 +2499,7 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
                 otherFacingDot >= 0 ? other.leftSidewalkTiers : other.rightSidewalkTiers;
               if (otherFacingTiers.length > 0) {
                 const medianGap = proj.distance - half - other.halfWidth;
-                if (medianGap < candidateW * 2 && candidateW > medianGap * 0.5 - 0.04) {
+                if (medianGap < candidateW * 2) {
                   return { ok: false, blockReason: "road" };
                 }
               }
@@ -3582,6 +3600,7 @@ interface SidewalkFace {
   bounds: ReturnType<typeof surfaceBounds>;
   a: Position2;
   y: number;
+  roadRenderY: number;
   slopeX: number;
   slopeZ: number;
   minY: number;
@@ -3600,6 +3619,7 @@ function faceHeight(face: SidewalkFace, x: number, z: number): number {
 }
 
 function sidewalkFace(
+  roadRenderY: number,
   a: Position2,
   y: number,
   b: Position2,
@@ -3638,6 +3658,7 @@ function sidewalkFace(
     bounds: surfaceBounds(poly),
     a,
     y,
+    roadRenderY,
     slopeX: ((by - y) * vz - (cy - y) * uz) / det,
     slopeZ: (ux * (cy - y) - vx * (by - y)) / det,
     minY: 0,
@@ -3750,8 +3771,8 @@ function sidewalkContactFaces(cap: SidewalkEdge, edge: SidewalkEdge, dx: number,
   const ay = cap.ya + (u + du * lo) * capDy,
     by = cap.ya + (u + du * hi) * capDy;
   return [
-    ...sidewalkFace(a, ay, b, by, c, edge.ya + hi * dy),
-    ...sidewalkFace(a, ay, c, edge.ya + hi * dy, d, edge.ya + lo * dy),
+    ...sidewalkFace(cap.run.roadRenderY, a, ay, b, by, c, edge.ya + hi * dy),
+    ...sidewalkFace(cap.run.roadRenderY, a, ay, c, edge.ya + hi * dy, d, edge.ya + lo * dy),
   ];
 }
 
@@ -3798,8 +3819,8 @@ export function createRaisedSidewalkElevationIndex(
         const s = strips[j]!;
         addFaces(
           [
-            ...sidewalkFace(s.a0, s.yA0, s.a1, s.yA1, s.b1, s.yB1),
-            ...sidewalkFace(s.a0, s.yA0, s.b1, s.yB1, s.b0, s.yB0),
+            ...sidewalkFace(run.roadRenderY, s.a0, s.yA0, s.a1, s.yA1, s.b1, s.yB1),
+            ...sidewalkFace(run.roadRenderY, s.a0, s.yA0, s.b1, s.yB1, s.b0, s.yB0),
           ],
           run,
         );
@@ -3843,31 +3864,34 @@ function sampleRaisedSidewalkFace(
 ): SidewalkFace | null {
   const grid = raisedSidewalkIndexGrids.get(index);
   if (!grid) return null;
-  const pt: Position2 = [x, z];
+  const quads = grid.queryXZ(x, z);
+  let closest = Infinity;
   let best: SidewalkFace | null = null;
-  let bestY = -Infinity,
-    bestDy = Infinity;
-  for (const q of grid.queryPoint(pt)) {
-    if (!includeEstimated && q.origin === "estimated_procedural") continue;
-    if (expectedLayer !== undefined && q.elevationLayer !== expectedLayer) continue;
-    const dy = expectedRoadY === undefined ? 0 : Math.abs(q.roadRenderY - expectedRoadY);
-    if (dy > SAME_ELEVATION_TOLERANCE_METRES || dy > bestDy + ELEVATION_TIE_EPSILON_METRES)
-      continue;
-    let quadFace: SidewalkFace | null = null,
-      quadY = -Infinity;
-    for (const face of q.faces) {
-      if (!supportPointInFace(pt, face)) continue;
-      const height = faceHeight(face, x, z);
-      if (height > quadY) {
-        quadFace = face;
-        quadY = height;
+  let bestY = -Infinity;
+  // Fix the nearest deck before ranking tied faces, so the tie band cannot drift.
+  for (let pass = 0; pass < 2; pass++) {
+    for (const q of quads) {
+      if (!includeEstimated && q.origin === "estimated_procedural") continue;
+      if (expectedLayer !== undefined && q.elevationLayer !== expectedLayer) continue;
+      const dy = expectedRoadY === undefined ? 0 : Math.abs(q.roadRenderY - expectedRoadY);
+      if (dy > SAME_ELEVATION_TOLERANCE_METRES || dy > closest + ELEVATION_TIE_EPSILON_METRES)
+        continue;
+      if (pass === 0 && dy >= closest) continue;
+      for (const face of q.faces) {
+        if (!supportPointInFace(x, z, face)) continue;
+        if (pass === 0) {
+          closest = dy;
+          break;
+        }
+        const height = faceHeight(face, x, z);
+        if (height > bestY || (height === bestY && best && face.roadRenderY > best.roadRenderY)) {
+          best = face;
+          bestY = height;
+        }
       }
+      if (pass === 0 && closest === 0) break;
     }
-    if (quadFace && (dy < bestDy - ELEVATION_TIE_EPSILON_METRES || quadY > bestY)) {
-      best = quadFace;
-      bestY = quadY;
-      bestDy = dy;
-    }
+    if (closest === Infinity) return null;
   }
   return best;
 }
@@ -4039,9 +4063,14 @@ export type RoadSignalAxisResolver = (
   queryZ?: number,
 ) => 0 | 1 | 2 | 3 | null;
 
+interface SignalHullPiece {
+  vertices: Position2[];
+  covers: readonly IndexedRoadSurface[];
+}
+
 interface IndexedRoadSurface {
   signalPieces?: Position2[][];
-  uncovered?: { strips: IndexedRoadSurface[]; pieces: Position2[][] };
+  hullPieces?: SignalHullPiece[];
   roadId?: string;
   segAx?: number;
   segAz?: number;
@@ -4072,6 +4101,58 @@ export interface RoadSurfaceIndex {
 }
 
 const roadSurfaceIndexGrids = new WeakMap<RoadSurfaceIndex, SpatialGrid<IndexedRoadSurface>>();
+const signalQueryStorage = new WeakMap<
+  RoadSurfaceIndex,
+  {
+    entries: IndexedRoadSurface[];
+    used: number;
+    box: [Position2, Position2, Position2, Position2];
+    intersectionArea: ReturnType<typeof createConvexIntersectionAreaSampler>;
+  }
+>();
+const groundByIndex = new WeakMap<RoadSurfaceIndex, { elevation: number; graded: boolean }>();
+
+function groundProfile(world: WorldData) {
+  let highest = WORLD_GROUND_SURFACE_Y;
+  let lowest = Infinity;
+  let hasGrade = false;
+  for (const road of world.roads) {
+    if (
+      road.elevationLayer !== 0 ||
+      road.polylineENU.length < 2 ||
+      (road.carriagewayWidth ?? 0) <= 0
+    )
+      continue;
+    const y = roadSurfaceRenderElevation(road);
+    const widths = resolveSidewalkWidths(road);
+    const rise =
+      Math.max(widths.leftMax, widths.rightMax) > 0 ? SIDEWALK_RISE_METRES : ROAD_AGENT_LIFT_METRES;
+    highest = Math.max(highest, round3(y + rise));
+    lowest = Math.min(lowest, y + ROAD_AGENT_LIFT_METRES);
+    if (road.baseElevation !== undefined || resolveRoadStructure(road) !== "surface")
+      hasGrade = true;
+  }
+  // In a flat scene the ground plane is procedural. Its visual offset must not turn a kerb into an impassable step.
+  const elevation = hasGrade
+    ? WORLD_GROUND_SURFACE_Y
+    : Math.max(
+        WORLD_GROUND_SURFACE_Y,
+        round3(highest - MAX_SUPPORT_SURFACE_STEP_METRES - ROAD_AGENT_LIFT_METRES),
+      );
+  const floor = elevation + ROAD_AGENT_LIFT_METRES;
+  const graded =
+    hasGrade ||
+    Math.max(highest, floor) - Math.min(lowest, floor) > MAX_SUPPORT_SURFACE_STEP_METRES + 1e-10;
+  return { elevation, graded };
+}
+
+export function groundSurfaceElevation(index: RoadSurfaceIndex | null): number {
+  return (index && groundByIndex.get(index)?.elevation) ?? WORLD_GROUND_SURFACE_Y;
+}
+
+export function hasGroundLayerGrades(index: RoadSurfaceIndex | null): boolean {
+  return index !== null && groundByIndex.get(index)?.graded === true;
+}
 
 function insertPolylineStripSurface(
   grid: SpatialGrid<IndexedRoadSurface>,
@@ -4103,7 +4184,9 @@ function insertPolylineStripSurface(
       const bounds = surfaceBounds(poly);
       grid.insert(bounds.minX - 0.01, bounds.minZ - 0.01, bounds.maxX + 0.01, bounds.maxZ + 0.01, {
         roadId,
-        ...(isCarriageway ? { signalPieces: convexSurfacePieces(poly) } : {}),
+        ...(isCarriageway
+          ? { signalPieces: convexSurfacePieces(poly).map(cleanConvexPolygon) }
+          : {}),
         segAx: segA[0],
         segAz: segA[1],
         segBx: segB[0],
@@ -4123,6 +4206,8 @@ function insertPolylineStripSurface(
 
 export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
   const grid = new SpatialGrid<IndexedRoadSurface>(SIDEWALK_STEP_METRES);
+  let surfaceCapacity = 0;
+  let maxSignalVertices = 4;
   for (const road of world.roads) {
     const pts = dedupeConsecutivePolylinePoints(road.polylineENU);
     if (pts.length < 2 || !road.carriagewayWidth || road.carriagewayWidth <= 0) {
@@ -4132,6 +4217,7 @@ export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
     const renderY = roadSurfaceRenderElevation(road);
     const left = offsetPolyline(pts, half);
     const right = offsetPolyline(pts, -half);
+    surfaceCapacity += 2 * (pts.length - 1);
     insertPolylineStripSurface(
       grid,
       road.localId,
@@ -4145,6 +4231,7 @@ export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
     );
   }
   for (const piece of getCachedStructureSidewalks(world)) {
+    surfaceCapacity++;
     grid.insert(
       piece.bounds.minX - 0.01,
       piece.bounds.minZ - 0.01,
@@ -4204,12 +4291,30 @@ export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
           entry.elevationLayer === hull.dominantRoad.elevationLayer &&
           boundsOverlap2d(entry.bounds, hull.bounds),
       );
-    let pieces = convexSurfacePieces(hull.polygon);
+    let pieces: SignalHullPiece[] = convexSurfacePieces(hull.polygon).map((vertices) => ({
+      vertices: cleanConvexPolygon(vertices),
+      covers: [],
+    }));
     for (const strip of strips) {
-      for (const clipper of strip.signalPieces!)
-        pieces = pieces.flatMap((piece) => subtractConvexPolygon(piece, clipper));
+      for (const clipper of strip.signalPieces!) {
+        const next: SignalHullPiece[] = [];
+        for (const part of pieces) {
+          const outside = subtractConvexPolygon(part.vertices, clipper, (vertices) => {
+            // A different deck can fall outside the query's elevation band while the hull qualifies.
+            if (strip.roadRenderY !== hull.renderY) {
+              next.push({ vertices, covers: [...part.covers, strip] });
+            }
+          });
+          for (const vertices of outside) next.push({ vertices, covers: part.covers });
+        }
+        pieces = next;
+      }
       if (!pieces.length) break;
     }
+    for (const part of pieces) {
+      maxSignalVertices = Math.max(maxSignalVertices, part.vertices.length);
+    }
+    surfaceCapacity++;
     grid.insert(
       hull.bounds.minX - 0.01,
       hull.bounds.minZ - 0.01,
@@ -4217,7 +4322,7 @@ export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
       hull.bounds.maxZ + 0.01,
       {
         hullEndpoints,
-        uncovered: { strips, pieces },
+        hullPieces: pieces,
         poly: hull.polygon,
         bounds: hull.bounds,
         elevationLayer: hull.dominantRoad.elevationLayer,
@@ -4229,7 +4334,19 @@ export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
     );
   }
   const index: RoadSurfaceIndex = Object.freeze({});
+  groundByIndex.set(index, groundProfile(world));
   roadSurfaceIndexGrids.set(index, grid);
+  signalQueryStorage.set(index, {
+    entries: new Array<IndexedRoadSurface>(surfaceCapacity),
+    used: 0,
+    box: [
+      [0, 0],
+      [0, 0],
+      [0, 0],
+      [0, 0],
+    ],
+    intersectionArea: createConvexIntersectionAreaSampler(4, maxSignalVertices),
+  });
   return index;
 }
 
@@ -4251,10 +4368,19 @@ function roadSurfaceEntryMatchesMeta(
   ) {
     return false;
   }
-  if (expectedLayer !== undefined && entry.elevationLayer !== expectedLayer) return false;
+  return matchesRoadDeck(entry.roadRenderY, entry.elevationLayer, expectedRoadY, expectedLayer);
+}
+
+export function matchesRoadDeck(
+  roadY: number,
+  layer: number,
+  expectedRoadY: number | undefined,
+  expectedLayer: number | undefined,
+): boolean {
+  if (expectedLayer !== undefined && layer !== expectedLayer) return false;
   if (
     expectedRoadY !== undefined &&
-    Math.abs(entry.roadRenderY - expectedRoadY) > SAME_ELEVATION_TOLERANCE_METRES
+    Math.abs(roadY - expectedRoadY) > SAME_ELEVATION_TOLERANCE_METRES
   ) {
     return false;
   }
@@ -4263,9 +4389,7 @@ function roadSurfaceEntryMatchesMeta(
 
 const SUPPORT_POINT_BOUNDARY_METRES = 1e-11;
 
-function supportPointInFace(pt: Position2, f: SidewalkFace): boolean {
-  const x = pt[0];
-  const z = pt[1];
+function supportPointInFace(x: number, z: number, f: SidewalkFace): boolean {
   if (
     x < f.bounds.minX - EPSILON ||
     x > f.bounds.maxX + EPSILON ||
@@ -4277,30 +4401,32 @@ function supportPointInFace(pt: Position2, f: SidewalkFace): boolean {
   for (let i = 0; i < f.edges.length; i++) {
     const e = f.edges[i]!;
     const cross = e.dx * (z - e.start[1]) - e.dz * (x - e.start[0]);
-    if (Math.abs(cross) <= e.tolerance) return supportPointInPolygon(pt, f.poly, f.bounds);
+    if (Math.abs(cross) <= e.tolerance) return supportPointInPolygon(x, z, f.poly, f.bounds);
     if (cross < 0) outside = true;
   }
   return !outside;
 }
 
 function supportPointInPolygon(
-  pt: Position2,
+  x: number,
+  z: number,
   poly: PolygonGeometry,
   bounds: ReturnType<typeof surfaceBounds>,
 ): boolean {
   if (
-    pt[0] < bounds.minX - EPSILON ||
-    pt[0] > bounds.maxX + EPSILON ||
-    pt[1] < bounds.minZ - EPSILON ||
-    pt[1] > bounds.maxZ + EPSILON
+    x < bounds.minX - EPSILON ||
+    x > bounds.maxX + EPSILON ||
+    z < bounds.minZ - EPSILON ||
+    z > bounds.maxZ + EPSILON
   )
     return false;
-  return pointInPolygon(pt, poly, SUPPORT_POINT_BOUNDARY_METRES);
+  return pointInPolygonXZ(x, z, poly, SUPPORT_POINT_BOUNDARY_METRES);
 }
 
 function roadSurfaceMatchesEntry(
   entry: IndexedRoadSurface,
-  pt: Position2,
+  x: number,
+  z: number,
   expectedRoadY: number | undefined,
   expectedLayer: number | undefined,
   surfaceMode: RoadSurfaceFilterMode,
@@ -4317,7 +4443,7 @@ function roadSurfaceMatchesEntry(
   ) {
     return false;
   }
-  return supportPointInPolygon(pt, entry.poly, entry.bounds);
+  return supportPointInPolygon(x, z, entry.poly, entry.bounds);
 }
 
 function accumulateCarriagewayMask(
@@ -4331,7 +4457,8 @@ function accumulateCarriagewayMask(
     if (entry.hullEndpoints.length === 0) {
       return mask | (entry.carriagewayAxis === 0 ? 4 : entry.carriagewayAxis);
     }
-    for (const ep of entry.hullEndpoints) {
+    for (let i = 0; i < entry.hullEndpoints.length; i++) {
+      const ep = entry.hullEndpoints[i]!;
       const resolved = resolveRoadAxis(ep.roadId, ep.ax, ep.az, ep.bx, ep.bz, queryX, queryZ);
       if (resolved === 0) continue;
       const axis = resolved ?? ep.axis;
@@ -4367,11 +4494,11 @@ export function sampleRoadCarriagewayAxes(
 ): number {
   const grid = roadSurfaceIndexGrids.get(index);
   if (!grid) return 0;
-  const pt: Position2 = [x, z];
   let stripMask = 0;
   let hullMask = 0;
-  for (const entry of grid.queryPoint(pt)) {
-    if (!roadSurfaceMatchesEntry(entry, pt, expectedRoadY, expectedLayer, "carriageway")) continue;
+  for (const entry of grid.queryXZ(x, z)) {
+    if (!roadSurfaceMatchesEntry(entry, x, z, expectedRoadY, expectedLayer, "carriageway"))
+      continue;
     if (entry.roadId !== undefined) {
       stripMask = accumulateCarriagewayMask(stripMask, entry, resolveRoadAxis, x, z);
     } else {
@@ -4379,6 +4506,19 @@ export function sampleRoadCarriagewayAxes(
     }
   }
   return stripMask !== 0 ? stripMask : hullMask;
+}
+
+function signalPieceBoundary(
+  piece: Position2[] | SignalHullPiece,
+  expectedRoadY: number | undefined,
+  expectedLayer: number | undefined,
+): Position2[] | null {
+  if (Array.isArray(piece)) return piece;
+  for (let i = 0; i < piece.covers.length; i++) {
+    if (roadSurfaceEntryMatchesMeta(piece.covers[i]!, expectedRoadY, expectedLayer, "carriageway"))
+      return null;
+  }
+  return piece.vertices;
 }
 
 export function sampleRoadCarriagewayAxesForBox(
@@ -4405,76 +4545,58 @@ export function sampleRoadCarriagewayAxesForBox(
   if (!grid) return 0;
   const radiusX = Math.abs(fx) + Math.abs(sx),
     radiusZ = Math.abs(fz) + Math.abs(sz);
-  const boxBounds = {
-    minX: cx - radiusX,
-    minZ: cz - radiusZ,
-    maxX: cx + radiusX,
-    maxZ: cz + radiusZ,
-  };
+  const minX = cx - radiusX;
+  const minZ = cz - radiusZ;
+  const maxX = cx + radiusX;
+  const maxZ = cz + radiusZ;
+  const storage = signalQueryStorage.get(index)!;
+  const start = storage.used;
+  const end = grid.querySurfaceBoundsInto(minX, minZ, maxX, maxZ, storage.entries, start);
+  storage.used = end;
   let mask = 0;
-  let box: Position2[] | undefined;
-  const touches = (pieces: Position2[][]): boolean => {
-    let area = 0;
-    for (const piece of pieces) {
-      box ??= [
-        [cx + fx - sx, cz + fz - sz],
-        [cx + fx + sx, cz + fz + sz],
-        [cx - fx + sx, cz - fz + sz],
-        [cx - fx - sx, cz - fz - sz],
-      ];
-      area += convexIntersectionArea(box, piece);
-      if (area > 1e-4) return true;
-    }
-    return false;
-  };
-  const entries = grid.querySurfaceBounds(
-    boxBounds.minX,
-    boxBounds.minZ,
-    boxBounds.maxX,
-    boxBounds.maxZ,
-  );
-  for (const entry of entries) {
-    if (
-      !entry.signalPieces ||
-      !boundsOverlap2d(boxBounds, entry.bounds) ||
-      !roadSurfaceEntryMatchesMeta(entry, expectedRoadY, expectedLayer, "carriageway")
-    )
-      continue;
-    const next = accumulateCarriagewayMask(mask, entry, resolveRoadAxis, cx, cz);
-    if (next !== mask && touches(entry.signalPieces)) mask = next;
-  }
-  for (const hull of entries) {
-    if (
-      !hull.uncovered ||
-      !boundsOverlap2d(boxBounds, hull.bounds) ||
-      !roadSurfaceEntryMatchesMeta(hull, expectedRoadY, expectedLayer, "carriageway")
-    )
-      continue;
-    const next = accumulateCarriagewayMask(mask, hull, resolveRoadAxis, cx, cz);
-    if (next === mask) continue;
-    const { strips, pieces } = hull.uncovered;
-    if (
-      strips.every((strip) =>
-        roadSurfaceEntryMatchesMeta(strip, expectedRoadY, expectedLayer, "carriageway"),
-      )
-    ) {
-      if (touches(pieces)) mask = next;
-    } else {
-      const covers = strips
-        .filter((strip) =>
-          roadSurfaceEntryMatchesMeta(strip, expectedRoadY, expectedLayer, "carriageway"),
+  try {
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = start; i < end; i++) {
+        const entry = storage.entries[i]!;
+        const pieces = pass === 0 ? entry.signalPieces : entry.hullPieces;
+        const bounds = entry.bounds;
+        if (
+          !pieces ||
+          bounds.maxX < minX ||
+          bounds.minX > maxX ||
+          bounds.maxZ < minZ ||
+          bounds.minZ > maxZ ||
+          !roadSurfaceEntryMatchesMeta(entry, expectedRoadY, expectedLayer, "carriageway")
         )
-        .map((strip) => strip.poly);
-      const polygon = makeClosedQuad(
-        [cx + fx - sx, cz + fz - sz],
-        [cx + fx + sx, cz + fz + sz],
-        [cx - fx + sx, cz - fz + sz],
-        [cx - fx - sx, cz - fz - sz],
-      );
-      if (polygonHasUncoveredOverlap(polygon, hull.poly, covers)) mask = next;
+          continue;
+        const next = accumulateCarriagewayMask(mask, entry, resolveRoadAxis, cx, cz);
+        if (next === mask) continue;
+        // Nested resolver calls finish before the shared box and clipping buffers become live.
+        const box = storage.box;
+        box[0][0] = cx + fx - sx;
+        box[0][1] = cz + fz - sz;
+        box[1][0] = cx + fx + sx;
+        box[1][1] = cz + fz + sz;
+        box[2][0] = cx - fx + sx;
+        box[2][1] = cz - fz + sz;
+        box[3][0] = cx - fx - sx;
+        box[3][1] = cz - fz - sz;
+        let area = 0;
+        for (let j = 0; j < pieces.length; j++) {
+          const boundary = signalPieceBoundary(pieces[j]!, expectedRoadY, expectedLayer);
+          if (!boundary) continue;
+          area += storage.intersectionArea(box, boundary);
+          if (area > 1e-4) {
+            mask = next;
+            break;
+          }
+        }
+      }
     }
+    return mask;
+  } finally {
+    storage.used = start;
   }
-  return mask;
 }
 
 function sampleRoadSurfaceByFilter(
@@ -4485,40 +4607,42 @@ function sampleRoadSurfaceByFilter(
   expectedLayer: number | undefined,
   surfaceMode: RoadSurfaceFilterMode,
   includeEstimatedSidewalks = true,
-): number | null {
+): IndexedRoadSurface | null {
   const grid = roadSurfaceIndexGrids.get(index);
   if (!grid) return null;
-  const pt: Position2 = [x, z];
-  let bestY: number | null = null;
-  let bestDy = Infinity;
-  for (const entry of grid.queryPoint(pt)) {
-    if (
-      !roadSurfaceMatchesEntry(
-        entry,
-        pt,
-        expectedRoadY,
-        expectedLayer,
-        surfaceMode,
-        includeEstimatedSidewalks,
-      )
-    ) {
-      continue;
-    }
-    if (expectedRoadY !== undefined) {
-      const dy = Math.abs(entry.roadRenderY - expectedRoadY);
+  const entries = grid.queryXZ(x, z);
+  let best: IndexedRoadSurface | null = null;
+  let closest = Infinity;
+  for (let pass = 0; pass < 2; pass++) {
+    for (const entry of entries) {
+      const dy = expectedRoadY === undefined ? 0 : Math.abs(entry.roadRenderY - expectedRoadY);
+      if (pass === 0 ? dy >= closest : dy > closest + ELEVATION_TIE_EPSILON_METRES) continue;
       if (
-        bestY === null ||
-        dy < bestDy - ELEVATION_TIE_EPSILON_METRES ||
-        (Math.abs(dy - bestDy) <= ELEVATION_TIE_EPSILON_METRES && entry.renderY > bestY)
+        !roadSurfaceMatchesEntry(
+          entry,
+          x,
+          z,
+          expectedRoadY,
+          expectedLayer,
+          surfaceMode,
+          includeEstimatedSidewalks,
+        )
+      )
+        continue;
+      if (pass === 0) {
+        closest = dy;
+        if (dy === 0) break;
+      } else if (
+        best === null ||
+        entry.renderY > best.renderY ||
+        (entry.renderY === best.renderY && entry.isCarriageway && !best.isCarriageway)
       ) {
-        bestDy = dy;
-        bestY = entry.renderY;
+        best = entry;
       }
-    } else if (bestY === null || entry.renderY > bestY) {
-      bestY = entry.renderY;
     }
+    if (closest === Infinity) return null;
   }
-  return bestY;
+  return best;
 }
 
 export function sampleRoadSurfaceElevation(
@@ -4530,14 +4654,16 @@ export function sampleRoadSurfaceElevation(
   carriagewayOnly = false,
   includeEstimatedSidewalks = true,
 ): number | null {
-  return sampleRoadSurfaceByFilter(
-    index,
-    x,
-    z,
-    expectedRoadY,
-    expectedLayer,
-    carriagewayOnly ? "carriageway" : "any",
-    includeEstimatedSidewalks,
+  return (
+    sampleRoadSurfaceByFilter(
+      index,
+      x,
+      z,
+      expectedRoadY,
+      expectedLayer,
+      carriagewayOnly ? "carriageway" : "any",
+      includeEstimatedSidewalks,
+    )?.renderY ?? null
   );
 }
 
@@ -4549,14 +4675,16 @@ export function sampleBridgeSidewalkElevation(
   expectedLayer?: number,
   includeEstimatedSidewalks = true,
 ): number | null {
-  return sampleRoadSurfaceByFilter(
-    index,
-    x,
-    z,
-    expectedRoadY,
-    expectedLayer,
-    "bridgeSidewalk",
-    includeEstimatedSidewalks,
+  return (
+    sampleRoadSurfaceByFilter(
+      index,
+      x,
+      z,
+      expectedRoadY,
+      expectedLayer,
+      "bridgeSidewalk",
+      includeEstimatedSidewalks,
+    )?.renderY ?? null
   );
 }
 
@@ -4570,6 +4698,52 @@ export interface WalkerSupportSurface {
   slopeZ: number;
 }
 
+export interface WalkerSupportElevationOut {
+  deckY: number;
+  agentY: number;
+}
+
+export function sampleWalkerSupportElevation(
+  sidewalkIndex: RaisedSidewalkElevationIndex | null,
+  roadSurfaceIndex: RoadSurfaceIndex | null,
+  x: number,
+  z: number,
+  expectedRoadY: number,
+  expectedLayer: number,
+  includeEstimatedSidewalks: boolean,
+  out: WalkerSupportElevationOut,
+): boolean {
+  const face = sidewalkIndex
+    ? sampleRaisedSidewalkFace(
+        sidewalkIndex,
+        x,
+        z,
+        expectedRoadY,
+        expectedLayer,
+        includeEstimatedSidewalks,
+      )
+    : null;
+  if (face) {
+    out.deckY = face.roadRenderY;
+    out.agentY = faceHeight(face, x, z);
+    return true;
+  }
+  if (!roadSurfaceIndex) return false;
+  const entry = sampleRoadSurfaceByFilter(
+    roadSurfaceIndex,
+    x,
+    z,
+    expectedRoadY,
+    expectedLayer,
+    "any",
+    includeEstimatedSidewalks,
+  );
+  if (!entry) return false;
+  out.deckY = entry.roadRenderY;
+  out.agentY = entry.renderY + ROAD_AGENT_LIFT_METRES;
+  return true;
+}
+
 // Single source of truth for the surface a walker stands on: runtime placement and elevated
 // support validation both resolve through it, so validation cannot accept a seam runtime snaps across.
 export function sampleWalkerSupportSurface(
@@ -4580,6 +4754,7 @@ export function sampleWalkerSupportSurface(
   expectedRoadY: number,
   expectedLayer: number,
   includeEstimatedSidewalks = true,
+  out?: WalkerSupportSurface,
 ): WalkerSupportSurface | null {
   const face = sidewalkIndex
     ? sampleRaisedSidewalkFace(
@@ -4593,9 +4768,18 @@ export function sampleWalkerSupportSurface(
     : null;
   if (face) {
     const y = faceHeight(face, x, z);
+    if (out) {
+      out.kind = "sidewalk";
+      out.deckY = face.roadRenderY;
+      out.surfaceY = y;
+      out.agentY = y;
+      out.slopeX = face.slopeX;
+      out.slopeZ = face.slopeZ;
+      return out;
+    }
     return {
       kind: "sidewalk",
-      deckY: y - SIDEWALK_RISE_METRES,
+      deckY: face.roadRenderY,
       surfaceY: y,
       agentY: y,
       slopeX: face.slopeX,
@@ -4603,62 +4787,35 @@ export function sampleWalkerSupportSurface(
     };
   }
   if (!roadSurfaceIndex) return null;
-  const carriagewayY = sampleRoadSurfaceElevation(
+  const entry = sampleRoadSurfaceByFilter(
     roadSurfaceIndex,
     x,
     z,
     expectedRoadY,
     expectedLayer,
-    true,
-  );
-  const bridgeSidewalkY = sampleBridgeSidewalkElevation(
-    roadSurfaceIndex,
-    x,
-    z,
-    expectedRoadY,
-    expectedLayer,
+    "any",
     includeEstimatedSidewalks,
   );
-  if (bridgeSidewalkY !== null) {
-    const bridgeDeckY = bridgeSidewalkY - BRIDGE_SIDEWALK_RISE_METRES;
-    if (carriagewayY !== null) {
-      const bridgeDy = Math.abs(bridgeDeckY - expectedRoadY);
-      const carriagewayDy = Math.abs(carriagewayY - expectedRoadY);
-      const bridgeWins =
-        bridgeDy < carriagewayDy - ELEVATION_TIE_EPSILON_METRES ||
-        (Math.abs(bridgeDy - carriagewayDy) <= ELEVATION_TIE_EPSILON_METRES &&
-          bridgeSidewalkY > carriagewayY);
-      if (!bridgeWins) {
-        return {
-          kind: "carriageway",
-          deckY: carriagewayY,
-          surfaceY: carriagewayY,
-          agentY: carriagewayY + ROAD_AGENT_LIFT_METRES,
-          slopeX: 0,
-          slopeZ: 0,
-        };
-      }
-    }
-    return {
-      kind: "bridgeSidewalk",
-      deckY: bridgeDeckY,
-      surfaceY: bridgeSidewalkY,
-      agentY: bridgeSidewalkY + ROAD_AGENT_LIFT_METRES,
-      slopeX: 0,
-      slopeZ: 0,
-    };
+  if (!entry) return null;
+  const kind = entry.isCarriageway ? "carriageway" : "bridgeSidewalk";
+  const agentY = entry.renderY + ROAD_AGENT_LIFT_METRES;
+  if (out) {
+    out.kind = kind;
+    out.deckY = entry.roadRenderY;
+    out.surfaceY = entry.renderY;
+    out.agentY = agentY;
+    out.slopeX = 0;
+    out.slopeZ = 0;
+    return out;
   }
-  if (carriagewayY !== null) {
-    return {
-      kind: "carriageway",
-      deckY: carriagewayY,
-      surfaceY: carriagewayY,
-      agentY: carriagewayY + ROAD_AGENT_LIFT_METRES,
-      slopeX: 0,
-      slopeZ: 0,
-    };
-  }
-  return null;
+  return {
+    kind,
+    deckY: entry.roadRenderY,
+    surfaceY: entry.renderY,
+    agentY,
+    slopeX: 0,
+    slopeZ: 0,
+  };
 }
 
 export function segmentIntervalsInPolygon(
@@ -4759,20 +4916,35 @@ function collectSupportCandidates(
     for (const q of raisedSidewalkIndexGrids.get(sw)?.queryBounds(minX, minZ, maxX, maxZ) ?? []) {
       if (
         (!estimated && q.origin === "estimated_procedural") ||
-        q.elevationLayer !== deck.layer ||
-        Math.abs(q.roadRenderY - deck.y) > SAME_ELEVATION_TOLERANCE_METRES
+        !matchesRoadDeck(q.roadRenderY, q.elevationLayer, deck.y, deck.layer)
       )
         continue;
-      for (const face of q.faces)
-        if (boundsOverlap2d(bounds, face.bounds))
-          result.push({
-            poly: face.poly,
-            bounds: face.bounds,
-            carries: true,
-            minY: face.minY,
-            maxY: face.maxY,
-            face,
-          });
+      for (const face of q.faces) {
+        if (!boundsOverlap2d(bounds, face.bounds)) continue;
+        // A ramp can extend well beyond the sweep. Only its local height range constrains this step.
+        const minX = Math.max(bounds.minX, face.bounds.minX - EPSILON);
+        const maxX = Math.min(bounds.maxX, face.bounds.maxX + EPSILON);
+        const minZ = Math.max(bounds.minZ, face.bounds.minZ - EPSILON);
+        const maxZ = Math.min(bounds.maxZ, face.bounds.maxZ + EPSILON);
+        const lower = faceHeight(
+          face,
+          face.slopeX >= 0 ? minX : maxX,
+          face.slopeZ >= 0 ? minZ : maxZ,
+        );
+        const upper = faceHeight(
+          face,
+          face.slopeX >= 0 ? maxX : minX,
+          face.slopeZ >= 0 ? maxZ : minZ,
+        );
+        result.push({
+          poly: face.poly,
+          bounds: { minX, minZ, maxX, maxZ },
+          carries: true,
+          minY: Math.max(face.minY, lower),
+          maxY: Math.min(face.maxY, upper),
+          face,
+        });
+      }
     }
   }
   for (const entry of roadSurfaceIndexGrids.get(rs)?.queryBounds(minX, minZ, maxX, maxZ) ?? []) {
@@ -4799,11 +4971,50 @@ function collectSupportCandidates(
   return result;
 }
 
+function onCandidate(c: SupportCandidate, pt: Position2): boolean {
+  return c.face
+    ? supportPointInFace(pt[0], pt[1], c.face)
+    : supportPointInPolygon(pt[0], pt[1], c.poly, c.bounds);
+}
+
 function supportCandidateContains(c: SupportCandidate, pt: Position2): boolean {
+  return c.carries && onCandidate(c, pt);
+}
+
+function candidateHeight(candidate: SupportCandidate, x: number, z: number): number {
+  return candidate.face ? faceHeight(candidate.face, x, z) : candidate.minY;
+}
+
+function surfacesWithinStep(
+  a: SupportCandidate,
+  b: SupportCandidate,
+  bounds: SupportBounds,
+  maxStep: number,
+): boolean {
+  if (a.maxY - b.minY <= maxStep && b.maxY - a.minY <= maxStep) return true;
+  const minX = Math.max(bounds.minX, a.bounds.minX - EPSILON, b.bounds.minX - EPSILON);
+  const minZ = Math.max(bounds.minZ, a.bounds.minZ - EPSILON, b.bounds.minZ - EPSILON);
+  const maxX = Math.min(bounds.maxX, a.bounds.maxX + EPSILON, b.bounds.maxX + EPSILON);
+  const maxZ = Math.min(bounds.maxZ, a.bounds.maxZ + EPSILON, b.bounds.maxZ + EPSILON);
+  if (minX > maxX || minZ > maxZ) return true;
+
+  // The difference of two planes has its extrema at opposite corners of the overlap box.
+  const risingX = (a.face?.slopeX ?? 0) >= (b.face?.slopeX ?? 0);
+  const risingZ = (a.face?.slopeZ ?? 0) >= (b.face?.slopeZ ?? 0);
+  const difference = (x: number, z: number) => candidateHeight(a, x, z) - candidateHeight(b, x, z);
   return (
-    c.carries &&
-    (c.face ? supportPointInFace(pt, c.face) : supportPointInPolygon(pt, c.poly, c.bounds))
+    difference(risingX ? minX : maxX, risingZ ? minZ : maxZ) >= -maxStep &&
+    difference(risingX ? maxX : minX, risingZ ? maxZ : minZ) <= maxStep
   );
+}
+
+function cellCenter(cell: Position2[]): Position2 {
+  const center: Position2 = [0, 0];
+  for (const p of cell) {
+    center[0] += p[0] / cell.length;
+    center[1] += p[1] / cell.length;
+  }
+  return center;
 }
 
 function convexCandidateContains(c: SupportCandidate, domain: readonly Position2[]): boolean {
@@ -4823,6 +5034,44 @@ function convexCandidateContains(c: SupportCandidate, domain: readonly Position2
   return true;
 }
 
+function surfaceBoundaryCuts(
+  bounds: SupportBounds,
+  surfaces: readonly { poly: PolygonGeometry }[],
+): PlanarCut[] {
+  const cuts: PlanarCut[] = [];
+  for (const { poly } of surfaces) {
+    for (const ring of poly.coordinates) {
+      for (const [p, q] of ringEdges(ring)) {
+        if (
+          Math.max(p[0], q[0]) < bounds.minX ||
+          Math.min(p[0], q[0]) > bounds.maxX ||
+          Math.max(p[1], q[1]) < bounds.minZ ||
+          Math.min(p[1], q[1]) > bounds.maxZ
+        )
+          continue;
+        const dx = q[0] - p[0];
+        const dz = q[1] - p[1];
+        const len = Math.hypot(dx, dz);
+        if (len) cuts.push(([x, z]) => ((z - p[1]) * dx - (x - p[0]) * dz) / len);
+      }
+    }
+  }
+  return cuts;
+}
+
+function addSupportHeightCuts(cuts: PlanarCut[], candidates: readonly SupportCandidate[]) {
+  for (let i = 0; i < candidates.length; i++) {
+    const a = candidates[i]!.face;
+    if (!a) continue;
+    for (let j = i + 1; j < candidates.length; j++) {
+      const b = candidates[j]!.face;
+      if (!b || !boundsOverlap2d(a.bounds, b.bounds) || a.minY > b.maxY || b.minY > a.maxY)
+        continue;
+      const norm = Math.hypot(a.slopeX - b.slopeX, a.slopeZ - b.slopeZ);
+      if (norm) cuts.push(([x, z]) => (faceHeight(a, x, z) - faceHeight(b, x, z)) / norm);
+    }
+  }
+}
 // On each cell the set of covering faces and their height ordering are fixed.
 // The runtime winner is affine there, so its limiting heights are attained at the vertices.
 // Edges and single points are cells too: their winner need not match either open side.
@@ -4841,7 +5090,15 @@ function supportedDomain(
   );
   const needsCover = decks.map((d) => !allowGround || isRaisedRoadDeck(d.layer, d.y));
   if (groups.some((group, i) => needsCover[i] && !group.some((c) => c.carries))) return false;
-  const candidates = groups.flat();
+  const firstGroup = groups[0]!;
+  const commonCoverage = groups.every(
+    (group) =>
+      group === firstGroup ||
+      (group.length === firstGroup.length && group.every((c, i) => c.poly === firstGroup[i]!.poly)),
+  );
+  const candidates = commonCoverage ? firstGroup : groups.flat();
+  const groundAgentY = groundSurfaceElevation(rs) + ROAD_AGENT_LIFT_METRES;
+  const maxStep = MAX_SUPPORT_SURFACE_STEP_METRES + 1e-10;
   let minY = Infinity,
     maxY = -Infinity;
   for (const c of candidates) {
@@ -4850,12 +5107,11 @@ function supportedDomain(
   }
   for (let i = 0; i < decks.length; i++) {
     if (needsCover[i]) continue;
-    const ground =
-      (support === "carriageway" ? decks[i]!.y : WORLD_GROUND_SURFACE_Y) + ROAD_AGENT_LIFT_METRES;
+    const ground = support === "carriageway" ? decks[i]!.y + ROAD_AGENT_LIFT_METRES : groundAgentY;
     minY = Math.min(minY, ground);
     maxY = Math.max(maxY, ground);
   }
-  const withinStep = maxY - minY <= MAX_SUPPORT_SURFACE_STEP_METRES + 1e-10;
+  const withinStep = maxY - minY <= maxStep;
   if (
     withinStep &&
     groups.every((g, i) => !needsCover[i] || g.some((c) => convexCandidateContains(c, domain)))
@@ -4868,30 +5124,31 @@ function supportedDomain(
     )
       return false;
   }
-  const cuts: PlanarCut[] = [];
-  for (const { poly } of candidates) {
-    for (const ring of poly.coordinates)
-      for (const [p, q] of ringEdges(ring)) {
-        const dx = q[0] - p[0],
-          dz = q[1] - p[1],
-          len = Math.hypot(dx, dz);
-        if (len) cuts.push(([x, z]) => ((z - p[1]) * dx - (x - p[0]) * dz) / len);
-      }
+  const cuts = surfaceBoundaryCuts(bounds, candidates);
+  // With identical coverage at each deck, only an exposed edge can meet bare ground.
+  if (
+    support !== "carriageway" &&
+    !needsCover.some(Boolean) &&
+    commonCoverage &&
+    candidates.every((a, i) =>
+      candidates.every((b, j) => j <= i || surfacesWithinStep(a, b, bounds, maxStep)),
+    )
+  ) {
+    const safeGround = partitionConvexDomain(domain, cuts).every((cell) => {
+      const center = cellCenter(cell);
+      if (candidates.some((c) => onCandidate(c, center))) return true;
+      return cell.every((p) =>
+        candidates.every((c) => {
+          return (
+            !onCandidate(c, p) || Math.abs(candidateHeight(c, p[0], p[1]) - groundAgentY) <= maxStep
+          );
+        }),
+      );
+    });
+    if (safeGround) return true;
   }
-  if (!withinStep) {
-    for (let i = 0; i < candidates.length; i++) {
-      const a = candidates[i]!.face;
-      if (!a) continue;
-      for (let j = i + 1; j < candidates.length; j++) {
-        const b = candidates[j]!.face;
-        if (!b || !boundsOverlap2d(a.bounds, b.bounds) || a.minY > b.maxY || b.minY > a.maxY)
-          continue;
-        const norm = Math.hypot(a.slopeX - b.slopeX, a.slopeZ - b.slopeZ);
-        if (norm) cuts.push(([x, z]) => (faceHeight(a, x, z) - faceHeight(b, x, z)) / norm);
-      }
-    }
-  }
-  const ranges = new Map<Position2, [number, number]>();
+  if (!withinStep) addSupportHeightCuts(cuts, candidates);
+  const ranges = new Map<Position2, { minY: number; maxY: number }>();
   const accept = (pt: Position2, vertices: Position2[]): boolean => {
     const [x, z] = pt;
     for (let i = 0; i < decks.length; i++) {
@@ -4908,31 +5165,30 @@ function supportedDomain(
         placed?.agentY ??
         (roadY !== null
           ? roadY + ROAD_AGENT_LIFT_METRES
-          : !needsCover[i]
-            ? (support === "carriageway" ? d.y : WORLD_GROUND_SURFACE_Y) + ROAD_AGENT_LIFT_METRES
+          : support === "carriageway" && !needsCover[i]
+            ? d.y + ROAD_AGENT_LIFT_METRES
             : null);
-      if (y === null) return false;
+      if (y === null && needsCover[i]) return false;
       for (const v of vertices) {
-        const limit = y + (placed?.slopeX ?? 0) * (v[0] - x) + (placed?.slopeZ ?? 0) * (v[1] - z);
-        const range = ranges.get(v);
-        if (!range) ranges.set(v, [limit, limit]);
-        else {
-          range[0] = Math.min(range[0], limit);
-          range[1] = Math.max(range[1], limit);
-          if (range[1] - range[0] > MAX_SUPPORT_SURFACE_STEP_METRES + 1e-10) return false;
+        let range = ranges.get(v);
+        if (!range) {
+          range = { minY: Infinity, maxY: -Infinity };
+          ranges.set(v, range);
         }
+        const limit =
+          (y ?? groundAgentY) +
+          (placed?.slopeX ?? 0) * (v[0] - x) +
+          (placed?.slopeZ ?? 0) * (v[1] - z);
+        range.minY = Math.min(range.minY, limit);
+        range.maxY = Math.max(range.maxY, limit);
+        if (range.maxY - range.minY > maxStep) return false;
       }
     }
     return true;
   };
   const seen = new Set<Position2>();
   for (const cell of partitionConvexDomain(domain, cuts)) {
-    const center: Position2 = [0, 0];
-    for (const p of cell) {
-      center[0] += p[0] / cell.length;
-      center[1] += p[1] / cell.length;
-    }
-    if (!accept(center, cell)) return false;
+    if (!accept(cellCenter(cell), cell)) return false;
     for (let i = 0; i < cell.length; i++) {
       const p = cell[i]!,
         q = cell[(i + 1) % cell.length]!;
@@ -5020,6 +5276,7 @@ export function isElevatedFootprintStepSupported(
   expectedLayer: number,
   support: boolean | "carriageway",
   includeEstimatedSidewalks = true,
+  allowGround = false,
 ): boolean {
   const hl = Math.max(0, halfLength - 1e-3);
   const hw = Math.max(0, halfWidth - 1e-3);
@@ -5031,7 +5288,24 @@ export function isElevatedFootprintStepSupported(
       [{ y: expectedRoadY, layer: expectedLayer }],
       support,
       includeEstimatedSidewalks,
+      allowGround,
     );
+  return checkFootprintSweep(ax, az, atx, atz, bx, bz, btx, btz, hl, hw, check);
+}
+
+function checkFootprintSweep(
+  ax: number,
+  az: number,
+  atx: number,
+  atz: number,
+  bx: number,
+  bz: number,
+  btx: number,
+  btz: number,
+  hl: number,
+  hw: number,
+  check: (points: Position2[]) => boolean,
+): boolean {
   const dx = bx - ax;
   const dz = bz - az;
   const headingChanged = Math.abs(atx - btx) > 1e-6 || Math.abs(atz - btz) > 1e-6;
@@ -5099,6 +5373,114 @@ export function isElevatedFootprintStepSupported(
   return checkRotatingSweep(footprintCorners({ x: 0, z: 0, tx: 1, tz: 0 }, hl, hw));
 }
 
+export function isWalkerLaneStepClear(
+  sw: RaisedSidewalkElevationIndex | null,
+  rs: RoadSurfaceIndex,
+  a: SupportPose,
+  b: SupportPose,
+  halfLength: number,
+  halfWidth: number,
+  expectedRoadY: number,
+  expectedLayer: number,
+  estimated: boolean,
+): boolean {
+  const grid = roadSurfaceIndexGrids.get(rs);
+  if (!grid) return true;
+  const { minX, minZ, maxX, maxZ } = supportBounds(
+    [
+      [a.x, a.z],
+      [b.x, b.z],
+    ],
+    Math.hypot(halfLength, halfWidth) + 0.01,
+  );
+  const crossings: (IndexedRoadSurface | SidewalkFace)[] = grid
+    .querySurfaceBounds(minX, minZ, maxX, maxZ)
+    .filter(
+      (entry) =>
+        !matchesRoadDeck(entry.roadRenderY, entry.elevationLayer, expectedRoadY, expectedLayer) &&
+        roadSurfaceEntryMatchesMeta(entry, undefined, undefined, "any", estimated),
+    );
+  const sidewalkGrid = sw && raisedSidewalkIndexGrids.get(sw);
+  if (sidewalkGrid) {
+    for (const quad of sidewalkGrid.querySurfaceBounds(minX, minZ, maxX, maxZ)) {
+      if (!estimated && quad.origin === "estimated_procedural") continue;
+      if (matchesRoadDeck(quad.roadRenderY, quad.elevationLayer, expectedRoadY, expectedLayer))
+        continue;
+      crossings.push(...quad.faces);
+    }
+  }
+  if (!crossings.length) return true;
+  const deck = { y: expectedRoadY, layer: expectedLayer };
+  const groundY = groundSurfaceElevation(rs) + ROAD_AGENT_LIFT_METRES;
+  const headroom = SIDEWALK_PEDESTRIAN_HEADROOM_METRES;
+  const clear = (points: Position2[]): boolean => {
+    const domain = convexSupportDomain(points);
+    const bounds = supportBounds(domain);
+    const intersecting = crossings.filter((entry) => {
+      if (!boundsOverlap2d(bounds, entry.bounds)) return false;
+      const pieces = "signalPieces" in entry ? entry.signalPieces : undefined;
+      return (pieces ?? convexSurfacePieces(entry.poly)).some(
+        (piece) => convexIntersectionArea(domain, piece) > 0,
+      );
+    });
+    if (!intersecting.length) return true;
+    const supports = collectSupportCandidates(sw, rs, bounds, deck, false, estimated);
+    const conflicts = intersecting.filter((crossing) => {
+      const low = "renderY" in crossing ? crossing.renderY : crossing.minY;
+      const high = "renderY" in crossing ? crossing.renderY : crossing.maxY;
+      return (
+        (!isRaisedRoadDeck(expectedLayer, expectedRoadY) &&
+          high > groundY &&
+          low < groundY + headroom) ||
+        supports.some((surface) => high > surface.minY && low < surface.maxY + headroom)
+      );
+    });
+    if (!conflicts.length) return true;
+    const cuts = surfaceBoundaryCuts(bounds, [...supports, ...conflicts]);
+    addSupportHeightCuts(cuts, supports);
+    for (const cell of partitionConvexDomain(domain, cuts)) {
+      const center = cellCenter(cell);
+      for (const crossing of conflicts) {
+        if (!supportPointInPolygon(center[0], center[1], crossing.poly, crossing.bounds)) continue;
+        const surface = sampleWalkerSupportSurface(
+          sw,
+          rs,
+          center[0],
+          center[1],
+          expectedRoadY,
+          expectedLayer,
+          estimated,
+        );
+        const y = surface?.agentY ?? groundY;
+        let minGap = Infinity;
+        let maxGap = -Infinity;
+        for (const [x, z] of cell) {
+          const footY =
+            y + (surface?.slopeX ?? 0) * (x - center[0]) + (surface?.slopeZ ?? 0) * (z - center[1]);
+          const crossingY = "renderY" in crossing ? crossing.renderY : faceHeight(crossing, x, z);
+          const gap = crossingY - footY;
+          minGap = Math.min(minGap, gap);
+          maxGap = Math.max(maxGap, gap);
+        }
+        if (maxGap > 0 && minGap < headroom) return false;
+      }
+    }
+    return true;
+  };
+  return checkFootprintSweep(
+    a.x,
+    a.z,
+    a.tx,
+    a.tz,
+    b.x,
+    b.z,
+    b.tx,
+    b.tz,
+    halfLength,
+    halfWidth,
+    clear,
+  );
+}
 // A changing expected deck can switch the runtime winner even where no surface edge is crossed.
 // Split at every eligibility, tie and layer boundary; validate both limits and the exact handoff.
 export function isInterpolatedFootprintSupported(
@@ -5112,12 +5494,37 @@ export function isInterpolatedFootprintSupported(
   support: ElevatedSupportMode,
   estimated: boolean,
   layerCut?: number,
+  checks: "support" | "headroom" | "both" = "support",
 ): boolean {
   const start = deckAt(0),
     end = deckAt(1);
-  const staticStep = (p: SupportPose, q: SupportPose, d: SupportDeck) =>
-    !isRaisedRoadDeck(d.layer, d.y) ||
-    isElevatedFootprintStepSupported(
+  const constantDeck = start.y === end.y && start.layer === end.layer;
+  const staticStep = (
+    p: SupportPose,
+    q: SupportPose,
+    d: SupportDeck,
+    seamDecks?: readonly SupportDeck[],
+  ): boolean => {
+    if (
+      checks !== "support" &&
+      !isWalkerLaneStepClear(sw, rs, p, q, halfLength, halfWidth, d.y, d.layer, estimated)
+    )
+      return false;
+    if (checks === "headroom") return true;
+    if (seamDecks) {
+      return supportedDomain(
+        sw,
+        rs,
+        convexSupportDomain(
+          footprintCorners(p, Math.max(0, halfLength - 1e-3), Math.max(0, halfWidth - 1e-3)),
+        ),
+        seamDecks,
+        support,
+        estimated,
+        true,
+      );
+    }
+    return isElevatedFootprintStepSupported(
       sw,
       rs,
       p.x,
@@ -5134,8 +5541,10 @@ export function isInterpolatedFootprintSupported(
       d.layer,
       support,
       estimated,
+      true,
     );
-  if (start.y === end.y && start.layer === end.layer) return staticStep(a, b, start);
+  };
+  if (constantDeck) return staticStep(a, b, start);
   const cuts = new Set([0, 1]);
   if (layerCut !== undefined && layerCut > 0 && layerCut < 1) cuts.add(layerCut);
   const dy = end.y - start.y;
@@ -5167,8 +5576,6 @@ export function isInterpolatedFootprintSupported(
     };
     for (const entry of roadSurfaceIndexGrids.get(rs)?.queryBounds(minX, minZ, maxX, maxZ) ?? []) {
       addDeck(entry.roadRenderY, entry.elevationLayer);
-      if (!entry.isCarriageway)
-        addDeck(entry.renderY - BRIDGE_SIDEWALK_RISE_METRES, entry.elevationLayer);
     }
     if (sw && support !== "carriageway")
       for (const q of raisedSidewalkIndexGrids.get(sw)?.queryBounds(minX, minZ, maxX, maxZ) ?? [])
@@ -5203,21 +5610,7 @@ export function isInterpolatedFootprintSupported(
       pose = poseAt(t);
     const after = next === undefined ? undefined : deckAt((t + next) / 2);
     const states = [...(last ? [last] : []), exact, ...(after ? [after] : [])];
-    if (
-      states.some((d) => isRaisedRoadDeck(d.layer, d.y)) &&
-      !supportedDomain(
-        sw,
-        rs,
-        convexSupportDomain(
-          footprintCorners(pose, Math.max(0, halfLength - 1e-3), Math.max(0, halfWidth - 1e-3)),
-        ),
-        states,
-        support,
-        estimated,
-        true,
-      )
-    )
-      return false;
+    if (!staticStep(pose, pose, exact, states)) return false;
     if (next !== undefined && after && !staticStep(pose, poseAt(next), after)) return false;
     last = after;
   }

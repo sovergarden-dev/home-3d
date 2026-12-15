@@ -1,3 +1,5 @@
+import { addFocalCrossings } from "./focalCrossings";
+import { addStorefrontJoinery } from "./storefrontJoinery";
 import type { TrafficSignalPhase } from "@/engine/life/simulation";
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
@@ -31,6 +33,7 @@ import { confidenceColor } from "@/engine/confidence/wallConfidence";
 import { BUILDING_DISPLAY_NAMES, ROAD_DISPLAY_NAMES } from "@/world/neighborhoodLabels";
 import { createBuildingLabelBatches } from "@/engine/world/buildingLabels";
 import {
+  HANDCRAFTED_FOCAL_BUILDING_IDS,
   createFocalStreetscape,
   type FocalStreetscapeBundle,
 } from "@/engine/world/focalStreetscape";
@@ -45,10 +48,8 @@ import {
   raisedSidewalkPointPosAt,
   raisedSidewalkPointTopYAt,
   raisedSidewalkSegmentStrips,
-  resolveRoadStructure,
   resolveRoadSurfaceStyle,
   ribbonQuadToTriangulatedPolygons,
-  roadDisplayElevation,
   roadSurfaceRenderElevation,
   STREET_TRIM_MATERIALS,
   type ProceduralStreetTrimKind,
@@ -371,10 +372,10 @@ function addRoofPrism(
   let ridge2: Position2;
   if (alongX) {
     const midZ = (minZ + maxZ) / 2;
-    eaveA = [minX, minZ];
-    eaveB = [maxX, minZ];
-    eaveC = [maxX, maxZ];
-    eaveD = [minX, maxZ];
+    eaveA = [minX, maxZ];
+    eaveB = [maxX, maxZ];
+    eaveC = [maxX, minZ];
+    eaveD = [minX, minZ];
     ridge1 = [minX + inset, midZ];
     ridge2 = [maxX - inset, midZ];
   } else {
@@ -424,7 +425,7 @@ function addRoofPrism(
     ...quad(eaveA, eaveB, ridge2, ridge1),
     ...quad(eaveC, eaveD, ridge1, ridge2),
     ...tri(eaveA, ridge1, eaveD),
-    ...tri(eaveB, eaveC, ridge2),
+    ...tri(eaveC, ridge2, eaveB),
   ]);
 
   const roofGeometry = new THREE.BufferGeometry();
@@ -2368,10 +2369,26 @@ export function buildWorldMeshes(
   addTrees(world, layers.trees, materialFactory, disposables);
   addProps(world, layers.props, materialFactory, disposables);
   focalStreetscape = createFocalStreetscape(world, disposables);
+  const storefront = focalStreetscape
+    ? addStorefrontJoinery(focalStreetscape.group, disposables)
+    : null;
   if (focalStreetscape) {
+    addFocalCrossings(
+      focalStreetscape.group,
+      streetTrimBatch.mesh,
+      streetTrimPlan.quads,
+      disposables,
+    );
     layers.buildings.add(focalStreetscape.group);
   }
-  const nightWindows = createWorldNightWindows(world, massingPlan ?? null, disposables);
+  const nightWindows = createWorldNightWindows(
+    world,
+    massingPlan ?? null,
+    disposables,
+    storefront
+      ? { buildingIds: HANDCRAFTED_FOCAL_BUILDING_IDS, panes: storefront.panes }
+      : undefined,
+  );
   if (nightWindows.group.children.length > 0) {
     layers.props.add(nightWindows.group);
   }
@@ -2396,7 +2413,9 @@ export function buildWorldMeshes(
       mesh.visible = !inspecting && !covered;
     });
     pickProxies.forEach((mesh) => {
-      mesh.layers.set(inspecting ? 0 : FEATURE_PICK_LAYER);
+      const covered =
+        mesh.userData["coveredByMassing"] && estimatedMassingGroup && !confidenceVisible;
+      mesh.layers.set(inspecting && !covered ? 0 : FEATURE_PICK_LAYER);
     });
     if (estimatedStreetStylingGroup) {
       estimatedStreetStylingGroup.visible = !confidenceVisible;
@@ -2431,6 +2450,7 @@ export function buildWorldMeshes(
     if (estimatedMassingGroup) {
       // Geometry confidence inspects canonical heights only; hide procedural massing while active.
       estimatedMassingGroup.visible = !confidenceVisible;
+      nightWindows.setMassingVisible(estimatedMassingGroup.visible);
       const inspectingSelection = !confidenceVisible && selectedFeatureId !== null;
       estimatedMergedMeshes.forEach((mesh) => {
         mesh.visible = !inspectingSelection;
@@ -2470,8 +2490,11 @@ export function buildWorldMeshes(
         if (
           variant instanceof THREE.MeshStandardMaterial &&
           material instanceof THREE.MeshStandardMaterial
-        )
+        ) {
           variant.roughness = material.roughness;
+          variant.metalness = material.metalness;
+          if (!confidenceVisible || !status) variant.color.copy(material.color);
+        }
         return variant;
       });
       mesh.material = Array.isArray(original) ? variants : variants[0]!;
@@ -2532,6 +2555,7 @@ export function buildWorldMeshes(
         }
       });
       focalStreetscape?.setNight(night);
+      storefront?.setNight(night);
       nightWindows.setNight(night);
     },
     setConfidenceVisible(visible) {

@@ -4,7 +4,7 @@ import { buildCollisionBvh, resolveMovement } from "@/engine/life/collision";
 import { createPovController } from "@/engine/life/pov";
 import { createLifeRuntime } from "@/engine/life/runtime";
 import { useAppStore } from "@/state/appStore";
-import type { WorldData } from "@/world/schema";
+import type { LinearRing, WorldData } from "@/world/schema";
 
 const world = {
   manifest: {
@@ -187,6 +187,17 @@ describe("P9 POV collision", () => {
       for (let i = 0; i < 45; i++) runtime.update(1 / 15);
       expect(camera.position.x).toBeLessThan(1.6);
       expect(runtime.pov.diagnostics().collisions).toBeGreaterThan(0);
+
+      for (const baseY of [5, -5]) {
+        runtime.setMode(null);
+        bus.y = baseY;
+        runtime.setMode("walk");
+        const previousCollisions = runtime.pov.diagnostics().collisions;
+        runtime.pov.move({ x: 0, z: 1 });
+        for (let i = 0; i < 45; i++) runtime.update(1 / 15);
+        expect(camera.position.x).toBeGreaterThan(9);
+        expect(runtime.pov.diagnostics().collisions).toBe(previousCollisions);
+      }
     } finally {
       runtime.dispose();
       useAppStore.getState().setLifeEnabled(prevState.lifeEnabled);
@@ -229,6 +240,57 @@ it("stops an observer before a solid box and handles contact exactly at an edge"
     expect(
       Math.hypot(atBoundary.position.x - edge.x, atBoundary.position.z - edge.z),
     ).toBeGreaterThanOrEqual(radius - 1e-6);
+    const outwardClearance =
+      (atBoundary.position.x - edge.x) * Math.sign(edge.x - x) +
+      (atBoundary.position.z - edge.z) * Math.sign(edge.z - z);
+    expect(outwardClearance).toBeGreaterThanOrEqual(radius - 1e-6);
+  }
+});
+
+it("resolves exact wall contact toward open space on both sides of a courtyard for either winding", () => {
+  const { bounds } = buildCollisionBvh(world);
+  const x = (bounds.minX + bounds.maxX) / 2;
+  const z = (bounds.minZ + bounds.maxZ) / 2;
+  const half = Math.min(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ) / 4;
+  const radius = half / 10;
+  const square = (size: number): LinearRing => [
+    [x - size, z - size],
+    [x + size, z - size],
+    [x + size, z + size],
+    [x - size, z + size],
+    [x - size, z - size],
+  ];
+  for (const reversed of [false, true]) {
+    const rings = [square(half), square(half / 2)];
+    if (reversed) rings.forEach((ring) => ring.reverse());
+    const spatial = buildCollisionBvh({
+      ...world,
+      buildings: [
+        { ...world.buildings[0]!, geometry: { type: "MultiPolygon", coordinates: [rings] } },
+      ],
+    });
+    expect(spatial.segmentCount).toBe(8);
+    for (const sign of [-1, 1]) {
+      const contact = (offset: number) =>
+        resolveMovement(spatial, { x: x + sign * offset, z }, { x: 0, z: 0 }, radius).position;
+      expect(sign * (contact(half).x - x)).toBeGreaterThanOrEqual(half + radius);
+      expect(sign * (contact(half / 2).x - x)).toBeLessThanOrEqual(half / 2 - radius);
+    }
+  }
+});
+
+it("resolves dynamic obstacles relative to an elevated observer and preserves planar boxes", () => {
+  const spatial = buildCollisionBvh({ ...world, buildings: [] });
+  const start = { x: -4, z: 0, minY: 5, maxY: 6.5 };
+  const delta = { x: 8, z: 0 };
+  const box = { minX: -1, maxX: 1, minZ: -1, maxZ: 1 };
+  const below = resolveMovement(spatial, start, delta, 0.35, [{ ...box, minY: 0, maxY: 3 }]);
+  expect(below.collisions).toBe(0);
+  expect(below.position.x).toBeCloseTo(4);
+  for (const obstacle of [box, { ...box, minY: 4, maxY: 5.1 }]) {
+    const blocked = resolveMovement(spatial, start, delta, 0.35, [obstacle]);
+    expect(blocked.collisions).toBeGreaterThan(0);
+    expect(blocked.position.x).toBeCloseTo(-1.35, 3);
   }
 });
 

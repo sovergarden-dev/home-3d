@@ -3,12 +3,21 @@
 // never accepts coordinates on the CLI and never prints raw queries or responses.
 import { isDeepStrictEqual } from "node:util";
 import { createHash, randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { encodeHomeSource, HOME_OSM_BUILDING_TAGS } from "./home-source-offsets";
 import { parsePackageGeoreference } from "../../src/world/packageGeoreference";
 import { enuToGeodetic } from "../../src/geo/enu";
+import { surfaceContains } from "../../src/world/geometry";
 import { normalizeGeoJsonSource, parseOsmLengthMetres } from "./normalize";
 import {
   hasIndependentBuildingSemantics,
@@ -207,6 +216,17 @@ function isVersionDowngrade(
   return prevVersion !== undefined && (nextVersion === undefined || nextVersion < prevVersion);
 }
 
+function sameRevisionContent(previous: RawOsmElement, current: RawOsmElement): boolean {
+  if (!recordsEqual(previous.tags, current.tags)) return false;
+  if (current.type === "node") {
+    return previous.lon === current.lon && previous.lat === current.lat;
+  }
+  if (current.type === "way") return isDeepStrictEqual(previous.nodes, current.nodes);
+  const members = (element: RawOsmElement) =>
+    (element.members ?? []).map(({ type, ref, role = "" }) => ({ type, ref, role }));
+  return isDeepStrictEqual(members(previous), members(current));
+}
+
 function nodeChanged(prev: RawOsmElement | undefined, next: RawOsmElement) {
   if (!prev) return false;
   if (prev.lon !== next.lon || prev.lat !== next.lat) return true;
@@ -267,11 +287,24 @@ function parseNumericVerticalTag(
   return null;
 }
 
-function validateNumericVerticalTags(tags: Record<string, string> | undefined): void {
+function validateBuildingTags(
+  tags: Record<string, string> | undefined,
+  inheritedPart = false,
+): void {
   if (!tags) return;
+  const part = tags["building:part"]?.trim().toLowerCase();
+  const isPart = part ? part !== "no" : inheritedPart;
   for (const [key, value] of Object.entries(tags)) {
     if (typeof value !== "string") continue;
     const trimmed = value.trim();
+    if (
+      isPart &&
+      key.toLowerCase() === "building:parent" &&
+      trimmed &&
+      !sanitizeTagValue("building:parent", trimmed)
+    ) {
+      throw new Error("OSM_API_INVALID_BUILDING_PARENT");
+    }
     if (!trimmed) continue;
     const parsed = parseNumericVerticalTag(key.toLowerCase(), trimmed);
     if (parsed?.kind === "invalid") {
@@ -514,7 +547,9 @@ async function fetchOsmElements(fetchFn: typeof fetch, url: string, prefix: stri
     !payload ||
     typeof payload !== "object" ||
     !("elements" in payload) ||
-    !Array.isArray(payload.elements)
+    !Array.isArray(payload.elements) ||
+    ("remark" in payload &&
+      (typeof payload.remark !== "string" || payload.remark.trim().length > 0))
   ) {
     throw new Error(invalid);
   }
@@ -600,24 +635,45 @@ export async function fetchOsmBuildingsSnapshot(options?: {
 
   const nodeById = new Map<number, RawOsmElement>();
   const wayById = new Map<number, RawOsmElement>();
-  const allMultipolygonRelations: RawOsmElement[] = [];
-  const relVersionById = new Map<number, number>();
+  const knownRelations = new Map<number, RawOsmElement>();
+  // Discarding speculative geometry must not discard the revision it established.
+  const revisions = {
+    node: new Map<number, RawOsmElement>(),
+    way: new Map<number, RawOsmElement>(),
+    relation: new Map<number, RawOsmElement>(),
+  };
+  function observeFullResponse(elements: RawOsmElement[], requested: RawOsmElement) {
+    const request = requested.type.toUpperCase();
+    function observe(current: RawOsmElement) {
+      const { type, id, version } = current;
+      const seen = revisions[type];
+      const previous = seen.get(id);
+      const element = type === "relation" ? "REL" : type.toUpperCase();
+      if (isVersionDowngrade(previous?.version, version)) {
+        const suffix =
+          type === "relation" && requested.type === "relation" && id === requested.id
+            ? ""
+            : "_" + id;
+        throw new Error("OSM_" + request + "_FULL_STALE_" + element + "_" + requested.id + suffix);
+      }
+      if (version === undefined) return;
+      if (previous && previous.version === version && !sameRevisionContent(previous, current)) {
+        throw new Error(`OSM_CONCURRENT_REVISION_DRIFT_${element}_${id}`);
+      }
+      seen.set(id, current);
+    }
+    observe(requested);
+    for (const element of elements) if (element !== requested) observe(element);
+  }
   const selectedRelationIds = new Set<number>();
   const selectedRelations: RawOsmElement[] = [];
   const rawRelTagsById = new Map<number, Record<string, string>>();
 
   for (const el of mapElements) {
+    if (el.version !== undefined) revisions[el.type].set(el.id, el);
     if (el.type === "node") nodeById.set(el.id, el);
     else if (el.type === "way") wayById.set(el.id, el);
-  }
-
-  for (const el of mapElements) {
-    if (el.type === "relation" && el.tags?.["type"] === "multipolygon") {
-      allMultipolygonRelations.push(el);
-      if (typeof el.version === "number" && Number.isFinite(el.version)) {
-        relVersionById.set(el.id, el.version);
-      }
-    }
+    else knownRelations.set(el.id, el);
   }
 
   const extractBoundaryWays = (
@@ -651,15 +707,6 @@ export async function fetchOsmBuildingsSnapshot(options?: {
   const waySyncedEpoch = new Map<number, number>();
   const relSyncedEpoch = new Map<number, number>();
 
-  const syncMultipolygonRelationRecord = (fetchedRel: RawOsmElement) => {
-    const idx = allMultipolygonRelations.findIndex((candidate) => candidate.id === fetchedRel.id);
-    if (idx >= 0) {
-      allMultipolygonRelations[idx] = fetchedRel;
-    } else if (fetchedRel.tags?.["type"] === "multipolygon") {
-      allMultipolygonRelations.push(fetchedRel);
-    }
-  };
-
   const hasChangedBoundarySinceSync = (rel: RawOsmElement): boolean => {
     const synced = relSyncedEpoch.get(rel.id) ?? 0;
     return extractBoundaryWays(rel.members ?? []).some((m) => {
@@ -671,7 +718,7 @@ export async function fetchOsmBuildingsSnapshot(options?: {
   };
 
   const selectQualifyingRelations = () => {
-    for (const el of allMultipolygonRelations) {
+    for (const el of knownRelations.values()) {
       if (selectedRelationIds.has(el.id)) continue;
       if (el.tags?.["type"] !== "multipolygon") continue;
       if (isIndependentNonBuildingRelation(el.tags)) continue;
@@ -688,6 +735,7 @@ export async function fetchOsmBuildingsSnapshot(options?: {
       selectedRelations.push({
         type: "relation",
         id: el.id,
+        ...(el.version === undefined ? {} : { version: el.version }),
         members: el.members ?? [],
         ...(cleanRelTags ? { tags: cleanRelTags } : {}),
       });
@@ -696,6 +744,7 @@ export async function fetchOsmBuildingsSnapshot(options?: {
   selectQualifyingRelations();
 
   const relNeedsRefresh = (rel: RawOsmElement): boolean => {
+    if (isVersionDowngrade(revisions.relation.get(rel.id)?.version, rel.version)) return true;
     const synced = relSyncedEpoch.get(rel.id) ?? 0;
     return extractBoundaryWays(rel.members ?? []).some((m) => {
       const w = wayById.get(m.ref);
@@ -745,6 +794,24 @@ export async function fetchOsmBuildingsSnapshot(options?: {
     return mutated;
   };
 
+  const reconcileDiscardedRelation = (
+    relationId: number,
+    fullNodes: ReadonlyMap<number, RawOsmElement>,
+    fullWays: ReadonlyMap<number, RawOsmElement>,
+  ) => {
+    const retainedWays = [...fullWays.values()].filter(
+      (way) => wayById.has(way.id) || hasBuildingOrPartTag(way.tags),
+    );
+    const requiredNodeIds = new Set(retainedWays.flatMap((way) => way.nodes ?? []));
+    const retainedNodes = [...fullNodes.values()].filter(
+      (node) => nodeById.has(node.id) || requiredNodeIds.has(node.id),
+    );
+    const changed = mergeFetchedElements(retainedNodes, retainedWays);
+    discardedProbeRelIds.add(relationId);
+    relSyncedEpoch.set(relationId, epoch);
+    if (changed) selectQualifyingRelations();
+  };
+
   const fetchAndValidateRelationFull = async (relId: number) => {
     const fullElements = await fetchOsmElements(
       fetchFn,
@@ -757,17 +824,7 @@ export async function fetchOsmBuildingsSnapshot(options?: {
     if (!fetchedRel) {
       throw new Error(`OSM_RELATION_FULL_MISSING_${relId}`);
     }
-    if (isVersionDowngrade(relVersionById.get(relId), fetchedRel.version)) {
-      throw new Error(`OSM_RELATION_FULL_STALE_REL_${relId}`);
-    }
-    for (const el of fullElements) {
-      if (el.type === "node" && isVersionDowngrade(nodeById.get(el.id)?.version, el.version)) {
-        throw new Error(`OSM_RELATION_FULL_STALE_NODE_${relId}_${el.id}`);
-      }
-      if (el.type === "way" && isVersionDowngrade(wayById.get(el.id)?.version, el.version)) {
-        throw new Error(`OSM_RELATION_FULL_STALE_WAY_${relId}_${el.id}`);
-      }
-    }
+    observeFullResponse(fullElements, fetchedRel);
 
     const fullNodes = new Map<number, RawOsmElement>();
     const fullWays = new Map<number, RawOsmElement>();
@@ -816,14 +873,7 @@ export async function fetchOsmBuildingsSnapshot(options?: {
     if (!fetchedWay) {
       throw new Error(`OSM_WAY_FULL_MISSING_${wayId}`);
     }
-    if (isVersionDowngrade(wayById.get(wayId)?.version, fetchedWay.version)) {
-      throw new Error(`OSM_WAY_FULL_STALE_WAY_${wayId}_${wayId}`);
-    }
-    for (const el of fullElements) {
-      if (el.type === "node" && isVersionDowngrade(nodeById.get(el.id)?.version, el.version)) {
-        throw new Error(`OSM_WAY_FULL_STALE_NODE_${wayId}_${el.id}`);
-      }
-    }
+    observeFullResponse(fullElements, fetchedWay);
     const fullNodes = new Map<number, RawOsmElement>();
     for (const el of fullElements) {
       if (el.type === "node") {
@@ -907,45 +957,23 @@ export async function fetchOsmBuildingsSnapshot(options?: {
               overlayNodes,
             ).length > 0);
         if (!probeQualifies) {
-          syncMultipolygonRelationRecord(fetchedRel);
-          const reconciledFullWays = [...fullWays.values()].filter(
-            (w) => hasBuildingOrPartTag(w.tags) || wayById.has(w.id),
-          );
-          let mergedReconciledWays = false;
-          if (reconciledFullWays.length > 0) {
-            const reconciledNodeIds = new Set<number>();
-            for (const w of reconciledFullWays) {
-              for (const nid of w.nodes ?? []) reconciledNodeIds.add(nid);
-            }
-            const reconciledFullNodes = [...reconciledNodeIds]
-              .map((nid) => fullNodes.get(nid))
-              .filter((n): n is RawOsmElement => n !== undefined);
-            mergedReconciledWays = mergeFetchedElements(reconciledFullNodes, reconciledFullWays);
-          }
+          knownRelations.set(fetchedRel.id, fetchedRel);
           refreshedRelIds.add(rel.id);
-          discardedProbeRelIds.add(rel.id);
-          if (typeof fetchedRel.version === "number" && Number.isFinite(fetchedRel.version)) {
-            relVersionById.set(rel.id, fetchedRel.version);
-          }
+
           const idx = selectedRelations.indexOf(rel);
           if (idx >= 0) selectedRelations.splice(idx, 1);
           selectedRelationIds.delete(rel.id);
           rawRelTagsById.delete(rel.id);
-          relSyncedEpoch.set(rel.id, epoch);
-          if (mergedReconciledWays) {
-            selectQualifyingRelations();
-          }
+          reconcileDiscardedRelation(rel.id, fullNodes, fullWays);
           continue;
         }
       }
 
       const mergedAny = mergeFetchedElements(fullNodes.values(), fullWays.values());
 
-      syncMultipolygonRelationRecord(fetchedRel);
+      knownRelations.set(fetchedRel.id, fetchedRel);
       refreshedRelIds.add(rel.id);
-      if (typeof fetchedRel.version === "number" && Number.isFinite(fetchedRel.version)) {
-        relVersionById.set(rel.id, fetchedRel.version);
-      }
+
       if (isIndependentNonBuildingRelation(fetchedRel.tags)) {
         const idx = selectedRelations.indexOf(rel);
         if (idx >= 0) selectedRelations.splice(idx, 1);
@@ -955,6 +983,7 @@ export async function fetchOsmBuildingsSnapshot(options?: {
         throw new Error(`OSM_RELATION_FULL_UNSUPPORTED_TYPE_${rel.id}`);
       } else {
         rel.members = fetchedRel.members ?? [];
+        if (fetchedRel.version !== undefined) rel.version = fetchedRel.version;
         rawRelTagsById.set(rel.id, fetchedRel.tags ?? {});
         const refreshedTags = sanitizeTags(fetchedRel.tags);
         if (refreshedTags) rel.tags = refreshedTags;
@@ -1009,35 +1038,25 @@ export async function fetchOsmBuildingsSnapshot(options?: {
           overlayWays,
           overlayNodes,
         ).length > 0);
-    syncMultipolygonRelationRecord(fetchedRel);
+    knownRelations.set(fetchedRel.id, fetchedRel);
     refreshedRelIds.add(pendingParent.id);
-    if (typeof fetchedRel.version === "number" && Number.isFinite(fetchedRel.version)) {
-      relVersionById.set(pendingParent.id, fetchedRel.version);
-    }
+
     if (qualifies) {
       mergeFetchedElements(fullNodes.values(), fullWays.values());
       relSyncedEpoch.set(pendingParent.id, epoch);
       selectQualifyingRelations();
     } else {
-      const reconciledFullWays = [...fullWays.values()].filter(
-        (w) => hasBuildingOrPartTag(w.tags) || wayById.has(w.id),
-      );
-      let mergedReconciledWays = false;
-      if (reconciledFullWays.length > 0) {
-        const reconciledNodeIds = new Set<number>();
-        for (const w of reconciledFullWays) {
-          for (const nid of w.nodes ?? []) reconciledNodeIds.add(nid);
-        }
-        const reconciledFullNodes = [...reconciledNodeIds]
-          .map((nid) => fullNodes.get(nid))
-          .filter((n): n is RawOsmElement => n !== undefined);
-        mergedReconciledWays = mergeFetchedElements(reconciledFullNodes, reconciledFullWays);
-      }
-      discardedProbeRelIds.add(pendingParent.id);
-      relSyncedEpoch.set(pendingParent.id, epoch);
-      if (mergedReconciledWays) {
-        selectQualifyingRelations();
-      }
+      reconcileDiscardedRelation(pendingParent.id, fullNodes, fullWays);
+    }
+  }
+
+  for (const relation of knownRelations.values()) {
+    const latest = revisions.relation.get(relation.id);
+    if (
+      latest?.tags?.["type"] === "multipolygon" &&
+      isVersionDowngrade(latest.version, relation.version)
+    ) {
+      throw new Error(`OSM_CONCURRENT_REVISION_DRIFT_REL_${relation.id}`);
     }
   }
 
@@ -1051,7 +1070,7 @@ export async function fetchOsmBuildingsSnapshot(options?: {
     }
   }
   for (const rel of selectedRelations) {
-    validateNumericVerticalTags(rawRelTagsById.get(rel.id));
+    validateBuildingTags(rawRelTagsById.get(rel.id));
   }
 
   const standaloneBuildingWayIds = new Set<number>();
@@ -1085,7 +1104,7 @@ export async function fetchOsmBuildingsSnapshot(options?: {
       throw new Error(`OSM_API_INVALID_WAY_${w.id}`);
     }
     if (hasBuildingOrPartTag(w.tags)) {
-      validateNumericVerticalTags(w.tags);
+      validateBuildingTags(w.tags);
     }
     const cleanTags = sanitizeTags(w.tags);
     sanitizedWays.push({
@@ -1124,6 +1143,13 @@ export async function fetchOsmBuildingsSnapshot(options?: {
         nodeById,
       );
       const rawOuterList = outerBuildingWayIds.map((wid) => wayById.get(wid)?.tags ?? {});
+      const inheritsPart =
+        rawOuterList.length > 0 &&
+        rawOuterList.every((tags) => {
+          const part = tags["building:part"]?.trim().toLowerCase();
+          return part && part !== "no";
+        });
+      if (inheritsPart) validateBuildingTags(rawRelTags, true);
       const sanitizedOuterList = outerBuildingWayIds.map(
         (wid) => sanitizeTags(wayById.get(wid)?.tags) ?? {},
       );
@@ -1227,7 +1253,7 @@ export async function fetchOsmBuildingsSnapshot(options?: {
       throw new Error(`OSM_MULTIPOLYGON_VALIDATION_FAILED:${JSON.stringify([diagnostic])}`);
     }
   }
-  normalizeGeoJsonSource(check.collection, {
+  const normalized = normalizeGeoJsonSource(check.collection, {
     origin,
     datasetRevision: "osm-300m",
     source: {
@@ -1238,17 +1264,33 @@ export async function fetchOsmBuildingsSnapshot(options?: {
       observedAt: snapshot.fetchedAt,
     },
   });
+  for (const building of normalized.buildings) {
+    for (const part of building.parts ?? []) {
+      if (!surfaceContains(building.geometry, part.geometry)) {
+        throw new Error("BUILDING_PART_OUTSIDE_PARENT");
+      }
+    }
+  }
   return { snapshot, check };
 }
 
 function defaultSnapshotLockPath(resolvedTarget: string): string {
-  const targetDir = path.dirname(resolvedTarget);
-  if (
-    path.basename(targetDir) === "home-300m" &&
-    path.basename(path.dirname(targetDir)) === "data" &&
-    path.basename(path.dirname(path.dirname(targetDir))) === "pipeline"
-  ) {
-    return resolveRebuildLockPath(path.resolve(targetDir, "../../.."));
+  let targetDir = path.dirname(resolvedTarget);
+  try {
+    targetDir = realpathSync.native(targetDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const repoRoot = path.resolve(targetDir, "../../..");
+  const canonicalDir = path.join(repoRoot, "pipeline/data/home-300m");
+  if (targetDir === canonicalDir) return resolveRebuildLockPath(repoRoot);
+  if (targetDir.toLowerCase() === canonicalDir.toLowerCase()) {
+    const options = { bigint: true, throwIfNoEntry: false } as const;
+    const target = statSync(targetDir, options);
+    const canonical = statSync(canonicalDir, options);
+    if (target && canonical && target.dev === canonical.dev && target.ino === canonical.ino) {
+      return resolveRebuildLockPath(repoRoot);
+    }
   }
   return path.join(targetDir, ".home-300m-rebuild.lock.sqlite");
 }
@@ -1359,7 +1401,6 @@ export async function refreshOsmBuildingsSnapshot(options?: {
     options?.targetPath ??
       path.join(repoRoot, "pipeline/data/home-300m/osm-buildings-350m.offsets.json"),
   );
-  const lockPath = options?.lockPath ?? defaultSnapshotLockPath(resolvedTarget);
 
   const runAcquisition = async () => {
     if (!dryRun) {
@@ -1406,7 +1447,10 @@ export async function refreshOsmBuildingsSnapshot(options?: {
   if (dryRun) {
     return await runAcquisition();
   }
-  return await withRebuildLockAsync(lockPath, runAcquisition);
+  return await withRebuildLockAsync(
+    options?.lockPath ?? defaultSnapshotLockPath(resolvedTarget),
+    runAcquisition,
+  );
 }
 
 if ((import.meta as ImportMeta & { main?: boolean }).main) {

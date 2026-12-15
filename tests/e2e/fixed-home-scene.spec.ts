@@ -1,5 +1,17 @@
 import { expect, test, type Page } from "@playwright/test";
-import type { Camera, Scene, WebGLRenderer } from "three";
+import type { Camera, DirectionalLight, Scene, WebGLRenderer } from "three";
+
+// Camera telemetry puts private pose history in the DOM captured by Playwright traces.
+const telemetryTest = test.extend({ trace: "off" });
+
+const CAMERA_TELEMETRY_ATTRIBUTES = [
+  "data-frame-log",
+  "data-shadow-frame-log",
+  "data-camera-target",
+  "data-camera-distance",
+  "data-camera-yaw",
+  "data-camera-pitch",
+] as const;
 
 async function waitForRenderedHome(page: Page, qaTelemetry = false) {
   await page.goto(qaTelemetry ? "/?qa-telemetry=1" : "/");
@@ -40,7 +52,6 @@ interface SettledBudgetSample {
 }
 
 interface HighLifeBudgetSample {
-  poseSig: string;
   label: string;
   sampleCount: number;
   timeMinutes: number;
@@ -89,7 +100,7 @@ function parseShadowFrameLog(raw: string | null): ShadowFrameLogEntry[] {
     .filter((token) => token.length > 0)
     .map((token) => {
       const parts = token.split("|");
-      if (parts.length !== 15) throw Error(`Malformed frame log token: ${token}`);
+      if (parts.length !== 15) throw Error("Malformed frame log token");
       const epoch = Number(parts[0]);
       const drawCalls = Number(parts[1]);
       const triangles = Number(parts[2]);
@@ -103,7 +114,7 @@ function parseShadowFrameLog(raw: string | null): ShadowFrameLogEntry[] {
         (parts[3] !== "0" && parts[3] !== "1") ||
         (parts[4] !== "0" && parts[4] !== "1")
       ) {
-        throw Error(`Malformed frame log token: ${token}`);
+        throw Error("Malformed frame log token");
       }
       const targetParts = parts[5]!.split(",").map(Number);
       const distance = Number(parts[6]);
@@ -127,7 +138,7 @@ function parseShadowFrameLog(raw: string | null): ShadowFrameLogEntry[] {
         lifeRenderedAgents < 0 ||
         ![infillColorDraws, infillShadowDraws].every((n) => Number.isInteger(n) && n >= 0)
       ) {
-        throw Error(`Malformed frame log token: ${token}`);
+        throw Error("Malformed frame log token");
       }
       return {
         epoch,
@@ -225,11 +236,19 @@ async function waitForExpectedPresetPose(
   );
 }
 
+const DETAIL_BUDGETS = {
+  low: { drawCalls: 120, triangles: 400_000 },
+  mid: { drawCalls: 200, triangles: 800_000 },
+  high: { drawCalls: 400, triangles: 3_000_000 },
+} as const;
+
 async function waitForSettledDrawCalls(
   page: import("@playwright/test").Page,
   scene: import("@playwright/test").Locator,
   label: string,
   expectedPose?: ExpectedPresetPose,
+  expectedDetailTier: keyof typeof DETAIL_BUDGETS = "high",
+  tierChange?: { frameSeq: number; shadowEpoch: number },
   windowFrames = 4,
 ): Promise<SettledBudgetSample> {
   if (expectedPose) {
@@ -255,8 +274,11 @@ async function waitForSettledDrawCalls(
       if (!(drawCalls > 0)) return null;
       return {
         renderFrameSeq: seq,
+        drawCalls,
         frameLogRaw: el.getAttribute("data-frame-log"),
-        detailTier: el.getAttribute("data-detail-tier") ?? "mid",
+        shadowFrameLogRaw: el.getAttribute("data-shadow-frame-log"),
+        shadowUpdateEpoch: Number(el.getAttribute("data-shadow-update-epoch")?.trim() || NaN),
+        detailTier: el.getAttribute("data-detail-tier"),
         lifeTier: el.getAttribute("data-life-tier") ?? "low",
         lifeAgents: Number(el.getAttribute("data-life-agents") ?? "0"),
       };
@@ -271,20 +293,40 @@ async function waitForSettledDrawCalls(
     await windowHandle.dispose();
   }
   if (!windowSnapshot) throw Error("No settled render window");
+  const loggedFrames = parseFrameLog(windowSnapshot.frameLogRaw);
   const windowEntries = assertContiguousFrameWindow(
-    parseFrameLog(windowSnapshot.frameLogRaw),
+    loggedFrames,
     startSeq,
     windowSnapshot.renderFrameSeq,
     windowFrames,
   );
+  expect(windowSnapshot.detailTier).toBe(expectedDetailTier);
+  const detailBudget = DETAIL_BUDGETS[expectedDetailTier];
   let maxDrawCalls = 0;
   const maxDrawCallsByTier: Partial<Record<"low" | "mid" | "high", number>> = {};
-  for (const entry of windowEntries) {
+  let transitionEntries: ShadowFrameLogEntry[] = [];
+  if (tierChange) {
+    const transition = assertContiguousFrameWindow(loggedFrames, tierChange.frameSeq, startSeq, 1);
+    const firstTierFrame = transition.findIndex((entry) => entry.detailTier === expectedDetailTier);
+    expect(firstTierFrame).toBeGreaterThanOrEqual(0);
+    const refreshes = assertContiguousFrameWindow(
+      parseShadowFrameLog(windowSnapshot.shadowFrameLogRaw),
+      tierChange.shadowEpoch,
+      windowSnapshot.shadowUpdateEpoch,
+      1,
+    );
+    transitionEntries = [...transition.slice(firstTierFrame), ...refreshes];
+  }
+  for (const entry of [...transitionEntries, ...windowEntries]) {
     expect(entry.cameraSettled).toBe(true);
     expect(entry.atmosphereSettled).toBe(true);
     if (expectedPose) {
       expect(poseMatchesExpected(entry, expectedPose)).toBe(true);
     }
+    expect(entry.detailTier).toBe(expectedDetailTier);
+    expect(entry.drawCalls).toBeLessThanOrEqual(detailBudget.drawCalls);
+    expect(entry.triangles).toBeGreaterThan(0);
+    expect(entry.triangles).toBeLessThanOrEqual(detailBudget.triangles);
     expect(["low", "mid", "high"]).toContain(entry.lifeTier);
     const typedLifeTier = entry.lifeTier as "low" | "mid" | "high";
     const limit = typedLifeTier === "low" ? 120 : 200;
@@ -297,6 +339,7 @@ async function waitForSettledDrawCalls(
     );
   }
   const lastEntry = windowEntries[windowEntries.length - 1]!;
+  expect(windowSnapshot.drawCalls).toBe(lastEntry.drawCalls);
   expect(maxDrawCalls).toBeGreaterThan(0);
   for (const [tier, peak] of Object.entries(maxDrawCallsByTier)) {
     const tierLimit = tier === "low" ? 120 : 200;
@@ -392,52 +435,92 @@ async function assertHighLifePresetBudget(
       { timeout: 30000 },
     );
   }
-  const startState = await scene.evaluate((el) => ({
-    startSeq: Number(el.getAttribute("data-render-frame-seq") ?? "0"),
-    firstLifeClock: Number(el.getAttribute("data-life-clock") ?? "0"),
-  }));
-  const windowHandle = await page.waitForFunction(
-    ({ targetSeq, firstLifeClock }) => {
-      const el = document.querySelector('[data-testid="demo-scene"]');
-      if (!el) return null;
-      const seq = Number(el.getAttribute("data-render-frame-seq") ?? "0");
-      const lifeClock = Number(el.getAttribute("data-life-clock") ?? "0");
-      if (seq < targetSeq || !(lifeClock > firstLifeClock)) return null;
-      return {
-        renderFrameSeq: seq,
-        frameLogRaw: el.getAttribute("data-frame-log"),
-        cameraSettled: el.getAttribute("data-camera-settled"),
-        atmosphereSettled: el.getAttribute("data-atmosphere-settled"),
-        reducedMotion: el.getAttribute("data-reduced-motion"),
-        timeMinutes: Number(el.getAttribute("data-time-minutes") ?? "-1"),
-        weather: el.getAttribute("data-weather") ?? "",
-        detailTier: el.getAttribute("data-detail-tier"),
-        lifeTier: el.getAttribute("data-life-tier"),
-        lifeVisible: el.getAttribute("data-life-visible"),
-        infillMeshes: Number(el.getAttribute("data-infill-meshes") ?? "0"),
-        infillCount: Number(el.getAttribute("data-infill-count") ?? "0"),
-        infillOrigin: el.getAttribute("data-infill-origin"),
-        drawCalls: Number(el.getAttribute("data-draw-calls") ?? "0"),
-        shadowFrameDrawCalls: Number(el.getAttribute("data-shadow-frame-draw-calls") ?? "0"),
-        shadowFramePeakDrawCalls: Number(
-          el.getAttribute("data-shadow-frame-peak-draw-calls") ?? "0",
-        ),
-        triangles: Number(el.getAttribute("data-triangles") ?? "0"),
-        shadowFrameTriangles: Number(el.getAttribute("data-shadow-frame-triangles") ?? "0"),
-        shadowFramePeakTriangles: Number(
-          el.getAttribute("data-shadow-frame-peak-triangles") ?? "0",
-        ),
-        shadowUpdateEpoch: Number(el.getAttribute("data-shadow-update-epoch") ?? "0"),
-        shadowFrameLogRaw: el.getAttribute("data-shadow-frame-log"),
-        lifeAgents: Number(el.getAttribute("data-life-agents") ?? "0"),
-        lifeRenderedAgents: Number(el.getAttribute("data-life-rendered-agents") ?? "0"),
-        lifeClock,
-        poseSig: `${el.getAttribute("data-camera-target")}|${el.getAttribute("data-camera-distance")}|${el.getAttribute("data-camera-yaw")}|${el.getAttribute("data-camera-pitch")}`,
-      };
-    },
-    { targetSeq: startState.startSeq + sampleEpochs, firstLifeClock: startState.firstLifeClock },
-    { timeout: 30000, polling: "raf" },
-  );
+  const startState = await scene.evaluateHandle((el, frameCount) => {
+    const startSeq = Number(el.getAttribute("data-render-frame-seq") ?? "0");
+    const callsAttribute = "data-shadow-frame-draw-calls";
+    const trianglesAttribute = "data-shadow-frame-triangles";
+    const changes: MutationRecord[] = [];
+    const observer = new MutationObserver((batch) => changes.push(...batch));
+    observer.observe(el, {
+      attributes: true,
+      attributeFilter: [callsAttribute, trianglesAttribute],
+      attributeOldValue: true,
+    });
+    // Consecutive synchronous draws can overwrite a counter before the observer callback runs.
+    const peak = (attribute: string) => {
+      let maximum = Number(el.getAttribute(attribute)?.trim() || NaN);
+      for (const change of changes) {
+        if (change.attributeName === attribute) {
+          maximum = Math.max(maximum, Number(change.oldValue?.trim() || NaN));
+        }
+      }
+      return maximum;
+    };
+    return {
+      startSeq,
+      targetSeq: startSeq + frameCount,
+      firstLifeClock: Number(el.getAttribute("data-life-clock") ?? "0"),
+      observer,
+      readShadowPeaks() {
+        changes.push(...observer.takeRecords());
+        return { drawCalls: peak(callsAttribute), triangles: peak(trianglesAttribute) };
+      },
+    };
+  }, sampleEpochs);
+  const windowHandle = await page
+    .waitForFunction(
+      (start) => {
+        const { targetSeq, firstLifeClock } = start;
+        const el = document.querySelector('[data-testid="demo-scene"]');
+        if (!el) return null;
+        const seq = Number(el.getAttribute("data-render-frame-seq") ?? "0");
+        const lifeClock = Number(el.getAttribute("data-life-clock") ?? "0");
+        if (seq < targetSeq || !(lifeClock > firstLifeClock)) return null;
+        return {
+          startSeq: start.startSeq,
+          firstLifeClock,
+          windowShadowPeaks: start.readShadowPeaks(),
+          renderFrameSeq: seq,
+          frameLogRaw: el.getAttribute("data-frame-log"),
+          cameraSettled: el.getAttribute("data-camera-settled"),
+          atmosphereSettled: el.getAttribute("data-atmosphere-settled"),
+          reducedMotion: el.getAttribute("data-reduced-motion"),
+          timeMinutes: Number(el.getAttribute("data-time-minutes") ?? "-1"),
+          weather: el.getAttribute("data-weather") ?? "",
+          detailTier: el.getAttribute("data-detail-tier"),
+          lifeTier: el.getAttribute("data-life-tier"),
+          lifeVisible: el.getAttribute("data-life-visible"),
+          infillMeshes: Number(el.getAttribute("data-infill-meshes") ?? "0"),
+          infillCount: Number(el.getAttribute("data-infill-count") ?? "0"),
+          infillOrigin: el.getAttribute("data-infill-origin"),
+          drawCalls: Number(el.getAttribute("data-draw-calls") ?? "0"),
+          shadowFrameDrawCalls: Number(el.getAttribute("data-shadow-frame-draw-calls") ?? "0"),
+          shadowFramePeakDrawCalls: Number(
+            el.getAttribute("data-shadow-frame-peak-draw-calls")?.trim() || NaN,
+          ),
+          triangles: Number(el.getAttribute("data-triangles") ?? "0"),
+          shadowFrameTriangles: Number(el.getAttribute("data-shadow-frame-triangles") ?? "0"),
+          shadowFramePeakTriangles: Number(
+            el.getAttribute("data-shadow-frame-peak-triangles")?.trim() || NaN,
+          ),
+          shadowUpdateEpoch: Number(el.getAttribute("data-shadow-update-epoch") ?? "0"),
+          shadowFrameLogRaw: el.getAttribute("data-shadow-frame-log"),
+          lifeAgents: Number(el.getAttribute("data-life-agents") ?? "0"),
+          lifeRenderedAgents: Number(el.getAttribute("data-life-rendered-agents") ?? "0"),
+          lifeClock,
+          poseSig: `${el.getAttribute("data-camera-target")}|${el.getAttribute("data-camera-distance")}|${el.getAttribute("data-camera-yaw")}|${el.getAttribute("data-camera-pitch")}`,
+        };
+      },
+      startState,
+      { timeout: 30000, polling: "raf" },
+    )
+    .finally(async () => {
+      try {
+        await startState.evaluate((start) => start.observer.disconnect());
+      } finally {
+        await startState.dispose();
+      }
+    });
   let frameSample;
   try {
     frameSample = await windowHandle.jsonValue();
@@ -447,10 +530,18 @@ async function assertHighLifePresetBudget(
   if (!frameSample) throw Error("No high-life render window");
   const frameWindow = assertContiguousFrameWindow(
     parseFrameLog(frameSample.frameLogRaw),
-    startState.startSeq,
+    frameSample.startSeq,
     frameSample.renderFrameSeq,
     sampleEpochs,
   );
+  const lastFrame = frameWindow[frameWindow.length - 1]!;
+  expect(frameSample.poseSig === lastFrame.poseSig).toBe(true);
+  if (expectedPose) {
+    const matchesAnotherPreset = PRESET_EXPECTED_POSES.some(
+      ([, pose]) => pose !== expectedPose && poseMatchesExpected(lastFrame, pose),
+    );
+    expect(matchesAnotherPreset).toBe(false);
+  }
   expect(frameSample.cameraSettled).toBe("true");
   expect(frameSample.atmosphereSettled).toBe("true");
   expect(frameSample.reducedMotion).toBe("false");
@@ -468,6 +559,8 @@ async function assertHighLifePresetBudget(
   expect(frameSample.drawCalls).toBeLessThanOrEqual(200);
   expect(frameSample.triangles).toBeGreaterThan(0);
   expect(frameSample.triangles).toBeLessThanOrEqual(800_000);
+  expect(Number.isFinite(frameSample.shadowFramePeakDrawCalls)).toBe(true);
+  expect(Number.isFinite(frameSample.shadowFramePeakTriangles)).toBe(true);
   expect(frameSample.shadowFramePeakDrawCalls).toBeLessThanOrEqual(200);
   expect(frameSample.shadowFramePeakTriangles).toBeLessThanOrEqual(800_000);
 
@@ -495,9 +588,9 @@ async function assertHighLifePresetBudget(
     if (frameEntry.triangles > maxTriangles) maxTriangles = frameEntry.triangles;
   }
 
-  let maxShadowFrameDrawCalls = 0;
+  let maxShadowFrameDrawCalls = frameSample.windowShadowPeaks.drawCalls;
   let maxSettledShadowFrameDrawCalls = 0;
-  let maxShadowFrameTriangles = 0;
+  let maxShadowFrameTriangles = frameSample.windowShadowPeaks.triangles;
   let maxSettledShadowFrameTriangles = 0;
   const seenShadowEpochs = new Set<number>();
   const seenSettledShadowEpochs = new Set<number>();
@@ -557,11 +650,14 @@ async function assertHighLifePresetBudget(
     expect(frameSample.shadowUpdateEpoch).toBe(shadowExpectation.expectedEpoch);
     expect(frameSample.shadowFrameDrawCalls).toBe(0);
     expect(frameSample.shadowFrameTriangles).toBe(0);
-    expect(
-      logEntries.filter((entry) => entry.epoch > shadowExpectation.expectedEpoch),
-    ).toHaveLength(0);
+    expect(logEntries.some((entry) => entry.epoch > shadowExpectation.expectedEpoch)).toBe(false);
+    // Every frame in the sampled window passed both settlement checks above.
+    maxSettledShadowFrameDrawCalls = maxShadowFrameDrawCalls;
+    maxSettledShadowFrameTriangles = maxShadowFrameTriangles;
   }
-  expect(frameSample.lifeClock).toBeGreaterThan(startState.firstLifeClock);
+  expect(frameSample.shadowFramePeakDrawCalls).toBeGreaterThanOrEqual(maxShadowFrameDrawCalls);
+  expect(frameSample.shadowFramePeakTriangles).toBeGreaterThanOrEqual(maxShadowFrameTriangles);
+  expect(frameSample.lifeClock).toBeGreaterThan(frameSample.firstLifeClock);
   expect(maxDrawCalls).toBeLessThanOrEqual(200);
   expect(maxTriangles).toBeLessThanOrEqual(800_000);
   if (shadowExpectation.mode === "fresh") {
@@ -582,7 +678,6 @@ async function assertHighLifePresetBudget(
     expect(maxSettledShadowFrameTriangles).toBe(0);
   }
   return {
-    poseSig: frameSample.poseSig,
     label,
     sampleCount: frameWindow.length,
     timeMinutes: expectedAtmosphere.timeMinutes,
@@ -609,171 +704,325 @@ async function assertHighLifePresetBudget(
   };
 }
 
-test("owner-provided OSM neighborhood stays immutable across views and illustration resources remain stable", async ({
-  page,
-}) => {
-  const { root, scene } = await waitForRenderedHome(page);
-  const canvas = root.locator("canvas");
-  await expect(canvas).toHaveCount(1);
-  await expect(scene).toHaveAttribute("data-world-mode", "home");
-  await expect(scene).toHaveAttribute("data-world-buildings", "742");
-  await expect(scene).toHaveAttribute("data-world-roads", "138");
-  await expect(scene).toHaveAttribute("data-verification-status", "REAL_WORLD_NOT_VERIFIED");
-  await expect(scene).toHaveAttribute("data-active-worlds", "1");
-  await expect(scene).toHaveAttribute("data-illustrative-details", "true");
-  await expect(scene).toHaveAttribute("data-illustrative-instances", /^[1-9]\d*$/);
-  await expect(scene).toHaveAttribute("data-labels-visible", "false");
-  await expect(scene).toHaveAttribute("data-surroundings-tier", /^(low|mid)$/);
-  await expect(scene).toHaveAttribute("data-surroundings-trees", /^[1-9]\d*$/);
-  await expect(scene).toHaveAttribute("data-surroundings-props", /^[1-9]\d*$/);
-  await expect(scene).toHaveAttribute("data-massing-count", "727");
-  await expect(scene).toHaveAttribute("data-massing-origin", "estimated_procedural");
-  await expect(scene).toHaveAttribute("data-massing-balconies", "171");
-  await expect(scene).toHaveAttribute("data-massing-shops", "20");
-  await expect(scene).toHaveAttribute("data-infill-meshes", "2");
-  await expect(scene).toHaveAttribute("data-infill-count", "148");
-  await expect(scene).toHaveAttribute("data-infill-origin", "estimated_infill");
-  await expect(scene).toHaveAttribute("data-street-style-classes", "5");
-  await expect(scene).toHaveAttribute("data-street-trim-meshes", "1");
-  await expect(scene).toHaveAttribute("data-raised-sidewalk-meshes", "1");
-  expect(await scene.getAttribute("data-frame-log")).toBeNull();
-  expect(await scene.getAttribute("data-camera-target")).toBeNull();
-  expect(await scene.getAttribute("data-shadow-frame-log")).toBeNull();
-  await expect(scene).toHaveAttribute("data-shadow-frustum-half-size", /^[2-9]\d\d$/);
-  await expect(scene).toHaveAttribute("data-props-visible", "true");
-  const initialDrawCalls = Number(await scene.getAttribute("data-draw-calls"));
-  expect(Number.isFinite(initialDrawCalls)).toBe(true);
-  expect(initialDrawCalls).toBeLessThanOrEqual(200);
-  const revision = await scene.getAttribute("data-world-revision");
-  const resourceCounts: string[] = [];
-
-  for (let cycle = 0; cycle < 3; cycle++) {
-    await page.getByRole("radio", { name: "Mặt bằng", exact: true }).click();
-    await expect(page.locator("main")).toHaveAttribute("data-view-mode", "topdown");
-    await expect(scene).toHaveAttribute("data-camera-type", "OrthographicCamera");
-    await expect(scene).toHaveAttribute("data-illustrative-details", "false");
-    await expect(scene).toHaveAttribute("data-illustrative-instances", "0");
-    await expect(scene).toHaveAttribute("data-labels-visible", "true");
-    await expect(scene).toHaveAttribute("data-props-visible", "false");
-    await expect(scene).toHaveAttribute("data-world-revision", revision!);
-    await expect(scene).toHaveAttribute("data-active-worlds", "1");
+telemetryTest(
+  "owner-provided OSM neighborhood stays immutable across views and illustration resources remain stable",
+  async ({ page }) => {
+    await installInfillPixelProbe(page);
+    const { root, scene } = await waitForRenderedHome(page);
+    const exposedTelemetry = await scene.evaluate(
+      (el, attributes) => attributes.some((attribute) => el.hasAttribute(attribute)),
+      CAMERA_TELEMETRY_ATTRIBUTES,
+    );
+    expect(exposedTelemetry).toBe(false);
+    const canvas = root.locator("canvas");
     await expect(canvas).toHaveCount(1);
-
-    await page.getByRole("radio", { name: "Diorama", exact: true }).click();
-    await expect(page.locator("main")).toHaveAttribute("data-view-mode", "diorama");
-    await expect(scene).toHaveAttribute("data-camera-type", "PerspectiveCamera");
+    await expect(scene).toHaveAttribute("data-world-mode", "home");
+    await expect(scene).toHaveAttribute("data-world-buildings", "742");
+    await expect(scene).toHaveAttribute("data-world-roads", "138");
+    await expect(scene).toHaveAttribute("data-verification-status", "REAL_WORLD_NOT_VERIFIED");
+    await expect(scene).toHaveAttribute("data-active-worlds", "1");
     await expect(scene).toHaveAttribute("data-illustrative-details", "true");
     await expect(scene).toHaveAttribute("data-illustrative-instances", /^[1-9]\d*$/);
+    await expect(scene).toHaveAttribute("data-labels-visible", "false");
+    await expect(scene).toHaveAttribute("data-surroundings-tier", /^(low|mid)$/);
+    await expect(scene).toHaveAttribute("data-surroundings-trees", /^[1-9]\d*$/);
+    await expect(scene).toHaveAttribute("data-surroundings-props", /^[1-9]\d*$/);
+    await expect(scene).toHaveAttribute("data-massing-count", "727");
+    await expect(scene).toHaveAttribute("data-massing-origin", "estimated_procedural");
+    await expect(scene).toHaveAttribute("data-massing-balconies", "171");
+    await expect(scene).toHaveAttribute("data-massing-shops", "20");
+    await expect(scene).toHaveAttribute("data-infill-meshes", "2");
+    await expect(scene).toHaveAttribute("data-infill-count", "148");
+    await expect(scene).toHaveAttribute("data-infill-origin", "estimated_infill");
+    await expect(scene).toHaveAttribute("data-street-style-classes", "5");
+    await expect(scene).toHaveAttribute("data-street-trim-meshes", "1");
+    await expect(scene).toHaveAttribute("data-raised-sidewalk-meshes", "1");
+    await expect(scene).toHaveAttribute("data-shadow-frustum-half-size", /^[2-9]\d\d$/);
     await expect(scene).toHaveAttribute("data-props-visible", "true");
-    await expect(scene).toHaveAttribute("data-world-revision", revision!);
-    await expect(scene).toHaveAttribute("data-active-worlds", "1");
-    await expect(canvas).toHaveCount(1);
-    resourceCounts.push((await scene.getAttribute("data-memory-geometries")) ?? "missing");
-  }
+    const initialDrawCalls = Number(await scene.getAttribute("data-draw-calls"));
+    expect(Number.isFinite(initialDrawCalls)).toBe(true);
+    expect(initialDrawCalls).toBeLessThanOrEqual(200);
+    const revision = await scene.getAttribute("data-world-revision");
+    const resourceCounts: string[] = [];
 
-  await test.info().attach("fixed-home-resource-counts", {
-    contentType: "application/json",
-    body: JSON.stringify({
-      syntheticOnly: false,
-      source: "osm",
-      worldRevision: revision,
-      resourceCounts,
-    }),
-  });
-  expect(resourceCounts.every((count) => /^\d+$/.test(count))).toBe(true);
-  expect(new Set(resourceCounts).size).toBe(1);
-});
+    await page.getByRole("radio", { name: "Chiều", exact: true }).click();
+    await expect(scene).toHaveAttribute("data-time-minutes", "930");
+    await expect(scene).toHaveAttribute("data-atmosphere-settled", "true", { timeout: 30000 });
+    await expect(scene).toHaveAttribute("data-shadow-frame-draw-calls", /^[1-9]\d*$/);
+    for (let cycle = 0; cycle < 3; cycle++) {
+      await expect(canvas).toHaveAttribute("data-sun-shadow-active", "true");
+      const daylightEpoch = Number(await scene.getAttribute("data-shadow-update-epoch"));
+      expect(daylightEpoch).toBeGreaterThan(0);
+      await page.getByRole("radio", { name: "Mặt bằng", exact: true }).click();
+      await expect(page.locator("main")).toHaveAttribute("data-view-mode", "topdown");
+      await expect(scene).toHaveAttribute("data-camera-type", "OrthographicCamera");
+      await expect(scene).toHaveAttribute("data-illustrative-details", "false");
+      await expect(scene).toHaveAttribute("data-illustrative-instances", "0");
+      await expect(scene).toHaveAttribute("data-labels-visible", "true");
+      await expect(scene).toHaveAttribute("data-props-visible", "false");
+      await expect(scene).toHaveAttribute("data-world-revision", revision!);
+      await expect(scene).toHaveAttribute("data-active-worlds", "1");
+      await expect(canvas).toHaveCount(1);
+      await expect(canvas).toHaveAttribute("data-sun-shadow-active", "false");
+      await expect(scene).toHaveAttribute("data-shadow-frame-draw-calls", "0");
+      await expect(scene).toHaveAttribute("data-shadow-update-epoch", String(daylightEpoch));
+      if (cycle === 0) {
+        const changedPixels = await page.evaluate(() =>
+          (window as InfillProbeWindow).changedInfillPixels("plan-shadow"),
+        );
+        expect(changedPixels).toBe(0);
+      }
 
-test("detail tiers, street life toggle, and live reduced-motion stay within budget without geometry leaks", async ({
-  page,
-}) => {
-  const { scene } = await waitForRenderedHome(page, true);
-  const baselineMidGeometries = await scene.getAttribute("data-memory-geometries");
-  expect(baselineMidGeometries).toMatch(/^\d+$/);
+      await page.getByRole("radio", { name: "Diorama", exact: true }).click();
+      await expect(page.locator("main")).toHaveAttribute("data-view-mode", "diorama");
+      await expect(scene).toHaveAttribute("data-camera-type", "PerspectiveCamera");
+      await expect(scene).toHaveAttribute("data-illustrative-details", "true");
+      await expect(scene).toHaveAttribute("data-illustrative-instances", /^[1-9]\d*$/);
+      await expect(scene).toHaveAttribute("data-props-visible", "true");
+      await expect(scene).toHaveAttribute("data-world-revision", revision!);
+      await expect(scene).toHaveAttribute("data-active-worlds", "1");
+      await expect(canvas).toHaveCount(1);
+      await expect(canvas).toHaveAttribute("data-sun-shadow-active", "true");
+      await expect(scene).toHaveAttribute("data-shadow-frame-draw-calls", /^[1-9]\d*$/);
+      expect(Number(await scene.getAttribute("data-shadow-update-epoch"))).toBeGreaterThan(
+        daylightEpoch,
+      );
+      resourceCounts.push((await scene.getAttribute("data-memory-geometries")) ?? "missing");
+    }
 
-  const densityToggle = page.getByTestId("density-tier-cycle");
-  const lifeToggle = page.getByTestId("life-quick-toggle");
+    await test.info().attach("fixed-home-resource-counts", {
+      contentType: "application/json",
+      body: JSON.stringify({
+        syntheticOnly: false,
+        source: "osm",
+        worldRevision: revision,
+        resourceCounts,
+      }),
+    });
+    expect(resourceCounts.every((count) => /^\d+$/.test(count))).toBe(true);
+    expect(new Set(resourceCounts).size).toBe(1);
+  },
+);
 
-  await densityToggle.click();
-  await expect(scene).toHaveAttribute("data-detail-tier", "high");
-  await expect(scene).toHaveAttribute("data-surroundings-tier", "high");
-  await expect(scene).toHaveAttribute("data-surroundings-trees", "240");
-  await expect(scene).toHaveAttribute("data-surroundings-props", "333");
-  // Software WebGL (SwiftShader < 24 FPS) legitimately triggers P9's automatic FPS tier step-down.
-  await expect(scene).toHaveAttribute("data-life-tier", /^(low|mid|high)$/);
-  const budgetRecords: SettledBudgetSample[] = [];
-  budgetRecords.push(await waitForSettledDrawCalls(page, scene, "high-detail-initial"));
+telemetryTest(
+  "clears camera telemetry on disposal and ordinary startup on the same host",
+  async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await waitForRenderedHome(page);
+    await page.getByRole("link", { name: "Giới thiệu", exact: true }).click();
+    await expect(page).toHaveURL(/\/gioi-thieu$/);
+    await expect(page.getByTestId("demo-scene")).toHaveCount(0);
+    await setInfillView(page, false);
 
-  await densityToggle.click();
-  await expect(scene).toHaveAttribute("data-detail-tier", "low");
-  await expect(scene).toHaveAttribute("data-surroundings-tier", "low");
-  await expect(scene).toHaveAttribute("data-surroundings-trees", "150");
-  await expect(scene).toHaveAttribute("data-surroundings-props", "80");
+    const result = await page.evaluate(async (attributes) => {
+      const path = "/src/engine/demoScene.ts";
+      const source = performance
+        .getEntriesByType("resource")
+        .find((entry) => new URL(entry.name).pathname === path);
+      const { createDemoScene }: typeof import("../../src/engine/demoScene") = await import(
+        source?.name ?? path
+      );
+      const qaWindow = window as Window & { __HOME3D_QA_TELEMETRY__?: boolean };
+      const host = document.createElement("div");
+      const marker = document.createElement("div");
+      host.style.width = "128px";
+      host.style.height = "128px";
+      const exposed = () => attributes.filter((name) => host.hasAttribute(name));
+      let contextLost = false;
+      const onContextLost = () => {
+        contextLost = true;
+      };
+      let runtime: ReturnType<typeof createDemoScene> | undefined;
+      document.body.append(host);
+      try {
+        qaWindow.__HOME3D_QA_TELEMETRY__ = true;
+        runtime = createDemoScene(host, marker, onContextLost);
+        const optedInReady = await runtime.ready;
+        const populated = attributes.filter((name) => host.getAttribute(name)?.trim()).length;
+        runtime.dispose();
+        runtime = undefined;
+        const afterDispose = exposed();
 
-  await densityToggle.click();
-  await expect(scene).toHaveAttribute("data-detail-tier", "mid");
-  await expect(scene).toHaveAttribute("data-surroundings-tier", "mid");
-  await expect(scene).toHaveAttribute("data-memory-geometries", baselineMidGeometries!);
+        delete qaWindow.__HOME3D_QA_TELEMETRY__;
+        host.removeAttribute("data-render-frame-seq");
+        for (const name of attributes) host.setAttribute(name, "stale");
+        runtime = createDemoScene(host, marker, onContextLost);
+        const afterCreate = exposed();
+        const ordinaryReady = await runtime.ready;
+        return {
+          optedInReady,
+          populated,
+          afterDispose,
+          afterCreate,
+          ordinaryReady,
+          rendered: Number(host.dataset["renderFrameSeq"]) > 0,
+          afterReady: exposed(),
+          contextLost,
+        };
+      } finally {
+        delete qaWindow.__HOME3D_QA_TELEMETRY__;
+        runtime?.dispose();
+        host.remove();
+      }
+    }, CAMERA_TELEMETRY_ATTRIBUTES);
 
-  await densityToggle.click();
-  await expect(scene).toHaveAttribute("data-detail-tier", "high");
-  await page.getByRole("radio", { name: "Chiều", exact: true }).click();
-  await page.getByRole("radio", { name: "Nắng", exact: true }).click();
-  await expect(scene).toHaveAttribute("data-time-minutes", "930");
-  await expect(scene).toHaveAttribute("data-weather", "sunny");
-  const dayPresetPoses: string[] = [];
-  for (const [presetId, expectedPose] of PRESET_EXPECTED_POSES) {
-    await page.getByTestId("scene-extras-toggle").click();
-    await page.getByTestId(presetId).click();
-    const sample = await waitForSettledDrawCalls(page, scene, `day:${presetId}`, expectedPose);
-    budgetRecords.push(sample);
-    dayPresetPoses.push(sample.poseSig);
-  }
-  expect(new Set(dayPresetPoses).size).toBe(PRESET_EXPECTED_POSES.length);
-  await page.getByRole("radio", { name: "Tối", exact: true }).click();
-  await page.getByRole("radio", { name: "Mưa", exact: true }).click();
-  await expect(scene).toHaveAttribute("data-time-minutes", "1170");
-  await expect(scene).toHaveAttribute("data-weather", "storm");
-  const nightPresetPoses: string[] = [];
-  for (const [presetId, expectedPose] of PRESET_EXPECTED_POSES) {
-    await page.getByTestId("scene-extras-toggle").click();
-    await page.getByTestId(presetId).click();
-    const sample = await waitForSettledDrawCalls(
-      page,
-      scene,
-      `night-storm:${presetId}`,
-      expectedPose,
+    expect(result).toEqual({
+      optedInReady: "interactive",
+      populated: 6,
+      afterDispose: [],
+      afterCreate: [],
+      ordinaryReady: "interactive",
+      rendered: true,
+      afterReady: [],
+      contextLost: false,
+    });
+  },
+);
+
+telemetryTest(
+  "detail tiers, street life toggle, and live reduced-motion stay within budget without geometry leaks",
+  async ({ page }) => {
+    await page.clock.install();
+    const { scene } = await waitForRenderedHome(page, true);
+    const baselineMidGeometries = await scene.getAttribute("data-memory-geometries");
+    expect(baselineMidGeometries).toMatch(/^\d+$/);
+
+    const densityToggle = page.getByTestId("density-tier-cycle");
+    const lifeToggle = page.getByTestId("life-quick-toggle");
+
+    await page.getByRole("radio", { name: "Chiều", exact: true }).click();
+    await page.getByRole("radio", { name: "Nắng", exact: true }).click();
+    await expect(scene).toHaveAttribute("data-time-minutes", "930");
+    await expect(scene).toHaveAttribute("data-weather", "sunny");
+    await expect(scene).toHaveAttribute("data-atmosphere-settled", "true", { timeout: 30000 });
+    await expect(scene).toHaveAttribute("data-shadow-frame-draw-calls", /^[1-9]\d*$/);
+    const changeDetailTier = async () => {
+      const before = await scene.evaluate((el) => ({
+        frameSeq: Number(el.getAttribute("data-render-frame-seq")?.trim() || NaN),
+        shadowEpoch: Number(el.getAttribute("data-shadow-update-epoch")?.trim() || NaN),
+      }));
+      await densityToggle.click();
+      return before;
+    };
+    const beforeHigh = await changeDetailTier();
+    await expect(scene).toHaveAttribute("data-detail-tier", "high");
+    await expect(scene).toHaveAttribute("data-surroundings-tier", "high");
+    await expect(scene).toHaveAttribute("data-surroundings-trees", "240");
+    await expect(scene).toHaveAttribute("data-surroundings-props", "333");
+    // Software WebGL (SwiftShader < 24 FPS) legitimately triggers P9's automatic FPS tier step-down.
+    await expect(scene).toHaveAttribute("data-life-tier", /^(low|mid|high)$/);
+    const budgetRecords: SettledBudgetSample[] = [];
+    const highCalls = Number(await scene.getAttribute("data-draw-calls"));
+    expect(Number.isFinite(highCalls)).toBe(true);
+    expect(highCalls).toBeGreaterThan(0);
+    expect(highCalls).toBeLessThanOrEqual(200);
+    budgetRecords.push(
+      await waitForSettledDrawCalls(
+        page,
+        scene,
+        "high-detail-initial",
+        undefined,
+        "high",
+        beforeHigh,
+      ),
     );
-    budgetRecords.push(sample);
-    nightPresetPoses.push(sample.poseSig);
-  }
-  expect(new Set(nightPresetPoses).size).toBe(PRESET_EXPECTED_POSES.length);
-  await page.getByRole("radio", { name: "Chiều", exact: true }).click();
-  await page.getByRole("radio", { name: "Nắng", exact: true }).click();
-  await expect(scene).toHaveAttribute("data-time-minutes", "930");
-  await expect(scene).toHaveAttribute("data-weather", "sunny");
-  budgetRecords.push(await waitForSettledDrawCalls(page, scene, "restored-afternoon-sunny"));
-  await test.info().attach("fixed-home-preset-budget", {
-    contentType: "application/json",
-    body: JSON.stringify(budgetRecords, null, 2),
-  });
 
-  await lifeToggle.click();
-  await expect(scene).toHaveAttribute("data-life-visible", "false");
-  await expect(scene).toHaveAttribute("data-life-rendered-agents", "0");
-  await lifeToggle.click();
-  await expect(scene).toHaveAttribute("data-life-visible", "true");
-  await expect(scene).toHaveAttribute("data-life-rendered-agents", /^[1-9]\d*$/);
+    const beforeLow = await changeDetailTier();
+    await expect(scene).toHaveAttribute("data-detail-tier", "low");
+    await expect(scene).toHaveAttribute("data-surroundings-tier", "low");
+    await expect(scene).toHaveAttribute("data-surroundings-trees", "150");
+    await expect(scene).toHaveAttribute("data-surroundings-props", "80");
+    budgetRecords.push(
+      await waitForSettledDrawCalls(page, scene, "low-detail", undefined, "low", beforeLow),
+    );
 
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await expect(scene).toHaveAttribute("data-reduced-motion", "true");
-  const pausedClock = await scene.getAttribute("data-life-clock");
-  await page.waitForTimeout(350);
-  await expect(scene).toHaveAttribute("data-life-clock", pausedClock!);
-  await page.emulateMedia({ reducedMotion: "no-preference" });
-  await page.getByRole("radio", { name: "Chiều", exact: true }).click();
-  await expect(scene).toHaveAttribute("data-reduced-motion", "false");
-});
+    const beforeMid = await changeDetailTier();
+    await expect(scene).toHaveAttribute("data-detail-tier", "mid");
+    await expect(scene).toHaveAttribute("data-surroundings-tier", "mid");
+    await expect(scene).toHaveAttribute("data-memory-geometries", baselineMidGeometries!);
+    budgetRecords.push(
+      await waitForSettledDrawCalls(page, scene, "mid-detail", undefined, "mid", beforeMid),
+    );
+
+    const beforeHighReturn = await changeDetailTier();
+    await expect(scene).toHaveAttribute("data-detail-tier", "high");
+    budgetRecords.push(
+      await waitForSettledDrawCalls(
+        page,
+        scene,
+        "high-detail-return",
+        undefined,
+        "high",
+        beforeHighReturn,
+      ),
+    );
+    await page.getByRole("radio", { name: "Chiều", exact: true }).click();
+    await page.getByRole("radio", { name: "Nắng", exact: true }).click();
+    await expect(scene).toHaveAttribute("data-time-minutes", "930");
+    await expect(scene).toHaveAttribute("data-weather", "sunny");
+    const dayPresetPoses: string[] = [];
+    for (const [presetId, expectedPose] of PRESET_EXPECTED_POSES) {
+      await page.getByTestId("scene-extras-toggle").click();
+      await page.getByTestId(presetId).click();
+      const sample = await waitForSettledDrawCalls(page, scene, `day:${presetId}`, expectedPose);
+      budgetRecords.push(sample);
+      dayPresetPoses.push(sample.poseSig);
+    }
+    expect(new Set(dayPresetPoses).size).toBe(PRESET_EXPECTED_POSES.length);
+    await page.getByRole("radio", { name: "Tối", exact: true }).click();
+    await page.getByRole("radio", { name: "Mưa", exact: true }).click();
+    await expect(scene).toHaveAttribute("data-time-minutes", "1170");
+    await expect(scene).toHaveAttribute("data-weather", "storm");
+    const nightPresetPoses: string[] = [];
+    for (const [presetId, expectedPose] of PRESET_EXPECTED_POSES) {
+      await page.getByTestId("scene-extras-toggle").click();
+      await page.getByTestId(presetId).click();
+      const sample = await waitForSettledDrawCalls(
+        page,
+        scene,
+        `night-storm:${presetId}`,
+        expectedPose,
+      );
+      budgetRecords.push(sample);
+      nightPresetPoses.push(sample.poseSig);
+    }
+    expect(new Set(nightPresetPoses).size).toBe(PRESET_EXPECTED_POSES.length);
+    await page.getByRole("radio", { name: "Chiều", exact: true }).click();
+    await page.getByRole("radio", { name: "Nắng", exact: true }).click();
+    await expect(scene).toHaveAttribute("data-time-minutes", "930");
+    await expect(scene).toHaveAttribute("data-weather", "sunny");
+    budgetRecords.push(await waitForSettledDrawCalls(page, scene, "restored-afternoon-sunny"));
+    await test.info().attach("fixed-home-preset-budget", {
+      contentType: "application/json",
+      body: JSON.stringify(
+        budgetRecords,
+        (key, value) => (key === "poseSig" ? undefined : value),
+        2,
+      ),
+    });
+
+    await lifeToggle.click();
+    await expect(scene).toHaveAttribute("data-life-visible", "false");
+    await expect(scene).toHaveAttribute("data-life-rendered-agents", "0");
+    await lifeToggle.click();
+    await expect(scene).toHaveAttribute("data-life-visible", "true");
+    await expect(scene).toHaveAttribute("data-life-rendered-agents", /^[1-9]\d*$/);
+
+    await pauseAnimationClock(page);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(scene).toHaveAttribute("data-reduced-motion", "true");
+    const pausedClock = await scene.getAttribute("data-life-clock");
+    if (!pausedClock?.trim() || !Number.isFinite(Number(pausedClock))) {
+      throw new Error("Missing paused simulation clock");
+    }
+    await observeReducedMotion(page);
+    await expect(scene).toHaveAttribute("data-life-clock", pausedClock);
+    await page.clock.resume();
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.getByRole("radio", { name: "Chiều", exact: true }).click();
+    await expect(scene).toHaveAttribute("data-reduced-motion", "false");
+  },
+);
 
 async function triggerAfternoonShadowRefresh(
   page: import("@playwright/test").Page,
@@ -791,7 +1040,7 @@ async function triggerAfternoonShadowRefresh(
 }
 
 async function paceHighLifeFrames(page: Page) {
-  // Pace rAF + performance.now at 50 Hz (once per native vsync) so animated frames run under software WebGL2 without FPS tier downshift.
+  // The density budget measures rendered frames. A busy GPU can skip multiple animation ticks per frame.
   await page.addInitScript(() => {
     const origNow = performance.now.bind(performance);
     const origRaf = window.requestAnimationFrame.bind(window);
@@ -799,6 +1048,7 @@ async function paceHighLifeFrames(page: Page) {
     let frameOffset = 0;
     let callsInFrame = 0;
     let lastNativeTs = -1;
+    let lastRendered: string | undefined;
     const pacedNow = () => {
       callsInFrame += 1;
       const intra = Math.min(callsInFrame * 0.05, 1.0);
@@ -811,8 +1061,12 @@ async function paceHighLifeFrames(page: Page) {
     }
     window.requestAnimationFrame = (cb: FrameRequestCallback) =>
       origRaf((nativeTs) => {
-        if (nativeTs !== lastNativeTs) {
+        const rendered = document.querySelector<HTMLElement>('[data-testid="demo-scene"]')?.dataset[
+          "renderFrameSeq"
+        ];
+        if (nativeTs !== lastNativeTs && (rendered === undefined || rendered !== lastRendered)) {
           lastNativeTs = nativeTs;
+          lastRendered = rendered;
           frameOffset += 20;
           callsInFrame = 0;
         }
@@ -821,10 +1075,7 @@ async function paceHighLifeFrames(page: Page) {
   });
 }
 
-test("high-life full scene with infill stays within renderer draw-call budget across presets and weather", async ({
-  page,
-}) => {
-  test.setTimeout(360_000);
+async function checkHighLifeTransition(page: Page, presetIndex: number) {
   await paceHighLifeFrames(page);
   const { scene } = await waitForRenderedHome(page, true);
   await expect(scene).toHaveAttribute("data-reduced-motion", "false");
@@ -864,11 +1115,15 @@ test("high-life full scene with infill stays within renderer draw-call budget ac
   );
   expect(initialSample.shadowFrameDrawCalls).toBeGreaterThan(initialSample.minDrawCalls);
   const samples: HighLifeBudgetSample[] = [initialSample];
-  const dayPoses: string[] = [];
-  const dayShadowEpochs: number[] = [initialSample.shadowUpdateEpoch];
-  for (let presetIndex = 0; presetIndex < PRESET_EXPECTED_POSES.length; presetIndex += 1) {
+  const previous = PRESET_EXPECTED_POSES[presetIndex - 1];
+  if (previous) {
+    await setInfillView(page, false, previous[1]);
+    await waitForExpectedPresetPose(page, previous[1]);
+  }
+  await test.step("Refresh afternoon shadows after the preset settles", async () => {
     const [presetId, expectedPose] = PRESET_EXPECTED_POSES[presetIndex]!;
     const beforePresetEpoch = Number((await scene.getAttribute("data-shadow-update-epoch")) ?? "0");
+    expect(beforePresetEpoch).toBe(initialSample.shadowUpdateEpoch);
     await page.getByTestId("scene-extras-toggle").click();
     await page.getByTestId(presetId).click();
     await waitForExpectedPresetPose(page, expectedPose);
@@ -894,13 +1149,8 @@ test("high-life full scene with infill stays within renderer draw-call budget ac
     );
     expect(sample.shadowFrameDrawCalls).toBeGreaterThan(sample.minDrawCalls);
     samples.push(sample);
-    dayPoses.push(sample.poseSig);
-    dayShadowEpochs.push(sample.shadowUpdateEpoch);
-  }
-  expect(new Set(dayPoses).size).toBe(PRESET_EXPECTED_POSES.length);
-  for (let i = 1; i < dayShadowEpochs.length; i += 1) {
-    expect(dayShadowEpochs[i]!).toBeGreaterThan(dayShadowEpochs[i - 1]!);
-  }
+    expect(sample.shadowUpdateEpoch).toBeGreaterThan(initialSample.shadowUpdateEpoch);
+  });
 
   await page.getByRole("radio", { name: "Tối", exact: true }).click();
   await page.getByRole("radio", { name: "Mưa", exact: true }).click();
@@ -909,8 +1159,9 @@ test("high-life full scene with infill stays within renderer draw-call budget ac
   await expect(scene).toHaveAttribute("data-atmosphere-settled", "true", { timeout: 30000 });
   await expect(scene).toHaveAttribute("data-shadow-frame-draw-calls", "0", { timeout: 30000 });
   const nightShadowEpoch = Number((await scene.getAttribute("data-shadow-update-epoch")) ?? "0");
-  const nightPoses: string[] = [];
-  for (const [presetId, expectedPose] of PRESET_EXPECTED_POSES) {
+  await test.step("Fly to the next preset with inactive night shadows", async () => {
+    const nextIndex = (presetIndex + 1) % PRESET_EXPECTED_POSES.length;
+    const [presetId, expectedPose] = PRESET_EXPECTED_POSES[nextIndex]!;
     await page.getByTestId("scene-extras-toggle").click();
     await page.getByTestId(presetId).click();
     const sample = await assertHighLifePresetBudget(
@@ -922,9 +1173,7 @@ test("high-life full scene with infill stays within renderer draw-call budget ac
       expectedPose,
     );
     samples.push(sample);
-    nightPoses.push(sample.poseSig);
-  }
-  expect(new Set(nightPoses).size).toBe(PRESET_EXPECTED_POSES.length);
+  });
   const finalLifeClock = samples[samples.length - 1]!.lifeClock;
   expect(finalLifeClock).toBeGreaterThan(initialSample.lifeClock);
   expect(finalLifeClock).toBeGreaterThanOrEqual(0.5);
@@ -932,7 +1181,16 @@ test("high-life full scene with infill stays within renderer draw-call budget ac
     contentType: "application/json",
     body: JSON.stringify(samples, null, 2),
   });
-});
+}
+
+for (const presetIndex of PRESET_EXPECTED_POSES.keys()) {
+  telemetryTest(
+    `high-life full scene with infill stays within day and night budgets from preset ${presetIndex + 1}`,
+    async ({ page }) => {
+      await checkHighLifeTransition(page, presetIndex);
+    },
+  );
+}
 
 // Relative diorama targets, not additional user-facing presets or georeferences.
 const INFILL_VIEWS: ReadonlyArray<readonly [string, number, number]> = [
@@ -944,30 +1202,77 @@ const INFILL_VIEWS: ReadonlyArray<readonly [string, number, number]> = [
   ["SE-outer", 55, 250],
 ];
 
-type InfillProbeWindow = typeof window & { changedInfillPixels: () => number };
+type InfillProbeWindow = typeof window & {
+  changedInfillPixels: (control?: "plan-shadow") => Promise<number>;
+};
 
 async function installInfillPixelProbe(page: Page) {
   await page.addInitScript(() => {
     // Observe Three's live camera; compare the same simulation instant, outside the measured frames.
     const events = new EventTarget();
     Object.assign(window, { __THREE_DEVTOOLS__: events });
-    let live: { renderer: WebGLRenderer; scene: Scene; camera: Camera } | undefined;
+    interface LiveDraw {
+      renderer: WebGLRenderer;
+      scene: Scene;
+      camera: Camera;
+      moon: DirectionalLight | undefined;
+      sun: DirectionalLight | undefined;
+      lightSignature: string;
+      fog: Scene["fog"];
+    }
+    let live: LiveDraw | undefined;
     events.addEventListener("observe", (event) => {
       const object = (event as CustomEvent<Scene>).detail;
       if (!object.isScene) return;
       object.onAfterRender = (renderer, scene, camera) => {
-        if (!renderer.getRenderTarget()) live = { renderer, scene, camera };
+        if (renderer.getRenderTarget()) return;
+        const lights = scene.children.filter(
+          (child): child is DirectionalLight =>
+            child.type === "DirectionalLight" && child.visible && child.layers.test(camera.layers),
+        );
+        const sun = lights.find((light) => light.target.parent === scene);
+        renderer.domElement.dataset["sunShadowActive"] = String(
+          !!sun && renderer.shadowMap.enabled && sun.castShadow && sun.shadow.intensity > 0,
+        );
+        live = {
+          sun,
+          renderer,
+          scene,
+          camera,
+          moon: lights.find((light) => !light.castShadow && light.target.parent !== scene),
+          lightSignature: lights.map((light) => `${light.id}:${light.intensity}`).join("|"),
+          fog: scene.fog,
+        };
       };
     });
-    (window as InfillProbeWindow).changedInfillPixels = () => {
-      if (!live) throw Error("No live render");
-      const { renderer, scene, camera } = live;
+    (window as InfillProbeWindow).changedInfillPixels = async (control) => {
+      const path = "/src/engine/atmosphere/lightingPass.ts";
+      const source = performance
+        .getEntriesByType("resource")
+        .find((entry) => new URL(entry.name).pathname === path);
+      const { createLightingPasses }: typeof import("../../src/engine/atmosphere/lightingPass") =
+        await import(source?.name ?? path);
+      if (!live?.moon) throw new Error("Missing active moon in the live lighting pass");
+      const { renderer, scene, camera, lightSignature, fog, sun } = live;
+      const planControl = control === "plan-shadow";
+      if (!sun) throw new Error("Missing active sun in the live lighting pass");
+      if (planControl && (camera.type !== "OrthographicCamera" || sun.intensity <= 0)) {
+        throw new Error("Expected a lit plan view");
+      }
+      const lighting = createLightingPasses(renderer, scene, live.moon);
+      const draw = () => {
+        const previous = live;
+        lighting.render(scene, camera);
+        if (live === previous || live?.lightSignature !== lightSignature || live?.fog !== fog) {
+          throw new Error("Infill probe lighting differs from the live draw");
+        }
+      };
       const group = scene.getObjectByName("estimated-urban-infill");
       if (!group?.visible) throw Error("Infill not visible");
       const gl = renderer.getContext();
-      const size = 64;
+      const size = planControl ? Math.min(gl.drawingBufferWidth, gl.drawingBufferHeight) : 64;
       const sample = () => {
-        renderer.render(scene, camera);
+        draw();
         const pixels = new Uint8Array(size * size * 4);
         gl.readPixels(
           Math.floor((gl.drawingBufferWidth - size) / 2),
@@ -980,27 +1285,52 @@ async function installInfillPixelProbe(page: Page) {
         );
         return pixels;
       };
-      const withInfill = sample();
-      const unchanged = sample();
-      if (unchanged.some((value, index) => value !== withInfill[index])) {
-        throw new Error("Infill pixel control changed between identical renders");
+      const shadowIntensity = sun.shadow.intensity;
+      const receivers = planControl ? scene.getObjectsByProperty("receiveShadow", true) : [];
+      if (
+        planControl &&
+        (!sun.shadow.map || renderer.shadowMap.autoUpdate || renderer.shadowMap.needsUpdate)
+      ) {
+        throw new Error("Expected a cached daylight shadow map for the plan probe");
       }
       try {
-        group.visible = false;
-        const withoutInfill = sample();
-        let changed = 0;
-        for (let i = 0; i < withoutInfill.length; i += 4) {
+        const baseline = sample();
+        const unchanged = sample();
+        if (unchanged.some((value, index) => value !== baseline[index])) {
+          throw new Error("Infill pixel control changed between identical renders");
+        }
+        if (planControl) {
+          sun.shadow.intensity = 1;
+          const shadowed = sample();
+          for (const receiver of receivers) receiver.receiveShadow = false;
+          const unshadowed = sample();
           if (
-            withInfill[i] !== withoutInfill[i] ||
-            withInfill[i + 1] !== withoutInfill[i + 1] ||
-            withInfill[i + 2] !== withoutInfill[i + 2]
+            !shadowed.some(
+              (value, index) => index % 4 !== 3 && value > 0 && value < unshadowed[index]!,
+            )
+          ) {
+            throw new Error("Cached daylight shadows did not darken the plan sample");
+          }
+          sun.shadow.intensity = shadowIntensity;
+        } else {
+          group.visible = false;
+        }
+        const comparison = sample();
+        let changed = 0;
+        for (let i = 0; i < comparison.length; i += 4) {
+          if (
+            baseline[i] !== comparison[i] ||
+            baseline[i + 1] !== comparison[i + 1] ||
+            baseline[i + 2] !== comparison[i + 2]
           )
             changed++;
         }
         return changed;
       } finally {
+        for (const receiver of receivers) receiver.receiveShadow = true;
         group.visible = true;
-        renderer.render(scene, camera);
+        sun.shadow.intensity = shadowIntensity;
+        draw();
       }
     };
   });
@@ -1028,59 +1358,245 @@ async function setInfillView(page: Page, night: boolean, pose?: ExpectedPresetPo
 }
 
 for (const [label, x, z] of INFILL_VIEWS) {
-  test(`high-life infill: ${label} changes scene pixels within day and night frame budgets`, async ({
-    page,
-  }) => {
-    const pose = { target: [x, 6, z] as const, distance: 58, pitch: 0.95, yaw: -0.35 };
-    await paceHighLifeFrames(page);
-    await installInfillPixelProbe(page);
-    const { scene } = await waitForRenderedHome(page, true);
-    await setInfillView(page, true, pose);
-    await expect(scene).toHaveAttribute("data-shadow-frame-draw-calls", "0", { timeout: 30000 });
-    await expect(scene).toHaveAttribute("data-atmosphere-settled", "true", { timeout: 30000 });
-    const nightEpoch = Number(await scene.getAttribute("data-shadow-update-epoch"));
-    const night = await assertHighLifePresetBudget(
-      page,
-      scene,
-      `night-storm:${label}`,
-      { mode: "inactive", expectedEpoch: nightEpoch },
-      { timeMinutes: 1170, weather: "storm" },
-      pose,
-    );
-    const nightPixels = await page.evaluate(() =>
-      (window as InfillProbeWindow).changedInfillPixels(),
-    );
-    expect(nightPixels).toBeGreaterThan(0);
+  telemetryTest(
+    `high-life infill: ${label} changes scene pixels within day and night frame budgets`,
+    async ({ page }) => {
+      const pose = { target: [x, 6, z] as const, distance: 58, pitch: 0.95, yaw: -0.35 };
+      await paceHighLifeFrames(page);
+      await installInfillPixelProbe(page);
+      const { scene } = await waitForRenderedHome(page, true);
+      await setInfillView(page, true, pose);
+      await expect(scene).toHaveAttribute("data-shadow-frame-draw-calls", "0", { timeout: 30000 });
+      await expect(scene).toHaveAttribute("data-atmosphere-settled", "true", { timeout: 30000 });
+      const nightEpoch = Number(await scene.getAttribute("data-shadow-update-epoch"));
+      const night = await assertHighLifePresetBudget(
+        page,
+        scene,
+        `night-storm:${label}`,
+        { mode: "inactive", expectedEpoch: nightEpoch },
+        { timeMinutes: 1170, weather: "storm" },
+        pose,
+      );
+      const nightPixels = await page.evaluate(() =>
+        (window as InfillProbeWindow).changedInfillPixels(),
+      );
+      expect(nightPixels).toBeGreaterThan(0);
 
-    await setInfillView(page, false);
-    const day = await assertHighLifePresetBudget(
-      page,
-      scene,
-      `day:${label}`,
-      { mode: "fresh", minEpoch: nightEpoch + 1 },
-      { timeMinutes: 930, weather: "sunny" },
-      pose,
-    );
-    const dayPixels = await page.evaluate(() =>
-      (window as InfillProbeWindow).changedInfillPixels(),
-    );
-    expect(dayPixels).toBeGreaterThan(0);
-    await test.info().attach(`infill-${label}`, {
-      contentType: "application/json",
-      body: JSON.stringify({ day, dayPixels, night, nightPixels }),
-    });
-  });
+      await setInfillView(page, false);
+      const day = await assertHighLifePresetBudget(
+        page,
+        scene,
+        `day:${label}`,
+        { mode: "fresh", minEpoch: nightEpoch + 1 },
+        { timeMinutes: 930, weather: "sunny" },
+        pose,
+      );
+      const dayPixels = await page.evaluate(() =>
+        (window as InfillProbeWindow).changedInfillPixels(),
+      );
+      expect(dayPixels).toBeGreaterThan(0);
+      await test.info().attach(`infill-${label}`, {
+        contentType: "application/json",
+        body: JSON.stringify({ day, dayPixels, night, nightPixels }),
+      });
+    },
+  );
+}
+
+async function pauseAnimationClock(page: Page) {
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.pauseAt(new Date(now + 1_000));
+}
+
+async function observeReducedMotion(page: Page) {
+  const scene = page.getByTestId("demo-scene");
+  const before = Number(await scene.getAttribute("data-render-frame-seq"));
+  const { width, height } = page.viewportSize()!;
+  await page.setViewportSize({ width: width - 1, height });
+  await expect
+    .poll(async () => Number(await scene.getAttribute("data-render-frame-seq")))
+    .toBeGreaterThan(before);
+  // Each software animation interval includes a 48 ms timer and the next animation frame.
+  const observationMs = 2 * (48 + 16);
+  await page.clock.runFor(observationMs);
+  const resized = Number(await scene.getAttribute("data-render-frame-seq"));
+  await page.setViewportSize({ width, height });
+  await expect
+    .poll(async () => Number(await scene.getAttribute("data-render-frame-seq")))
+    .toBeGreaterThan(resized);
+  await page.clock.runFor(observationMs);
 }
 
 test("cold start under prefers-reduced-motion keeps street presence stationary", async ({
   page,
 }) => {
+  await page.clock.install();
   await page.emulateMedia({ reducedMotion: "reduce" });
   const { scene } = await waitForRenderedHome(page);
+  await pauseAnimationClock(page);
   await expect(scene).toHaveAttribute("data-reduced-motion", "true");
   await expect(scene).toHaveAttribute("data-life-agents", /^[1-9]\d*$/);
   await expect(scene).toHaveAttribute("data-life-rendered-agents", /^[1-9]\d*$/);
   await expect(scene).toHaveAttribute("data-life-clock", "0");
-  await page.waitForTimeout(350);
+  await observeReducedMotion(page);
   await expect(scene).toHaveAttribute("data-life-clock", "0");
+  await page.clock.resume();
+});
+
+telemetryTest(
+  "keeps settled storm fog when flying between perspective presets",
+  async ({ page }) => {
+    await page.addInitScript(() => {
+      const events = new EventTarget();
+      Object.assign(window, { __THREE_DEVTOOLS__: events });
+      events.addEventListener("observe", (event) => {
+        const candidate = (event as CustomEvent<Scene>).detail;
+        if (!candidate?.isScene) return;
+        const densities: number[] = [];
+        candidate.onAfterRender = (renderer, scene) => {
+          if (renderer.getRenderTarget()) return;
+          const canvas = renderer.domElement;
+          const fog = scene.fog;
+          const value = fog && "density" in fog ? fog.density : 0;
+          canvas.dataset["fogDensity"] = String(value);
+          const host = canvas.closest('[data-testid="demo-scene"]');
+          if (host?.getAttribute("data-camera-settled") === "false") {
+            densities.push(value);
+            canvas.dataset["flightFrames"] = String(densities.length);
+            canvas.dataset["flightFogStable"] = String(densities.every((n) => n === densities[0]));
+            canvas.dataset["flightFogDensity"] = String(densities[0]);
+          }
+        };
+      });
+    });
+    const { scene } = await waitForRenderedHome(page, true);
+    await page.getByRole("radio", { name: "Mưa", exact: true }).click();
+    await expect(scene).toHaveAttribute("data-weather", "storm");
+    await expect(scene).toHaveAttribute("data-atmosphere-settled", "true", { timeout: 30000 });
+    const canvas = scene.locator("canvas").first();
+    const density = await canvas.getAttribute("data-fog-density");
+    expect(Number(density)).toBeGreaterThan(0);
+    for (const [presetId, pose] of PRESET_EXPECTED_POSES.slice(0, 2)) {
+      await page.getByTestId("scene-extras-toggle").click();
+      const previousFrames = Number(await canvas.getAttribute("data-flight-frames"));
+      await page.getByTestId(presetId).click();
+      await waitForExpectedPresetPose(page, pose);
+      await expect(scene).toHaveAttribute("data-camera-settled", "true", { timeout: 30000 });
+      await expect(canvas).toHaveAttribute("data-fog-density", density!);
+      expect(Number(await canvas.getAttribute("data-flight-frames"))).toBeGreaterThan(
+        previousFrames,
+      );
+      await expect(canvas).toHaveAttribute("data-flight-fog-stable", "true");
+      await expect(canvas).toHaveAttribute("data-flight-fog-density", density!);
+    }
+  },
+);
+
+test("a busy GPU keeps the pending frame until a later animation tick", async ({ page }) => {
+  await page.addInitScript(() => {
+    if (!window.WebGL2RenderingContext) return;
+    const prototype = WebGL2RenderingContext.prototype;
+    const submit = prototype.fenceSync;
+    const poll = prototype.clientWaitSync;
+    const submitted = new WeakSet<WebGLSync>();
+    let watched: WebGLSync | null = null;
+    let watchedCanvas: HTMLCanvasElement | null = null;
+    let forcedTimeouts = 2;
+    let completed = false;
+    let currentTick: number | null = null;
+    let lastPollTick: number | null = null;
+    let invalidSequence = false;
+    const lastDrawTick = new WeakMap<WebGL2RenderingContext, number>();
+    const requestFrame = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = (callback) =>
+      requestFrame((timestamp) => {
+        currentTick = timestamp;
+        try {
+          callback(timestamp);
+        } finally {
+          currentTick = null;
+        }
+      });
+
+    for (const method of [
+      "drawArrays",
+      "drawElements",
+      "drawArraysInstanced",
+      "drawElementsInstanced",
+      "drawRangeElements",
+    ] as const) {
+      const draw: (...args: number[]) => void = prototype[method];
+      prototype[method] = function (this: WebGL2RenderingContext, ...args: number[]) {
+        draw.apply(this, args);
+        if (currentTick !== null) lastDrawTick.set(this, currentTick);
+        if (this.canvas === watchedCanvas && (!completed || currentTick !== lastPollTick)) {
+          invalidSequence = true;
+        }
+      };
+    }
+
+    prototype.fenceSync = function (condition, flags) {
+      const result = submit.call(this, condition, flags);
+      if (this.canvas === watchedCanvas) {
+        const resumed =
+          !invalidSequence &&
+          completed &&
+          result !== null &&
+          currentTick !== null &&
+          currentTick === lastPollTick &&
+          lastDrawTick.get(this) === currentTick;
+        document.documentElement.dataset["frameQueue"] = resumed ? "resumed" : "premature";
+        watchedCanvas = null;
+      } else if (
+        !watched &&
+        result &&
+        this.canvas instanceof HTMLCanvasElement &&
+        this.canvas.closest("#scene-root") !== null &&
+        this.canvas.isConnected
+      ) {
+        submitted.add(result);
+      }
+      return result;
+    };
+    prototype.clientWaitSync = function (sync, flags, timeout) {
+      // Startup can discard an unpolled fence while switching to the live scene.
+      if (
+        !watched &&
+        document.documentElement.dataset["frameQueue"] === "armed" &&
+        submitted.has(sync) &&
+        this.canvas instanceof HTMLCanvasElement &&
+        this.canvas.isConnected
+      ) {
+        watched = sync;
+        watchedCanvas = this.canvas;
+      }
+      if (sync === watched && this.canvas === watchedCanvas) {
+        if (
+          completed ||
+          currentTick === null ||
+          (lastPollTick !== null && currentTick <= lastPollTick) ||
+          lastDrawTick.get(this) === currentTick
+        ) {
+          invalidSequence = true;
+        }
+        lastPollTick = currentTick;
+        if (forcedTimeouts > 0) {
+          forcedTimeouts--;
+          return this.TIMEOUT_EXPIRED;
+        }
+        const result = poll.call(this, sync, flags, timeout);
+        completed = result === this.ALREADY_SIGNALED || result === this.CONDITION_SATISFIED;
+        return result;
+      }
+      return poll.call(this, sync, flags, timeout);
+    };
+  });
+
+  const { scene } = await waitForRenderedHome(page);
+  await expect(scene).toHaveAttribute("data-atmosphere-settled", "true");
+  await expect(scene).toHaveAttribute("data-life-visible", "true");
+  await page.evaluate(() => {
+    document.documentElement.dataset["frameQueue"] = "armed";
+  });
+  await expect(page.locator("html")).toHaveAttribute("data-frame-queue", "resumed");
 });

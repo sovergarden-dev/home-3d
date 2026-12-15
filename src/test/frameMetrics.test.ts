@@ -13,6 +13,11 @@ describe("frame metrics", () => {
       p95Ms: 20,
       longestMs: 20,
     });
+    expect(metrics.renderedFrames()).toBe(6);
+    expect(metrics.renderedFrames("idle")).toBe(0);
+    metrics.record(70, "idle");
+    expect(metrics.renderedFrames("idle")).toBe(1);
+    expect(metrics.renderedFrames("hidden")).toBe(0);
   });
   it("discards stale frames beyond its fixed sample capacity", () => {
     const metrics = createFrameMetrics(3);

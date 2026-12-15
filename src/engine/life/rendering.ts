@@ -417,18 +417,68 @@ const buildBus = (variant: THREE.BufferGeometry[], fixed: THREE.BufferGeometry[]
   }
 
   fixed.push(box(2.12, 0.22, 6.8, 0, 0.36, 0, trim));
-  fixed.push(box(2.14, 0.22, 0.14, 0, 0.48, 3.33, trim));
-  fixed.push(box(2.14, 0.22, 0.14, 0, 0.48, -3.33, trim));
+  fixed.push(box(2.158, 0.22, 0.14, 0, 0.48, 3.33, trim));
+  fixed.push(box(2.158, 0.22, 0.14, 0, 0.48, -3.33, trim));
 
-  variant.push(box(2.14, 0.86, 6.74, 0, 0.9, 0, 0xf5f6f8));
-  fixed.push(box(2.1, 0.9, 6.6, 0, 1.78, 0, glass));
-  variant.push(box(2.14, 0.92, 0.22, 0, 1.78, -3.26, 0xf2f4f7));
-  variant.push(box(2.14, 0.92, 0.18, 0, 1.78, 2.45, 0xf2f4f7));
-  variant.push(box(2.14, 0.92, 0.18, 0, 1.78, 0, 0xf2f4f7));
-  variant.push(box(2.14, 0.92, 0.18, 0, 1.78, -1.65, 0xf2f4f7));
-  variant.push(box(2.14, 0.28, 6.72, 0, 2.38, 0, 0xedf0f4));
+  const bodyCenter = 0.9;
+  const bodyHeight = 0.86;
+  const roofCenter = 2.38;
+  const roofHeight = 0.28;
+  const sill = bodyCenter + bodyHeight / 2;
+  const windowHeight = roofCenter - roofHeight / 2 - sill;
+  const windowCenter = sill + windowHeight / 2;
+  variant.push(box(2.14, bodyHeight, 6.74, 0, bodyCenter, 0, 0xf5f6f8));
+  fixed.push(box(2.1, windowHeight, 6.6, 0, windowCenter, 0, glass));
+  variant.push(box(2.14, windowHeight, 0.22, 0, windowCenter, -3.26, 0xf2f4f7));
+  variant.push(box(2.14, windowHeight, 0.18, 0, windowCenter, 2.45, 0xf2f4f7));
+  variant.push(box(2.14, windowHeight, 0.18, 0, windowCenter, 0, 0xf2f4f7));
+  variant.push(box(2.14, windowHeight, 0.18, 0, windowCenter, -1.65, 0xf2f4f7));
+  variant.push(box(2.14, roofHeight, 6.72, 0, roofCenter, 0, 0xedf0f4));
 
-  fixed.push(box(1.3, 0.22, 2.2, 0, 2.63, -0.35, acPod));
+  fixed.push(box(1.3, 0.2, 2.2, 0, 2.62, -0.35, acPod));
+  for (let vent = 0; vent < 7; vent++) {
+    fixed.push(box(1.02, 0.02, 0.12, 0, 2.73, -1.13 + vent * 0.26, 0x566267));
+  }
+
+  // Keep the seals, tail lights and access panel inside the bumper envelope.
+  const seal = 0x202b30;
+  const alloy = 0xadb8b5;
+  const rearFace = -3.37;
+  fixed.push(box(1.92, 0.88, 0.016, 0, 1.78, rearFace - 0.006, seal));
+  fixed.push(box(1.82, 0.77, 0.012, 0, 1.78, rearFace - 0.016, glass));
+  fixed.push(box(1.94, 0.055, 0.024, 0, 1.295, rearFace - 0.012, alloy));
+  fixed.push(box(0.62, 0.16, 0.012, 0, 0.71, rearFace - 0.006, 0xe6d5a1));
+  for (let slot = 0; slot < 4; slot++) {
+    fixed.push(box(1.13, 0.036, 0.014, 0, 0.9 + slot * 0.082, rearFace - 0.007, seal));
+  }
+  for (const side of [-1, 1]) {
+    fixed.push(box(0.14, 0.46, 0.014, 0.935 * side, 0.88, rearFace - 0.007, seal));
+    fixed.push(box(0.1, 0.095, 0.01, 0.935 * side, 1.035, rearFace - 0.019, 0xffb344));
+    fixed.push(box(0.1, 0.13, 0.01, 0.935 * side, 0.885, rearFace - 0.019, 0xba2f2b));
+    for (const pillar of [-2.38, -0.77, 0.86, 1.68]) {
+      fixed.push(box(0.035, windowHeight, 0.055, side * 1.049, windowCenter, pillar, seal));
+    }
+  }
+
+  const doorCenter = 1.08;
+  const leafWidth = 0.45;
+  const leafOffset = 0.246;
+  const frameHalfWidth = leafOffset + leafWidth / 2;
+  const addRails = (side: number, start: number, end: number) => {
+    const span = end - start;
+    const center = (start + end) / 2;
+    fixed.push(box(0.012, 0.058, span, side * 1.073, 1.25, center, alloy));
+    fixed.push(box(0.012, 0.038, span, side * 1.073, 2.27, center, seal));
+  };
+  const railEnd = 6.65 / 2;
+  addRails(1, -railEnd, railEnd);
+  addRails(-1, -railEnd, doorCenter - frameHalfWidth);
+  addRails(-1, doorCenter + frameHalfWidth, railEnd);
+  for (const leaf of [-1, 1]) {
+    const center = doorCenter + leaf * leafOffset;
+    fixed.push(box(0.032, 1.85, leafWidth, -1.06, 1.49, center, seal));
+    fixed.push(box(0.003, 1.12, 0.38, -1.0775, 1.74, center, glass));
+  }
   if (!low) {
     fixed.push(box(1.5, 0.24, 0.06, 0, 0.84, 3.36, 0x1b2026));
     fixed.push(box(1.4, 0.16, 0.06, 0, 2.36, 3.35, 0x1b242e));

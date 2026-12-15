@@ -1,5 +1,9 @@
 import { LIFE_DIMENSIONS } from "@/engine/life/dimensions";
-import { minDistanceToPolygon as distancePointToPolygon, planMassing } from "./planMassing";
+import {
+  minDistanceToPolygon as distancePointToPolygon,
+  planMassing,
+  type MassingPlan,
+} from "./planMassing";
 import {
   planMassingFacades,
   type MassingFacadePlan,
@@ -146,8 +150,8 @@ function boxMask(
   };
 }
 
-// Compact, manually reviewed urban block frontage masks in NW/SW across Chau Van Liem and outer 180-280 m blocks.
-// Excludes home/focal block [-62..40, -32..56], courtyard schools [-143..-105, -136..-98] & [215..240, -184..-110], and divided boulevard medians.
+// Frontage masks can extend into the focal block's bounding box. The placement checks below exclude the home radius and the actual surveyed footprints.
+// The reviewed masks also avoid school courtyards and divided boulevard medians.
 export const REVIEWED_URBAN_INFILL_MASKS: readonly UrbanInfillMask[] = [
   {
     id: "mask-nw-cvl-south",
@@ -450,31 +454,12 @@ function facadeInstanceFootprint(inst: PlannedFacadeInstance): PolygonGeometry |
   return closedRectPolygon([corner(-hx, -hz), corner(hx, -hz), corner(hx, hz), corner(-hx, hz)]);
 }
 
-export function planUrbanInfill(
+function indexInfillObstacles(
   world: WorldData,
   enrichment?: EnrichmentLayer | null,
-  options?: { masks?: readonly UrbanInfillMask[]; facadePlan?: MassingFacadePlan | null },
-): UrbanInfillPlan {
-  const seed = enrichment?.generator.seed ?? 20261202;
-  const homeCentre = surroundingsHomeCentre(world);
-  const homeExclusionRadius = Math.max(
-    DEFAULT_HOME_EXCLUSION_METRES,
-    enrichment?.generator.homeExclusionRadius ?? DEFAULT_HOME_EXCLUSION_METRES,
-  );
-  const homeDominanceRadius =
-    enrichment?.generator.homeDominanceRadius ?? DEFAULT_HOME_DOMINANCE_METRES;
-  const maxDominanceLevels = Math.max(
-    0,
-    Math.min(
-      4,
-      Math.floor(enrichment?.generator.homeMaxNeighbourLevels ?? DEFAULT_HOME_MAX_LEVELS),
-    ),
-  );
-  const masks = (options?.masks ?? REVIEWED_URBAN_INFILL_MASKS).map((mask) => ({
-    mask,
-    bounds: surfaceBounds(mask.polygon),
-  }));
-
+  massingPlan?: MassingPlan | null,
+  facadePlan?: MassingFacadePlan | null,
+) {
   const roadAndSidewalkGrid = buildRoadAndSidewalkGrid(world.roads);
   const bridgeGrid = buildBridgeGrid(world);
   const junctionGrid = new SpatialGrid<IndexedPolygon>();
@@ -498,8 +483,9 @@ export function planUrbanInfill(
       });
     }
   };
-  const massingPlan = enrichment ? planMassing(world, enrichment) : null;
-  const massingSourceIds = new Set(massingPlan?.items.map((item) => item.sourceBuildingId));
+  const resolvedMassingPlan =
+    massingPlan !== undefined ? massingPlan : enrichment ? planMassing(world, enrichment) : null;
+  const massingSourceIds = new Set(resolvedMassingPlan?.items.map((item) => item.sourceBuildingId));
   const buildingById = new Map(world.buildings.map((b) => [b.localId, b]));
   for (const building of world.buildings) {
     if (building.hidden) continue;
@@ -525,18 +511,18 @@ export function planUrbanInfill(
   for (const lot of world.lots) {
     insertSurface(lot.geometry, 0);
   }
-  if (massingPlan) {
-    for (const item of massingPlan.items) {
+  if (resolvedMassingPlan) {
+    for (const item of resolvedMassingPlan.items) {
       const sourceBuilding = buildingById.get(item.sourceBuildingId);
       if (!sourceBuilding || sourceBuilding.hidden) continue;
       insertSurface(item.footprint, sourceBuilding.baseElevation ?? 0);
     }
   }
   const resolvedFacadePlan =
-    options?.facadePlan !== undefined
-      ? options.facadePlan
-      : enrichment && massingPlan
-        ? planMassingFacades(world, enrichment, massingPlan)
+    facadePlan !== undefined
+      ? facadePlan
+      : enrichment && resolvedMassingPlan
+        ? planMassingFacades(world, enrichment, resolvedMassingPlan)
         : null;
   if (resolvedFacadePlan) {
     for (const inst of resolvedFacadePlan.instances) {
@@ -544,6 +530,44 @@ export function planUrbanInfill(
       if (footprint) insertSurface(footprint, 0);
     }
   }
+  return { roadAndSidewalkGrid, bridgeGrid, junctionGrid, obstacleGrid };
+}
+
+export function planUrbanInfill(
+  world: WorldData,
+  enrichment?: EnrichmentLayer | null,
+  options?: {
+    masks?: readonly UrbanInfillMask[];
+    massingPlan?: MassingPlan | null;
+    facadePlan?: MassingFacadePlan | null;
+  },
+): UrbanInfillPlan {
+  const seed = enrichment?.generator.seed ?? 20261202;
+  const homeCentre = surroundingsHomeCentre(world);
+  const homeExclusionRadius = Math.max(
+    DEFAULT_HOME_EXCLUSION_METRES,
+    enrichment?.generator.homeExclusionRadius ?? DEFAULT_HOME_EXCLUSION_METRES,
+  );
+  const homeDominanceRadius =
+    enrichment?.generator.homeDominanceRadius ?? DEFAULT_HOME_DOMINANCE_METRES;
+  const maxDominanceLevels = Math.max(
+    0,
+    Math.min(
+      4,
+      Math.floor(enrichment?.generator.homeMaxNeighbourLevels ?? DEFAULT_HOME_MAX_LEVELS),
+    ),
+  );
+  const masks = (options?.masks ?? REVIEWED_URBAN_INFILL_MASKS).map((mask) => ({
+    mask,
+    bounds: surfaceBounds(mask.polygon),
+  }));
+
+  const { roadAndSidewalkGrid, bridgeGrid, junctionGrid, obstacleGrid } = indexInfillObstacles(
+    world,
+    enrichment,
+    options?.massingPlan,
+    options?.facadePlan,
+  );
 
   const acceptedGrid = new SpatialGrid<IndexedPolygon>();
   const items: PlannedInfillBuilding[] = [];

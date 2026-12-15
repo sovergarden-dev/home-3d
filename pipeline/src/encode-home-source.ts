@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parsePackageGeoreference } from "../../src/world/packageGeoreference";
@@ -13,8 +13,14 @@ export function encodeGeoJsonSnapshot(input: string, output: string) {
   const relative = path.relative(realpathSync(root), rawPath);
   if (!(path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep)))
     throw new Error("HOME_SOURCE_INPUT_MUST_BE_EXTERNAL");
-  if (!output.endsWith(".offsets.json") || path.resolve(output) === rawPath)
-    throw new Error("HOME_SOURCE_OUTPUT_INVALID");
+  if (!output.endsWith(".offsets.json")) throw new Error("HOME_SOURCE_OUTPUT_INVALID");
+  const target = statSync(path.resolve(output), { bigint: true, throwIfNoEntry: false });
+  if (target) {
+    const source = statSync(rawPath, { bigint: true });
+    if (source.dev === target.dev && source.ino === target.ino) {
+      throw new Error("HOME_SOURCE_OUTPUT_INVALID");
+    }
+  }
   const companion = parsePackageGeoreference(
     readFileSync(path.join(root, "src/world/data/homeNeighborhood.georef.json"), "utf8"),
   );

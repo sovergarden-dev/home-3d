@@ -145,6 +145,35 @@ describe("P9 POV lifecycle", () => {
     controller.dispose();
   });
 
+  it.each(["walk", "ride"] as const)(
+    "uses the configured observer span for dynamic obstacle callbacks in %s mode",
+    (mode) => {
+      const camera = new THREE.PerspectiveCamera();
+      const eyeHeight = 1.2;
+      const obstacles = [
+        { minX: 1, maxX: 2, minZ: -1, maxZ: 1, minY: eyeHeight, maxY: 4 },
+        { minX: 3, maxX: 4, minZ: -1, maxZ: 1, minY: -2, maxY: 0 },
+        { minX: 5, maxX: 6, minZ: -1, maxZ: 1, minY: -1, maxY: 0.15 },
+      ];
+      const controller = createPovController({
+        camera,
+        canvas: canvasStub(),
+        world,
+        eyeHeight,
+        dynamicObstacles: () => obstacles,
+      });
+      try {
+        controller.setMode(mode);
+        controller.move({ x: 0, z: 1 });
+        for (let tick = 0; tick < 30; tick++) controller.update(0.1);
+        expect(camera.position.x).toBeCloseTo(4.65, 3);
+        expect(controller.diagnostics().collisions).toBeGreaterThan(0);
+      } finally {
+        controller.dispose();
+      }
+    },
+  );
+
   it("does not reattach orientation after stop while permission is pending", async () => {
     let resolve!: (value: "granted" | "denied") => void;
     const listeners = new Map<string, EventListener>();

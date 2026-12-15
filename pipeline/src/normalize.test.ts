@@ -9,6 +9,7 @@ import {
   renderedRoofAllowance,
 } from "../../src/world/geometry";
 import { assessWallHeight } from "../../src/world/wallHeight";
+import { fetchOsmBuildingsSnapshot } from "./fetch-home-300m-inputs";
 
 const origin = { longitude: 0.6, latitude: 0.4, altitude: 0 };
 
@@ -136,6 +137,7 @@ test("marks a level-derived wall height as inferred while keeping levels source-
   expect(building.attributes?.["levels"]?.quality).toBe("source_only");
   expect(building.wallHeight).toBe(6.4);
   expect(building.attributes?.["wallHeight"]?.quality).toBe("inferred");
+  expect(building.attributes?.["height"]).toBeUndefined();
 });
 
 test("keeps a building-part height unknown when neither height nor levels exist", () => {
@@ -1165,6 +1167,17 @@ test("normalizes min_height into baseElevation and remaining wallHeight while le
   expect(b908.parts?.[1]?.attributes?.["baseElevation"]?.quality).toBe("source_only");
   expect(b908.parts?.[1]?.wallHeight).toBeCloseTo(13.6, 6);
   expect(b908.parts?.[1]?.attributes?.["wallHeight"]?.quality).toBe("source_only");
+  for (const element of [b908, b908.parts![0]!]) {
+    expect(element.attributes?.["height"]).toMatchObject({
+      source: "osm",
+      quality: "source_only",
+      sourceRevision: "1",
+    });
+    expect(assessWallHeight(element, false)).toEqual({
+      status: "inferred",
+      renderedHeight: 13.6,
+    });
+  }
 
   const elevatedParent = {
     type: "Feature" as const,
@@ -1415,6 +1428,12 @@ test("preserves total source top elevation on pitched roofs with nonzero min_hei
   expect(b954.wallHeight + b954.roofHeight!).toBeCloseTo(10, 6);
   expect(b954.attributes?.["wallHeight"]?.quality).toBe("inferred");
   expect(b954.attributes?.["roofHeight"]?.quality).toBe("inferred");
+  for (const element of [b950, groundDefaultHippedPart, b954]) {
+    expect(element.attributes?.["height"]).toMatchObject({
+      source: "osm",
+      quality: "source_only",
+    });
+  }
   expect(assessWallHeight(b954, false)).toEqual({
     status: "inferred",
     renderedHeight: b954.wallHeight,
@@ -1590,12 +1609,19 @@ test("rejects impossible negative or inverted building vertical ranges", () => {
   };
 
   for (const props of [
+    { building: "yes", "building:levels": "2;3" },
+    { building: "yes", "building:levels": "unit2" },
+    { building: "yes", "building:levels": 25, "building:min_level": "1;2" },
+    { building: "yes", "building:levels": 5, "building:min_level": "1st" },
+    { building: "yes", levels: "3?", min_level: "1" },
+    { building: "yes", levels: 5, min_level: "1st" },
     { building: "yes", height: "-5" },
     { building: "yes", height: "0" },
     { building: "yes", height: "10", min_height: "15" },
     { building: "yes", height: "15", min_height: "15" },
     { building: "yes", height: "5", "building:min_level": "2" },
     { building: "yes", "building:levels": "2", "building:min_level": "3" },
+    { building: "yes", "building:levels": "2", "building:min_level": "3", height: "16" },
     { building: "yes", "building:levels": "2", "building:min_level": "3", min_height: "10" },
     { building: "yes", "building:levels": "0" },
     { building: "yes", min_height: "-1", height: "10" },
@@ -1726,7 +1752,7 @@ test("rejects impossible negative or inverted building vertical ranges", () => {
   expect(skyParent.parts?.[0]?.wallHeight).toBe(10);
 });
 
-test("accepts zero-wall pitched roofs when float subtraction underflows roof:height by epsilon", () => {
+function roofFixture() {
   const poly = {
     type: "Polygon" as const,
     coordinates: [
@@ -1744,6 +1770,11 @@ test("accepts zero-wall pitched roofs when float subtraction underflows roof:hei
     datasetRevision: "float-roof-only-test",
     source: { kind: "osm" as const, revision: "1", licence: "ODbL-1.0" },
   };
+  return { poly, opts };
+}
+
+test("accepts zero-wall pitched roofs when float subtraction underflows roof:height by epsilon", () => {
+  const { poly, opts } = roofFixture();
   const world = normalizeGeoJsonSource(
     {
       type: "FeatureCollection",
@@ -1800,6 +1831,192 @@ test("accepts zero-wall pitched roofs when float subtraction underflows roof:hei
     ),
   ).toThrow("GEOJSON_VERTICAL_RANGE_INVALID");
 });
+
+test("preserves the remaining wall storey when an inferred base reaches the eaves", () => {
+  const { poly, opts } = roofFixture();
+  const normalize = (height: number, minHeight?: number) =>
+    normalizeGeoJsonSource(
+      {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            geometry: poly,
+            properties: {
+              building: "yes",
+              height,
+              "building:levels": 6,
+              "building:min_level": 5,
+              "roof:shape": "gabled",
+              "roof:height": 2,
+              ...(minHeight === undefined ? {} : { min_height: minHeight }),
+            },
+          },
+        ],
+      },
+      opts,
+    ).buildings[0]!;
+
+  for (const height of [18, 18 + 5e-10]) {
+    const building = normalize(height);
+    expect(building.baseElevation).toBeCloseTo(40 / 3, 6);
+    expect(building.wallHeight).toBeCloseTo(8 / 3, 6);
+    expect(building.roofHeight).toBe(2);
+    expect(building.baseElevation! + building.wallHeight + building.roofHeight!).toBeCloseTo(
+      height,
+      9,
+    );
+    expect(building.attributes?.["baseElevation"]?.quality).toBe("inferred");
+    expect(building.attributes?.["wallHeight"]?.quality).toBe("inferred");
+    expect(building.attributes?.["roofHeight"]?.quality).toBe("source_only");
+  }
+
+  expect(normalize(18, 16)).toMatchObject({
+    baseElevation: 16,
+    wallHeight: 0,
+    roofHeight: 2,
+    attributes: {
+      baseElevation: { quality: "source_only" },
+      wallHeight: { quality: "source_only" },
+    },
+  });
+});
+
+for (const tag of ["building", "building:part"] as const) {
+  test(`derives the base of ${tag}=roof from the sourced top and roof thickness`, async () => {
+    const { poly, opts } = roofFixture();
+    const isPart = tag === "building:part";
+    const corners = poly.coordinates[0]!.slice(0, -1);
+    const nodes = corners.flatMap((corner, index) => {
+      const lon = corner[0]!;
+      const lat = corner[1]!;
+      const opposite = corners[(index + 2) % 4]!;
+      return [
+        { type: "node", id: index + 1, lon, lat },
+        {
+          type: "node",
+          id: index + 5,
+          lon: 2 * lon - opposite[0]!,
+          lat: 2 * lat - opposite[1]!,
+        },
+      ];
+    });
+    const parent = {
+      type: "way",
+      id: 10,
+      nodes: [5, 6, 7, 8, 5],
+      tags: { building: "yes", height: "12" },
+    };
+    const normalize = async (extra: Record<string, string> = {}, minLevel: string | null = "2") => {
+      const roof = {
+        type: "way",
+        id: 11,
+        nodes: [1, 2, 3, 4, 1],
+        tags: {
+          ...(isPart
+            ? { building: "yes", "building:part": "roof", "building:parent": "way/10" }
+            : { building: "roof" }),
+          "building:levels": "2",
+          ...(minLevel === null ? {} : { "building:min_level": minLevel }),
+          height: "8",
+          "roof:shape": "gabled",
+          "roof:height": "2",
+          ...extra,
+        },
+      };
+      const elements = isPart ? [...nodes, parent, roof] : [...nodes, roof];
+      const fetchFn = Object.assign(async () => Response.json({ elements }), {
+        preconnect: () => undefined,
+      });
+      const { check } = await fetchOsmBuildingsSnapshot({ origin: opts.origin, fetchFn });
+      const building = normalizeGeoJsonSource(check.collection, opts).buildings[0]!;
+      return isPart ? building.parts![0]! : building;
+    };
+
+    const roof = await normalize();
+    expect(roof).toMatchObject({
+      levels: 2,
+      baseElevation: 6,
+      wallHeight: 0,
+      roofHeight: 2,
+      roofType: "gabled",
+      attributes: {
+        baseElevation: { quality: "inferred" },
+        wallHeight: { quality: "inferred" },
+        roofHeight: { source: "osm", quality: "source_only" },
+      },
+    });
+    expect(renderedBuildingElementTopElevation(roof, 0, Infinity, undefined, false)).toEqual({
+      baseY: 6,
+      topY: 8,
+      heightKnown: true,
+    });
+    for (const minLevel of [null, "0"]) {
+      expect(await normalize({ "building:levels": "0" }, minLevel)).toMatchObject({
+        baseElevation: 6,
+        wallHeight: 0,
+        roofHeight: 2,
+      });
+    }
+    expect(await normalize({ height: "10" })).toMatchObject({
+      baseElevation: 8,
+      wallHeight: 0,
+      roofHeight: 2,
+    });
+    await expect(normalize({ min_height: "6.4" })).rejects.toThrow(
+      "GEOJSON_VERTICAL_RANGE_INVALID",
+    );
+    await expect(normalize({ "roof:height": "9" })).rejects.toThrow(
+      "GEOJSON_VERTICAL_RANGE_INVALID",
+    );
+  });
+
+  test(`keeps unmeasured ${tag}=roof thickness unknown when levels equal min_level`, () => {
+    const { poly, opts } = roofFixture();
+    const isPart = tag === "building:part";
+    const parent: GeoJsonFeature = {
+      type: "Feature",
+      id: "parent",
+      geometry: poly,
+      properties: { building: "yes", height: 12 },
+    };
+    const normalize = (height?: number) => {
+      const roof: GeoJsonFeature = {
+        type: "Feature",
+        geometry: poly,
+        properties: {
+          ...(isPart
+            ? { building: "yes", "building:part": "roof", "building:parent": parent.id }
+            : { building: "roof" }),
+          "building:levels": "2",
+          "building:min_level": "2",
+          "roof:levels": "1",
+          min_height: "9",
+          ...(height === undefined ? {} : { height }),
+        },
+      };
+      const world = normalizeGeoJsonSource(
+        { type: "FeatureCollection", features: isPart ? [parent, roof] : [roof] },
+        opts,
+      );
+      const building = world.buildings[0]!;
+      return isPart ? building.parts![0]! : building;
+    };
+
+    const roof = normalize();
+    expect(roof).toMatchObject({
+      levels: 2,
+      baseElevation: 9,
+      wallHeight: 0,
+      attributes: {
+        baseElevation: { quality: "source_only" },
+        wallHeight: { quality: "unknown" },
+      },
+    });
+    expect(roof.roofHeight).toBeUndefined();
+    expect(() => normalize(8)).toThrow("GEOJSON_VERTICAL_RANGE_INVALID");
+  });
+}
 
 test("preserves flat and non-prism roof-only parts with levels=0 and positive roof:height", () => {
   const poly = {
@@ -1917,6 +2134,26 @@ test("preserves flat and non-prism roof-only parts with levels=0 and positive ro
           },
           geometry: lPoly,
         },
+        ...[
+          { id: "zero-pitched", shape: "gabled", geometry: poly },
+          { id: "zero-flat", shape: "flat", geometry: poly },
+          { id: "zero-fallback", shape: "gabled", geometry: lPoly },
+        ].flatMap(({ id, shape, geometry }) =>
+          [undefined, 5, 9].map((base): GeoJsonFeature => ({
+            type: "Feature",
+            id: base === undefined ? id : id.replace("zero-", "equal-" + base + "-"),
+            geometry,
+            properties: {
+              "building:part": "roof",
+              "building:parent": "way/980",
+              "building:levels": base === undefined ? "0" : "2",
+              ...(base === undefined ? {} : { "building:min_level": "2" }),
+              min_height: String(base ?? 9),
+              "roof:shape": shape,
+              "roof:height": "2.5",
+            },
+          })),
+        ),
       ],
     },
     opts,
@@ -1973,6 +2210,39 @@ test("preserves flat and non-prism roof-only parts with levels=0 and positive ro
     topY: 11.5,
     heightKnown: true,
   });
+
+  for (const [id, reference] of [
+    ["zero-pitched", pitchedNoLevels],
+    ["zero-flat", flatNoLevels],
+    ["zero-fallback", nonPrismNoLevels],
+  ] as const) {
+    for (const base of [5, 9]) {
+      const elevated = parent.parts!.find((candidate) =>
+        candidate.localId.includes(id.replace("zero-", "equal-" + base + "-")),
+      )!;
+      expect(elevated.baseElevation).toBe(base);
+      expect(elevated.wallHeight).toBe(reference.wallHeight);
+      expect(elevated.roofHeight).toBe(reference.roofHeight);
+      expect(renderedBuildingElementTopElevation(elevated, 0)).toMatchObject({
+        baseY: base,
+        topY: base + 2.5,
+        heightKnown: true,
+      });
+    }
+    const part = parent.parts!.find((candidate) => candidate.localId.includes(id))!;
+    expect(part.levels).toBe(0);
+    expect(part.attributes?.["levels"]?.quality).toBe("source_only");
+    expect(part.baseElevation).toBe(reference.baseElevation);
+    expect(part.wallHeight).toBe(reference.wallHeight);
+    expect(part.roofHeight).toBe(reference.roofHeight);
+    expect(part.attributes?.["wallHeight"]).toEqual(reference.attributes?.["wallHeight"]);
+    expect(part.attributes?.["roofHeight"]).toEqual(reference.attributes?.["roofHeight"]);
+    expect(renderedBuildingElementTopElevation(part, 0)).toEqual({
+      baseY: 9,
+      topY: 11.5,
+      heightKnown: true,
+    });
+  }
 
   const nonRoofWorld = normalizeGeoJsonSource(
     {

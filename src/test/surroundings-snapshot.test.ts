@@ -185,11 +185,11 @@ describe("surroundings snapshot: privacy and tag allowlist (Aegis conditions 1â€
     const georef = JSON.parse(
       readFileSync(path.join(dataDir, "homeNeighborhood.georef.json"), "utf8"),
     ) as { origin: { latitude: number; longitude: number } };
-    expect(layerText).not.toContain(georef.origin.latitude.toFixed(4));
-    expect(layerText).not.toContain(georef.origin.longitude.toFixed(4));
-    expect(layerText).not.toMatch(/google|goo\.gl|maps\.app|street\s*view/i);
+    expect(layerText.includes(georef.origin.latitude.toFixed(4))).toBe(false);
+    expect(layerText.includes(georef.origin.longitude.toFixed(4))).toBe(false);
+    expect(/google|goo\.gl|maps\.app|street\s*view/i.test(layerText)).toBe(false);
     // No literal bbox: lat/lon need >= 4 decimals; every number in the layer has at most 2.
-    expect(layerText).not.toMatch(/\d+\.\d{3,}/);
+    expect(/\d+\.\d{3,}/.test(layerText)).toBe(false);
     walk(enrichmentDocument, (key, value) => {
       if (key === null && typeof value === "number")
         expect(Math.abs(value * 100 - Math.round(value * 100))).toBeLessThan(1e-6);

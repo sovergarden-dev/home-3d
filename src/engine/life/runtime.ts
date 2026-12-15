@@ -155,6 +155,8 @@ export function createLifeRuntime(options: {
           box.maxX = agent.x + x;
           box.minZ = agent.z - z;
           box.maxZ = agent.z + z;
+          box.minY = agent.y;
+          box.maxY = agent.y + dims.height;
           obstacles[count++] = box;
         }
       obstacles.length = count;

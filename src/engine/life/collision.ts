@@ -1,4 +1,5 @@
-import type { WorldData, SurfaceGeometry } from "@/world/schema";
+import { polygonsOf, signedRingArea } from "@/world/geometry";
+import type { LinearRing, WorldData, SurfaceGeometry } from "@/world/schema";
 
 export interface CollisionBox {
   minX: number;
@@ -87,44 +88,40 @@ function allPoints(world: WorldData): CollisionPoint[] {
 }
 export function buildCollisionBvh(world: WorldData, obstacles: CollisionBox[] = []): CollisionBvh {
   const segments: Segment[] = [];
-  const add = (geometry: SurfaceGeometry) =>
-    rings(geometry).forEach((ring) => {
-      for (let i = 0; i < ring.length; i++) {
-        const p = ring[i],
-          q = ring[(i + 1) % ring.length];
-        if (p && q && p.length >= 2 && q.length >= 2) {
-          const a = { x: p[0] as number, z: p[1] as number },
-            b = { x: q[0] as number, z: q[1] as number };
-          if ([a.x, a.z, b.x, b.z].every(Number.isFinite) && (a.x !== b.x || a.z !== b.z))
-            segments.push({ ax: a.x, az: a.z, bx: b.x, bz: b.z, box: boxFor(a, b) });
-        }
-      }
-    });
+  const addRing = (ring: LinearRing, hole: boolean) => {
+    // At exact contact the left normal must point into open space, including courtyards.
+    const flip = signedRingArea(ring) > 0 !== hole;
+    for (let i = 0; i < ring.length; i++) {
+      const start = ring[i]!;
+      const end = ring[(i + 1) % ring.length]!;
+      const [ax, az] = flip ? end : start;
+      const [bx, bz] = flip ? start : end;
+      if (![ax, az, bx, bz].every(Number.isFinite) || (ax === bx && az === bz)) continue;
+      segments.push({ ax, az, bx, bz, box: boxFor({ x: ax, z: az }, { x: bx, z: bz }) });
+    }
+  };
+  const add = (geometry: SurfaceGeometry) => {
+    for (const polygon of polygonsOf(geometry)) {
+      polygon.coordinates.forEach((ring, index) => addRing(ring, index > 0));
+    }
+  };
   world.buildings
     .filter((b) => !b.hidden)
     .forEach((b) => {
       add(b.geometry);
       b.parts?.forEach((p) => add(p.geometry));
     });
-  obstacles.forEach((o) => {
-    const corners: [number, number][] = [
-      [o.minX, o.minZ],
-      [o.maxX, o.minZ],
-      [o.maxX, o.maxZ],
-      [o.minX, o.maxZ],
-    ];
-    for (let i = 0; i < 4; i++) {
-      const a = corners[i]!,
-        b = corners[(i + 1) % 4]!;
-      segments.push({
-        ax: a[0],
-        az: a[1],
-        bx: b[0],
-        bz: b[1],
-        box: boxFor({ x: a[0], z: a[1] }, { x: b[0], z: b[1] }),
-      });
-    }
-  });
+  for (const o of obstacles) {
+    addRing(
+      [
+        [o.minX, o.minZ],
+        [o.maxX, o.minZ],
+        [o.maxX, o.maxZ],
+        [o.minX, o.maxZ],
+      ],
+      false,
+    );
+  }
   const points = allPoints(world).concat(
     obstacles.flatMap((o) => [
       { x: o.minX, z: o.minZ },
@@ -211,7 +208,7 @@ function visit(node: Node | null, result: MovementResult, radius: number) {
 }
 export function resolveMovement(
   bvh: CollisionBvh,
-  from: CollisionPoint,
+  from: CollisionPoint & Pick<CollisionBox, "minY" | "maxY">,
   delta: CollisionPoint,
   radius = 0.35,
   dynamicObstacles?: DynamicObstacles,
@@ -230,6 +227,8 @@ export function resolveMovement(
   const sx = (dx * scale) / steps,
     sz = (dz * scale) / steps;
   const moving = typeof dynamicObstacles === "function" ? dynamicObstacles() : dynamicObstacles;
+  const observerMinY = from.minY ?? -Infinity;
+  const observerMaxY = from.maxY ?? Infinity;
   for (let step = 0; step < steps; step++) {
     out.position.x += sx;
     out.position.z += sz;
@@ -237,6 +236,12 @@ export function resolveMovement(
       visit(bvh.root, out, radius);
       if (moving)
         for (const obstacle of moving) {
+          if (
+            (obstacle.maxY ?? Infinity) <= observerMinY ||
+            (obstacle.minY ?? -Infinity) >= observerMaxY
+          ) {
+            continue;
+          }
           const minX = obstacle.minX - radius,
             maxX = obstacle.maxX + radius,
             minZ = obstacle.minZ - radius,

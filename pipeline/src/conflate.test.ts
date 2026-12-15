@@ -3,6 +3,7 @@ import { buildWorldPackage } from "./build";
 import type { PipelineConfig } from "./config";
 import type { GeoJsonFeatureCollection } from "./normalize";
 import { surfaceBounds } from "../../src/world/geometry";
+import { parseWorldPackage } from "../../src/world/package";
 import { conflateWorlds, conflationBuildingsOverlap, type ConflationAction } from "./conflate";
 import type { Building, WorldData, WorldOverride } from "../../src/world/schema";
 
@@ -376,6 +377,112 @@ test("conflation preserves every supported secondary category and aggregates sou
   ]);
   expect(result.world.manifest.coverage.sourceCount).toBe(2);
 });
+
+test("mixed source metadata preserves legacy coverage and revision contributions", () => {
+  const named = world("named-dataset", "a");
+  named.manifest.licences = ["CC0-1.0"];
+  named.manifest.sources = [
+    { namespace: "named", kind: "synthetic", revision: "r1", licence: "CC0-1.0" },
+  ];
+  const legacy = world("legacy-1", "b");
+  legacy.buildings = [
+    polyBuilding("b", [
+      [8, 0],
+      [12, 0],
+      [12, 8],
+      [8, 8],
+    ]),
+  ];
+  const first = conflateWorlds([named, legacy], []);
+  expect(first.report.unresolved).toEqual([]);
+  expect(first.world.buildings.map((building) => building.localId)).toEqual(["a", "b"]);
+  expect(first.world.manifest.coverage.sourceCount).toBe(2);
+  expect(first.world.manifest.sources).toEqual(named.manifest.sources);
+  expect(first.world.manifest.datasetRevision).toBe("legacy-1+named@r1");
+  expect(conflateWorlds([first.world], []).world.manifest.coverage.sourceCount).toBe(2);
+
+  legacy.manifest.datasetRevision = "legacy-2";
+  const second = conflateWorlds([named, legacy], []);
+  expect(second.world.manifest.datasetRevision).toBe("legacy-2+named@r1");
+  expect(second.world.manifest.coverage.sourceCount).toBe(2);
+
+  const partial = structuredClone(first.world);
+  const additional = world("t".repeat(510), "c");
+  const nested = conflateWorlds([partial, additional], []).world.manifest;
+  partial.manifest.sources = [{ ...partial.manifest.sources![0]!, revision: "r2" }];
+  const revised = conflateWorlds([partial, additional], []).world.manifest;
+  expect(revised.datasetRevision).not.toBe(nested.datasetRevision);
+  expect(conflateWorlds([second.world, additional], []).world.manifest.datasetRevision).not.toBe(
+    nested.datasetRevision,
+  );
+  expect(nested.coverage.sourceCount).toBe(3);
+  expect(revised.coverage.sourceCount).toBe(3);
+  expect(revised.sources).toEqual(partial.manifest.sources);
+  expect(nested.datasetRevision.length <= 512).toBe(true);
+  expect(revised.datasetRevision.length <= 512).toBe(true);
+
+  const prefix = "z".repeat(510);
+  legacy.manifest.datasetRevision = prefix + "1";
+  const longFirst = conflateWorlds([named, legacy], []).world.manifest.datasetRevision;
+  legacy.manifest.datasetRevision = prefix + "2";
+  const longSecond = conflateWorlds([named, legacy], []).world.manifest.datasetRevision;
+  expect(longSecond).not.toBe(longFirst);
+  expect(longSecond.length <= 512).toBe(true);
+});
+
+function mixedRevision(revision: string, legacyRevision: string, namespace = "a") {
+  const named = world("named", "named");
+  named.manifest.licences = ["CC0-1.0"];
+  named.manifest.sources = [{ namespace, kind: "synthetic", revision, licence: "CC0-1.0" }];
+  const legacy = world(legacyRevision, "legacy");
+  const run = () => conflateWorlds([named, legacy], []).world.manifest;
+  const combined = run();
+  expect(combined.coverage.sourceCount).toBe(2);
+  expect(combined.datasetRevision.length <= 512).toBe(true);
+  expect(run().datasetRevision).toBe(combined.datasetRevision);
+  expect(conflateWorlds([legacy, named], []).world.manifest.datasetRevision).toBe(
+    combined.datasetRevision,
+  );
+  return combined.datasetRevision;
+}
+
+test("distinguishes embedded plus signs from mixed revision boundaries", () => {
+  expect(mixedRevision("1+beta", "z2")).not.toBe(mixedRevision("1", "beta+z2"));
+});
+
+test("distinguishes named revisions from legacy revisions with the same readable spelling", () => {
+  expect(mixedRevision("r1", "a@r2")).not.toBe(mixedRevision("r2", "a@r1"));
+  expect(mixedRevision("r1", "legacy")).toBe("a@r1+legacy");
+});
+
+test("preserves namespace and revision boundaries inside ambiguous contributions", () => {
+  expect(mixedRevision("b@r1", "legacy")).not.toBe(mixedRevision("r1", "legacy", "a@b"));
+});
+
+for (const metadata of ["complete", "legacy"]) {
+  test(`oversized ${metadata} revisions preserve the final source contribution`, () => {
+    const inputs = ["a", "b", "c", "d", "e"].map((letter) => {
+      const namespace = letter.repeat(120);
+      const input = world(namespace, `building-${letter}`);
+      if (metadata === "complete") {
+        input.manifest.licences = ["CC0-1.0"];
+        input.manifest.sources = [
+          { namespace, kind: "synthetic", revision: "r1", licence: "CC0-1.0" },
+        ];
+      }
+      return input;
+    });
+    const revision = () => conflateWorlds(inputs, []).world.manifest.datasetRevision;
+    const first = revision();
+    const last = inputs.at(-1)!.manifest;
+    if (last.sources) last.sources = [{ ...last.sources[0]!, revision: "r2" }];
+    else last.datasetRevision += "-r2";
+    const second = revision();
+    expect(second).not.toBe(first);
+    expect(first.length <= 512).toBe(true);
+    expect(second.length <= 512).toBe(true);
+  });
+}
 
 test("detects same-source overlaps for review, honors keep-both/suppress actions, and rejects reversed-ID chains", () => {
   const single = world("osm", "same-a");
@@ -1005,6 +1112,110 @@ test("conflation keeps vertically disjoint stacked footprints and suppresses onl
       reason: "auto-reciprocal-polygon-iou",
     }),
   );
+
+  for (const roofType of ["gabled", "hipped", "corrugated"] as const) {
+    const pitched: WorldData = {
+      ...groundKnownWorld,
+      buildings: [{ ...groundKnownWorld.buildings[0]!, roofType, roofHeight: 4 }],
+    };
+    const review = conflateWorlds([unknownGroundWorld, pitched], [], {
+      autoResolveReciprocal: true,
+    });
+    expect(review.world.buildings.map((building) => building.localId)).toEqual([
+      "unknown-ground",
+      "ground-12",
+    ]);
+    expect(review.world.buildings[1]?.roofType).toBe(roofType);
+    expect(review.report.resolved).toEqual([]);
+    expect(review.report.unresolved.map((candidate) => candidate.buildingIds)).toEqual([
+      ["unknown-ground", "ground-12"],
+    ]);
+  }
+});
+
+test("rejects suppression by a zero-thickness interior volume", () => {
+  const primary = world("primary", "main", "osm");
+  const secondary = world("secondary", "duplicate", "overture");
+  const rule = { primaryBuildingId: "main", duplicateBuildingId: "duplicate", reason: "reviewed" };
+  const merge = (span: number) =>
+    conflateWorlds([primary, secondary], [rule], {
+      resolveBuildingVolumes(building) {
+        const isMain = building.localId === "main";
+        const topY = isMain ? 4 + span : 10;
+        return [
+          {
+            geometry: building.geometry,
+            bounds: surfaceBounds(building.geometry),
+            baseY: isMain ? 4 : 0,
+            topY,
+            eaveY: topY,
+            hasPitchedRoof: false,
+          },
+        ];
+      },
+    });
+  expect(() => merge(0)).toThrow("CONFLATE_STALE_SUPPRESS_RULE");
+  expect(() => merge(0.00005)).toThrow("CONFLATE_STALE_SUPPRESS_RULE");
+  expect(merge(0.001).world.buildings.map((b) => b.localId)).toEqual(["main"]);
+});
+
+test("requires review for mixed height evidence while resolving equivalent finite volumes", () => {
+  const primary = world("primary", "composite", "osm");
+  const secondary = world("secondary", "single", "overture");
+  const { minX, maxX, minZ, maxZ } = surfaceBounds(primary.buildings[0]!.geometry);
+  const split = minX + (maxX - minX) * 0.9;
+  const compare = (mainTop: number, wingTop: number) =>
+    conflateWorlds([primary, secondary], [], {
+      autoResolveReciprocal: true,
+      resolveBuildingVolumes(building) {
+        const spans: [number, number, number][] =
+          building.localId === "composite"
+            ? [
+                [minX, split, mainTop],
+                [split, maxX, wingTop],
+              ]
+            : [[minX, maxX, 20]];
+        return spans.map(([left, right, topY]) => {
+          const geometry = polyBuilding(building.localId, [
+            [left, minZ],
+            [right, minZ],
+            [right, maxZ],
+            [left, maxZ],
+          ]).geometry;
+          return {
+            geometry,
+            bounds: surfaceBounds(geometry),
+            baseY: 0,
+            topY,
+            eaveY: topY,
+            hasPitchedRoof: false,
+          };
+        });
+      },
+    });
+
+  const mixed = compare(4, Infinity);
+  expect(mixed.world.buildings.map(({ localId }) => localId)).toEqual(["composite", "single"]);
+  expect(mixed.report.resolved).toEqual([]);
+  expect(mixed.report.unresolved).toEqual([
+    expect.objectContaining({
+      buildingIds: ["composite", "single"],
+      reason: "partial-or-asymmetric-overlap-review",
+    }),
+  ]);
+  expect(mixed.report.unresolved[0]?.coverA).toBeCloseTo(1, 6);
+  expect(mixed.report.unresolved[0]?.coverB).toBeCloseTo(1, 6);
+
+  const equivalent = compare(20, 20);
+  expect(equivalent.world.buildings.map(({ localId }) => localId)).toEqual(["composite"]);
+  expect(equivalent.report.resolved).toEqual([
+    {
+      primaryBuildingId: "composite",
+      duplicateBuildingId: "single",
+      reason: "auto-reciprocal-polygon-iou",
+    },
+  ]);
+  expect(equivalent.report.unresolved).toEqual([]);
 });
 
 test("conflation uses rendered part footprint area for small parents with large wings and explicit ground parts", () => {
@@ -1569,7 +1780,7 @@ test("excludes hidden buildings from automatic conflation matching and guards ex
   expect(explicitlyPruned.world.buildings.map((b) => b.localId)).toEqual(["visible-primary"]);
 });
 
-test("package conflation checks visible keep-both endpoints and overlaps after overrides", () => {
+function packageConflationFixture() {
   const config: PipelineConfig = {
     schemaVersion: "1.0",
     datasetRevision: "effective-conflation",
@@ -1599,6 +1810,11 @@ test("package conflation checks visible keep-both endpoints and overlaps after o
     })),
   };
   const [primary, neighbor] = buildWorldPackage(input, config).package.world.buildings;
+  return { input, config, primary, neighbor };
+}
+
+test("package conflation checks visible keep-both endpoints and overlaps after overrides", () => {
+  const { input, config, primary, neighbor } = packageConflationFixture();
   const keepBoth = [
     {
       primaryBuildingId: primary!.localId,
@@ -1639,6 +1855,225 @@ test("package conflation checks visible keep-both endpoints and overlaps after o
   const { conflation } = result.report;
   expect(conflation?.passesQualityGate).toBe(false);
   expect(conflation?.unresolved[0]?.buildingIds).toEqual([primary!.localId, neighbor!.localId]);
+
+  input.features[1]!.geometry = input.features[0]!.geometry;
+  expect(() => buildWorldPackage(input, config, { failOnUnresolvedConflation: true })).toThrow(
+    "PIPELINE_CONFLATION_UNRESOLVED",
+  );
+  const separation = { ...overlap, geometry: neighbor!.geometry };
+  const separated = apply(separation, []);
+  expect(separated.package.world.buildings).toHaveLength(2);
+  expect(separated.package.world.buildings[1]?.geometry).toEqual(primary!.geometry);
+  expect(separated.report.conflation).toEqual({
+    resolved: [],
+    unresolved: [],
+    passesQualityGate: true,
+  });
+
+  const kept = apply(separation);
+  expect(kept.package.world.buildings.map(({ localId }) => localId)).toEqual([
+    primary!.localId,
+    neighbor!.localId,
+  ]);
+  expect(kept.package.world.buildings[1]?.geometry).toEqual(primary!.geometry);
+  expect(kept.report.conflation).toEqual({
+    resolved: keepBoth,
+    unresolved: [],
+    passesQualityGate: true,
+  });
+  expect(() =>
+    apply(
+      { operation: "patch_building", featureId: neighbor!.localId, patch: { wallHeight: 7 } },
+      keepBoth,
+      false,
+    ),
+  ).toThrow("CONFLATE_KEEP_BOTH_NOT_SEPARABLE");
+});
+
+function suppressionFixture() {
+  const { input, config, primary, neighbor } = packageConflationFixture();
+  if (!primary || !neighbor) throw new Error("Expected two source buildings");
+  const rule = {
+    primaryBuildingId: primary.localId,
+    duplicateBuildingId: neighbor.localId,
+    action: "suppress" as const,
+    reason: "reviewed duplicate",
+  };
+  const apply = (patch: WorldOverride["patch"], allowNonOverlapping = false) =>
+    buildWorldPackage(input, config, {
+      conflationRules: [{ ...rule, allowNonOverlapping }],
+      autoResolveReciprocalConflation: true,
+      failOnUnresolvedConflation: true,
+      overrides: {
+        schemaVersion: "1.0",
+        overrides: [{ localId: "edit", revision: 1, reason: "fixture", patch }],
+      },
+    });
+  return { input, primary, neighbor, rule, apply };
+}
+
+test("requires suppression overlap in both the source and effective world unless opted in", () => {
+  const { input, primary, neighbor, rule, apply } = suppressionFixture();
+  const move = {
+    operation: "replace_building_geometry" as const,
+    featureId: primary.localId,
+    geometry: neighbor.geometry,
+  };
+  expect(() => apply(move)).toThrow("CONFLATE_STALE_SUPPRESS_RULE");
+  input.features[1]!.geometry = input.features[0]!.geometry;
+  expect(() => apply(move)).toThrow("CONFLATE_STALE_SUPPRESS_RULE");
+
+  const allowed = apply(move, true);
+  expect(allowed.package.world.buildings).toEqual([primary]);
+  expect(allowed.package.overrides?.overrides[0]?.patch).toEqual(move);
+  expect(allowed.report.conflation).toEqual({
+    resolved: [{ ...rule, allowNonOverlapping: true }],
+    unresolved: [],
+    passesQualityGate: true,
+  });
+  const opened = parseWorldPackage(JSON.stringify(allowed.package));
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) throw new Error(opened.errorCode);
+  expect(
+    JSON.stringify(opened.world.buildings[0]?.geometry) === JSON.stringify(neighbor.geometry),
+  ).toBe(true);
+});
+
+test("rejects an effectively hidden suppression primary even with non-overlap permission", () => {
+  const { input, primary, apply } = suppressionFixture();
+  input.features[1]!.geometry = input.features[0]!.geometry;
+  expect(() =>
+    apply(
+      { operation: "patch_building", featureId: primary.localId, patch: { hidden: true } },
+      true,
+    ),
+  ).toThrow("CONFLATE_HIDDEN_RULE_PRIMARY");
+});
+
+test("rejects overrides targeting a manually suppressed duplicate", () => {
+  const { input, neighbor, apply } = suppressionFixture();
+  input.features[1]!.geometry = input.features[0]!.geometry;
+  expect(() =>
+    apply({ operation: "patch_building", featureId: neighbor.localId, patch: { wallHeight: 7 } }),
+  ).toThrow("PIPELINE_OVERRIDE_FAILED:OVERRIDE_TARGET_NOT_FOUND");
+});
+
+function reciprocalSources() {
+  const { input, config, neighbor } = packageConflationFixture();
+  const sharedFootprint: GeoJsonFeatureCollection = {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: { building: "yes", height: "10", "roof:shape": "flat" },
+        geometry: input.features[0]!.geometry,
+      },
+    ],
+  };
+  const osmConfig: PipelineConfig = {
+    ...config,
+    source: { kind: "osm", namespace: "osm-fixture", revision: "r1", licence: "ODbL-1.0" },
+  };
+  const overtureConfig: PipelineConfig = {
+    ...config,
+    source: {
+      kind: "overture",
+      namespace: "overture-fixture",
+      revision: "r1",
+      licence: "ODbL-1.0",
+    },
+  };
+  return { input, neighbor, sharedFootprint, osmConfig, overtureConfig };
+}
+
+function reciprocalFixture() {
+  const { neighbor, sharedFootprint, osmConfig, overtureConfig } = reciprocalSources();
+  const reciprocalOptions = {
+    secondarySources: [{ source: sharedFootprint, config: overtureConfig }],
+    autoResolveReciprocalConflation: true,
+    failOnUnresolvedConflation: true,
+  };
+  const duplicate = buildWorldPackage(sharedFootprint, overtureConfig).package.world.buildings[0]!;
+  const automatic = buildWorldPackage(sharedFootprint, osmConfig, reciprocalOptions);
+  const winner = automatic.package.world.buildings[0]!;
+  const buildEdited = (patch: WorldOverride["patch"], failOnUnresolvedConflation = true) =>
+    buildWorldPackage(sharedFootprint, osmConfig, {
+      ...reciprocalOptions,
+      failOnUnresolvedConflation,
+      overrides: {
+        schemaVersion: "1.0",
+        overrides: [{ localId: "test-edit", revision: 1, reason: "fixture", patch }],
+      },
+    });
+  return { automatic, winner, duplicate, destination: neighbor!.geometry, buildEdited };
+}
+
+test("auto-resolves identical cross-provider buildings without overrides", () => {
+  const { automatic, winner, duplicate } = reciprocalFixture();
+  expect(automatic.package.world.buildings).toHaveLength(1);
+  expect(winner.provenance.source).toBe("osm");
+  expect(automatic.report.conflation).toEqual({
+    resolved: [
+      {
+        primaryBuildingId: winner.localId,
+        duplicateBuildingId: duplicate.localId,
+        reason: "auto-reciprocal-polygon-iou",
+      },
+    ],
+    unresolved: [],
+    passesQualityGate: true,
+  });
+});
+
+for (const target of ["winner", "duplicate"] as const) {
+  test(`keeps both source buildings when the ${target} moves away`, () => {
+    const pair = reciprocalFixture();
+    const { winner, duplicate } = pair;
+    const move = {
+      operation: "replace_building_geometry" as const,
+      featureId: pair[target].localId,
+      geometry: pair.destination,
+    };
+    const moved = pair.buildEdited(move);
+    expect(moved.package.world.buildings).toEqual([winner, duplicate]);
+    expect(moved.package.overrides?.overrides[0]?.patch).toEqual(move);
+    expect(moved.report.conflation).toEqual({
+      resolved: [],
+      unresolved: [],
+      passesQualityGate: true,
+    });
+  });
+
+  test(`reviews the effective overlap when the ${target} becomes taller`, () => {
+    const pair = reciprocalFixture();
+    const { winner, duplicate } = pair;
+    const raise = {
+      operation: "patch_building" as const,
+      featureId: pair[target].localId,
+      patch: { wallHeight: 25 },
+    };
+    const raised = pair.buildEdited(raise, false);
+    expect(raised.package.world.buildings).toEqual([winner, duplicate]);
+    expect(raised.package.overrides?.overrides[0]?.patch).toEqual(raise);
+    expect(raised.report.conflation).toEqual({
+      resolved: [],
+      unresolved: [expect.objectContaining({ buildingIds: [winner.localId, duplicate.localId] })],
+      passesQualityGate: false,
+    });
+    const opened = parseWorldPackage(JSON.stringify(raised.package));
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) throw new Error(opened.errorCode);
+    const edited = opened.world.buildings.find(({ localId }) => localId === raise.featureId);
+    expect(edited?.wallHeight).toBe(25);
+    expect(() => pair.buildEdited(raise)).toThrow("PIPELINE_CONFLATION_UNRESOLVED");
+  });
+}
+
+test("rejects an override left without a target by automatic suppression", () => {
+  const { duplicate, buildEdited } = reciprocalFixture();
+  expect(() =>
+    buildEdited({ operation: "patch_building", featureId: duplicate.localId, patch: {} }),
+  ).toThrow("PIPELINE_OVERRIDE_FAILED:OVERRIDE_TARGET_NOT_FOUND");
 });
 
 test("never auto-suppresses secondary buildings carrying surviving parts across Overture or Open Buildings", () => {
@@ -1878,4 +2313,119 @@ test("autoResolveReciprocal refuses to auto-suppress a duplicate that has an unr
     },
   ]);
   expect(withoutSameSourcePartner.report.unresolved).toEqual([]);
+});
+
+function effectivePartnerFixture() {
+  const { input, osmConfig, overtureConfig } = reciprocalSources();
+  const main = { ...input, features: [structuredClone(input.features[0]!)] };
+  const shifted = input.features[0]!.geometry;
+  if (shifted?.type !== "Polygon") throw new Error("Expected a polygon fixture");
+  const ring = shifted.coordinates[0]!;
+  const offset = (ring[1]![0]! - ring[0]![0]!) * 0.05;
+  for (const point of ring) point[0] = point[0]! + offset;
+
+  const secondarySources = [{ source: input, config: overtureConfig }];
+  const base = buildWorldPackage(main, osmConfig, { secondarySources }).package.world;
+  const [primary, duplicate, third] = base.buildings;
+  if (!primary || !duplicate || !third) throw new Error("Expected three source buildings");
+  const { minX, maxX, minZ, maxZ } = surfaceBounds(primary.geometry);
+  const width = maxX - minX;
+  const moveTo = (start: number, end: number) => {
+    const left = minX + start * width;
+    const right = minX + end * width;
+    const geometry = polyBuilding("destination", [
+      [left, minZ],
+      [right, minZ],
+      [right, maxZ],
+      [left, maxZ],
+    ]).geometry;
+    return {
+      localId: "move-third",
+      revision: 1,
+      reason: "fixture",
+      patch: {
+        operation: "replace_building_geometry" as const,
+        featureId: third.localId,
+        geometry,
+      },
+    };
+  };
+  const build = (overrides: WorldOverride[], failOnUnresolvedConflation = false) =>
+    buildWorldPackage(main, osmConfig, {
+      secondarySources,
+      autoResolveReciprocalConflation: true,
+      failOnUnresolvedConflation,
+      overrides: { schemaVersion: "1.0", overrides },
+    });
+  return { primary, duplicate, third, moveTo, build };
+}
+
+test("retains a reciprocal duplicate when a moved third building overlaps only that duplicate", () => {
+  const { primary, duplicate, third, moveTo, build } = effectivePartnerFixture();
+  const move = moveTo(1.025, 1.2);
+  const result = build([move]);
+  expect(result.package.world.buildings).toEqual([primary, duplicate, third]);
+  expect(result.package.overrides?.overrides[0]?.patch).toEqual(move.patch);
+  expect(result.report.conflation).toEqual({
+    resolved: [],
+    unresolved: [
+      expect.objectContaining({
+        buildingIds: [primary.localId, duplicate.localId],
+        reason: "same-source-partner-overlap-review",
+      }),
+      expect.objectContaining({
+        buildingIds: [duplicate.localId, third.localId],
+        reason: "same-source-overlap-review",
+      }),
+    ],
+    passesQualityGate: false,
+  });
+  expect(() => build([move], true)).toThrow("PIPELINE_CONFLATION_UNRESOLVED");
+});
+
+test("counts a new cross-provider partner before choosing a reciprocal match", () => {
+  const { primary, duplicate, third, moveTo, build } = effectivePartnerFixture();
+  const result = build([moveTo(-0.2, 0.025)]);
+  expect(result.package.world.buildings).toEqual([primary, duplicate, third]);
+  expect(result.report.conflation).toEqual({
+    resolved: [],
+    unresolved: [
+      expect.objectContaining({
+        buildingIds: [primary.localId, duplicate.localId],
+        reason: "one-to-many-overlap-review",
+      }),
+      expect.objectContaining({ buildingIds: [primary.localId, third.localId] }),
+    ],
+    passesQualityGate: false,
+  });
+});
+
+test("uses final override visibility and persists original survivors after automatic matching", () => {
+  const { primary, duplicate, third, moveTo, build } = effectivePartnerFixture();
+  const move = moveTo(1.025, 1.2);
+  const visibility = (revision: number, hidden: boolean): WorldOverride => ({
+    localId: `visibility-${revision}`,
+    revision,
+    reason: "fixture",
+    patch: { operation: "patch_building", featureId: third.localId, patch: { hidden } },
+  });
+  const result = build([visibility(3, true), visibility(2, false), move], true);
+  expect(result.package.world.buildings).toEqual([primary, third]);
+  expect(result.report.conflation).toEqual({
+    resolved: [
+      {
+        primaryBuildingId: primary.localId,
+        duplicateBuildingId: duplicate.localId,
+        reason: "auto-reciprocal-polygon-iou",
+      },
+    ],
+    unresolved: [],
+    passesQualityGate: true,
+  });
+  const opened = parseWorldPackage(JSON.stringify(result.package));
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) throw new Error(opened.errorCode);
+  const edited = opened.world.buildings.find(({ localId }) => localId === third.localId);
+  expect(edited?.hidden).toBe(true);
+  expect(JSON.stringify(edited?.geometry) === JSON.stringify(move.patch.geometry)).toBe(true);
 });

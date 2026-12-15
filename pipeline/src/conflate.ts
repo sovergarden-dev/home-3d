@@ -18,6 +18,7 @@ import type {
   WorldData,
   WorldSourceMetadata,
 } from "../../src/world/schema";
+import { sha256 } from "./identity";
 
 export type ConflationAction = "suppress" | "keep-both";
 
@@ -64,6 +65,7 @@ export interface ConflationOptions {
     syntheticWorld: boolean,
   ) => readonly ConflationBuildingVolume[] | undefined;
   protectedSurvivorIds?: ReadonlySet<string>;
+  pendingVolumeIds?: ReadonlySet<string>;
 }
 
 export interface ConflationResult {
@@ -131,7 +133,7 @@ function buildingVolumes(building: Building, syntheticWorld = false): BuildingVo
 }
 
 function verticalRangesOverlap(a: BuildingVolume, b: BuildingVolume): boolean {
-  return a.topY > b.baseY + VERTICAL_OVERLAP_EPSILON && b.topY > a.baseY + VERTICAL_OVERLAP_EPSILON;
+  return Math.min(a.topY, b.topY) - Math.max(a.baseY, b.baseY) > VERTICAL_OVERLAP_EPSILON;
 }
 
 function bounds2dOverlap(
@@ -326,16 +328,20 @@ function buildingVolumeOverlapMetrics(
   };
 }
 
-function sharesUniformBaseElevation(
+function canUseFootprintFallback(
   volumesA: readonly BuildingVolume[],
   volumesB: readonly BuildingVolume[],
 ): boolean {
   if (volumesA.length === 0 || volumesB.length === 0) return false;
   const baseY = volumesA[0]!.baseY;
-  return (
-    volumesA.every((v) => Math.abs(v.baseY - baseY) <= VERTICAL_OVERLAP_EPSILON) &&
-    volumesB.every((v) => Math.abs(v.baseY - baseY) <= VERTICAL_OVERLAP_EPSILON)
-  );
+  return [volumesA, volumesB].every((volumes) => {
+    const heightKnown = Number.isFinite(volumes[0]!.topY);
+    return volumes.every(
+      (volume) =>
+        Math.abs(volume.baseY - baseY) <= VERTICAL_OVERLAP_EPSILON &&
+        Number.isFinite(volume.topY) === heightKnown,
+    );
+  });
 }
 
 function cloneWorld(world: WorldData) {
@@ -597,7 +603,13 @@ export function conflateWorlds(
       if (metric.sameSource || removals.has(metric.a.localId) || removals.has(metric.b.localId)) {
         continue;
       }
-      if (protectedManualSurvivors.has(metric.b.localId)) continue;
+      if (
+        protectedManualSurvivors.has(metric.b.localId) ||
+        options.pendingVolumeIds?.has(metric.a.localId) ||
+        options.pendingVolumeIds?.has(metric.b.localId)
+      ) {
+        continue;
+      }
       if (metric.b.parts?.length) continue;
       if (unresolvedSameSourceIds.has(metric.b.localId)) continue;
       const key = conflationPairKey(metric.a.localId, metric.b.localId);
@@ -611,15 +623,15 @@ export function conflateWorlds(
         metric.coverA >= AUTO_MIN_COVER &&
         metric.coverB >= AUTO_MIN_COVER
       ) {
-        const volMetrics = buildingVolumeOverlapMetrics(metric.volumesA, metric.volumesB);
         const hasPitchedRoof =
           metric.volumesA.some((v) => v.hasPitchedRoof) ||
           metric.volumesB.some((v) => v.hasPitchedRoof);
+        if (hasPitchedRoof) continue;
+        const volMetrics = buildingVolumeOverlapMetrics(metric.volumesA, metric.volumesB);
         if (
           volMetrics === null
-            ? !sharesUniformBaseElevation(metric.volumesA, metric.volumesB)
-            : hasPitchedRoof ||
-              volMetrics.volIou < AUTO_MIN_IOU ||
+            ? !canUseFootprintFallback(metric.volumesA, metric.volumesB)
+            : volMetrics.volIou < AUTO_MIN_IOU ||
               volMetrics.volCoverA < AUTO_MIN_COVER ||
               volMetrics.volCoverB < AUTO_MIN_COVER
         ) {
@@ -692,18 +704,37 @@ export function conflateWorlds(
     sourceNamespaces.add(source.namespace);
   }
   const licences = [...new Set(worlds.flatMap((source) => source.manifest.licences))].sort();
-  const sourceCount =
-    sourceMetadata.length ||
-    worlds.reduce((sum, source) => sum + source.manifest.coverage.sourceCount, 0);
-  const revisionParts = sourceMetadata.length
-    ? sourceMetadata
-        .map((source: WorldSourceMetadata) => `${source.namespace}@${source.revision}`)
-        .sort()
-    : worlds.map((source) => source.manifest.datasetRevision);
+  const sourceCount = worlds.reduce(
+    (sum, { manifest }) =>
+      sum + Math.max(manifest.coverage.sourceCount, manifest.sources?.length ?? 0),
+    0,
+  );
+  const revisionParts = worlds.flatMap(({ manifest }) => {
+    const sources = manifest.sources ?? [];
+    const contributions = sources.map(({ namespace, revision }: WorldSourceMetadata) => [
+      "named",
+      namespace,
+      revision,
+    ]);
+    if (sources.length === 0 || sources.length < manifest.coverage.sourceCount) {
+      contributions.unshift(["legacy", manifest.datasetRevision]);
+    }
+    return contributions;
+  });
+  const ordered = (parts: string[]) => (sourceMetadata.length > 0 ? parts.sort() : parts);
+  const readableParts = revisionParts.map(([, ...fields]) => fields.join("@"));
+  const revisionLimit = 512;
+  let combinedRevision = ordered(readableParts).join("+");
+  if (
+    combinedRevision.length > revisionLimit ||
+    revisionParts.some((part) => part.some((field) => /[+@]/.test(field)))
+  ) {
+    const identities = revisionParts.map((part) => JSON.stringify(part));
+    combinedRevision = sha256(JSON.stringify(ordered(identities)));
+  }
   world.manifest = {
     ...world.manifest,
-    datasetRevision:
-      worlds.length === 1 ? world.manifest.datasetRevision : revisionParts.join("+").slice(0, 512),
+    datasetRevision: worlds.length === 1 ? world.manifest.datasetRevision : combinedRevision,
     isSynthetic: worlds.every((source) => source.manifest.isSynthetic),
     licences,
     ...(sourceMetadata.length > 0 ? { sources: sourceMetadata } : {}),

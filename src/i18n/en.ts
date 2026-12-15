@@ -176,7 +176,6 @@ export const en: Dict = {
     loaded: "Local package opened",
     error: "The local package could not be opened. Keep it on this device and try again.",
     heightUnknown: "Height unknown",
-    heightInferred: "inferred from levels",
     heightKnown: "from source",
     heightSynthetic: "synthetic data",
     heightUnknownNote:

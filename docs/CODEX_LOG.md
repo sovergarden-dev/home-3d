@@ -1,8 +1,10 @@
 # Nhật ký Codex — Phố Nhà Mình
 
-## Current 300 m neighborhood package
+## PR #54 — Gói khu phố trong bán kính 300 m
 
-The release manifest records 742 buildings, including 15 surveyed buildings, 307 from OSM, 6 from Overture and 414 from Open Buildings. Earlier entries describe the package at the time of each review. The current source counts and extraction limits are recorded in [the package manifest](../pipeline/data/home-300m/manifest.json).
+Gói hiện tại có 742 công trình gồm 15 công trình khảo sát, 307 từ OpenStreetMap, 6 từ Overture và 414 từ Google Open Buildings. Các mục trước ghi số liệu tại thời điểm kiểm tra từng phiên bản. [Bảng kê nguồn và phạm vi trích xuất](../pipeline/data/home-300m/manifest.json)
+
+Khi kiểm tra gói, đối chiếu năm mã băm chuẩn, tái dựng ngoại tuyến ở cả chế độ mặc định và `--exact-floats`, rồi giải mã ba tệp nguồn để so từng byte với bản gốc lưu riêng. Kiểm tra hình học bao gồm 404 đoạn vỉa hè và 148 khối nền minh họa. Phần đối chiếu với cảnh thật cần chủ dự án xác nhận.
 
 ## Hiện trạng
 

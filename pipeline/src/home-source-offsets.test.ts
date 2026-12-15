@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { parsePackageGeoreference } from "../../src/world/packageGeoreference";
@@ -37,7 +37,7 @@ test("multipolygon holes and Open Buildings location IDs stay relative, includin
   ];
   const feature = {
     type: "Feature",
-    properties: { source_record_id: sourceId, primary_dataset: "Synthetic" },
+    properties: { source_record_id: sourceId, primary_dataset: "Synthetic", confidence: 1 },
     geometry: { type: "MultiPolygon", coordinates: [[ring, ring], [ring]] },
   };
   const raw = JSON.stringify({ type: "FeatureCollection", features: [feature] });
@@ -66,27 +66,56 @@ test("unmarked raw inputs, unsupported layouts and unhandled location fields fai
   ).toThrow("HOME_SOURCE_OFFSETS_INVALID");
 });
 
+function syntheticOsmSnapshot(building: string | number = "yes") {
+  const nodes = [
+    [0, 0],
+    [1, 0],
+    [1, 1],
+    [0, 1],
+  ].map(([x, y], i) => ({
+    type: "node",
+    id: i + 1,
+    lon: origin.longitude + x! / 10000,
+    lat: origin.latitude + y! / 10000,
+  }));
+  const way = { type: "way", id: 10, nodes: [1, 2, 3, 4, 1], tags: { building } };
+  return { version: 0.6, elements: [...nodes, way] };
+}
+
+for (const building of [0, 1]) {
+  test(`rejects numeric OSM building tag ${building} during encoding`, () => {
+    const raw = JSON.stringify(syntheticOsmSnapshot(building));
+    expect(() => encodeHomeSource(raw, origin)).toThrow("HOME_SOURCE_OFFSETS_INVALID");
+  });
+
+  test(`rejects numeric OSM building tag ${building} during decoding`, () => {
+    const raw = JSON.stringify(syntheticOsmSnapshot());
+    const stored = JSON.parse(encodeHomeSource(raw, origin));
+    stored.elements.at(-1).tags.building = building;
+    expect(() => decodeHomeSource(JSON.stringify(stored), origin)).toThrow(
+      "HOME_SOURCE_OFFSETS_INVALID",
+    );
+  });
+}
+
+test("OSM offsets reject location-bearing licence text in both directions", () => {
+  const raw = JSON.stringify({ ...syntheticOsmSnapshot(), licence: "ODbL-1.0" });
+  const stored = encodeHomeSource(raw, origin);
+  expect(decodeHomeSource(stored, origin)).toBe(raw);
+  const invalidLicence = "latE7-" + origin.latitude * 1e7 + "-lonE7-" + origin.longitude * 1e7;
+  expect(() => encodeHomeSource(raw.replace("ODbL-1.0", invalidLicence), origin)).toThrow(
+    "HOME_SOURCE_OFFSETS_INVALID",
+  );
+  expect(() => decodeHomeSource(stored.replace("ODbL-1.0", invalidLicence), origin)).toThrow(
+    "HOME_SOURCE_OFFSETS_INVALID",
+  );
+});
+
 test("OSM acquisition publishes offsets, but reports the source byte hash", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "home-source-acquisition-"));
   try {
     const targetPath = path.join(dir, "osm.offsets.json");
-    const nodes = [
-      [0, 0],
-      [1, 0],
-      [1, 1],
-      [0, 1],
-    ].map(([x, y], i) => ({
-      type: "node",
-      id: i + 1,
-      lon: origin.longitude + x! / 10000,
-      lat: origin.latitude + y! / 10000,
-    }));
-    const elements = [
-      ...nodes,
-      { type: "way", id: 10, nodes: [1, 2, 3, 4, 1], tags: { building: "yes" } },
-    ];
-    const fetchFn = (async () =>
-      Response.json({ version: 0.6, elements })) as unknown as typeof fetch;
+    const fetchFn = (async () => Response.json(syntheticOsmSnapshot())) as typeof fetch;
     const result = await refreshOsmBuildingsSnapshot({ targetPath, origin, fetchFn });
     const stored = readFileSync(targetPath, "utf8");
     expect(JSON.parse(stored).elements[0].dLonE7).toBe(0);
@@ -216,14 +245,18 @@ test("rejects nested metadata, free-form relation members and unsanitized featur
     );
 });
 
-test("the offline GeoJSON conversion command writes only offsets and returns the original byte hash", () => {
+const runConversion = (input: string, output: string) =>
+  spawnSync(
+    process.execPath,
+    [path.join(import.meta.dir, "encode-home-source.ts"), input, output],
+    {
+      encoding: "utf8",
+    },
+  );
+
+function withConversionFixture(check: (dir: string, raw: string) => void) {
   const dir = mkdtempSync(path.join(tmpdir(), "home-source-convert-"));
-  const root = path.resolve(import.meta.dir, "../..");
   try {
-    const companion = parsePackageGeoreference(
-      readFileSync(path.join(root, "src/world/data/homeNeighborhood.georef.json"), "utf8"),
-    );
-    if (!companion) throw new Error("invalid companion");
     const raw =
       JSON.stringify({
         type: "FeatureCollection",
@@ -244,31 +277,201 @@ test("the offline GeoJSON conversion command writes only offsets and returns the
           },
         ],
       }) + "\n";
-    const input = path.join(dir, "source.geojson"),
-      output = path.join(dir, "source.offsets.json");
+    check(dir, raw);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+for (const viaAlias of [false, true]) {
+  test(`conversion preserves its raw input ${viaAlias ? "through a directory alias" : "at the same path"}`, () => {
+    withConversionFixture((dir, raw) => {
+      const sourceDir = path.join(dir, "source");
+      mkdirSync(sourceDir);
+      const input = path.join(sourceDir, "raw.offsets.json");
+      writeFileSync(input, raw);
+      const original = readFileSync(input);
+      const control = runConversion(input, path.join(dir, "converted.offsets.json"));
+      expect(control.status).toBe(0);
+      expect(control.stdout.trim()).toBe("sourceSha256 " + hash(raw));
+
+      let output = input;
+      if (viaAlias) {
+        const alias = path.join(dir, "alias");
+        symlinkSync(sourceDir, alias, process.platform === "win32" ? "junction" : "dir");
+        output = path.join(alias, path.basename(input));
+        expect(readFileSync(output)).toEqual(original);
+      }
+      const rejected = runConversion(input, output);
+      expect(rejected.status).toBe(1);
+      expect(rejected.stderr.trim()).toBe("HOME_SOURCE_OUTPUT_INVALID");
+      expect(readFileSync(input)).toEqual(original);
+    });
+  });
+}
+
+test("conversion rejects a distinct output with the wrong suffix", () => {
+  withConversionFixture((dir, raw) => {
+    const input = path.join(dir, "source.geojson");
     writeFileSync(input, raw);
-    const run = (...args: string[]) =>
-      spawnSync(
-        process.execPath,
-        [path.join(root, "pipeline/src/encode-home-source.ts"), ...args],
-        { encoding: "utf8" },
-      );
-    const ok = run(input, output);
+    const rejected = runConversion(input, path.join(dir, "other.geojson"));
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr.trim()).toBe("HOME_SOURCE_OUTPUT_INVALID");
+    expect(readFileSync(input, "utf8")).toBe(raw);
+  });
+});
+
+test("conversion rejects repository input before decoding it", () => {
+  withConversionFixture((dir, raw) => {
+    const input = path.resolve(import.meta.dir, "../data/home-300m/overture-ms-350m.offsets.json");
+    const output = path.join(dir, "existing.offsets.json");
+    const previous = encodeHomeSource(raw, origin);
+    writeFileSync(output, previous);
+    const rejected = runConversion(input, output);
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr.trim()).toBe("HOME_SOURCE_INPUT_MUST_BE_EXTERNAL");
+    expect(readFileSync(output, "utf8")).toBe(previous);
+  });
+});
+
+test("the offline GeoJSON conversion command writes only offsets and returns the original byte hash", () => {
+  withConversionFixture((dir, raw) => {
+    const root = path.resolve(import.meta.dir, "../..");
+    const companion = parsePackageGeoreference(
+      readFileSync(path.join(root, "src/world/data/homeNeighborhood.georef.json"), "utf8"),
+    );
+    if (!companion) throw new Error("invalid companion");
+    const input = path.join(dir, "source.geojson");
+    const output = path.join(dir, "source.offsets.json");
+    writeFileSync(input, raw);
+    const ok = runConversion(input, output);
     expect(ok.status).toBe(0);
     expect(ok.stdout.trim()).toBe("sourceSha256 " + hash(raw));
     const saved = readFileSync(output, "utf8");
     expect(decodeHomeSource(saved, companion.origin)).toBe(raw);
-    expect(run(input, input).status).toBe(1);
+    expect(runConversion(input, input).status).toBe(1);
     expect(readFileSync(input, "utf8")).toBe(raw);
-    expect(
-      run(path.join(root, "pipeline/data/home-300m/overture-ms-350m.offsets.json"), output).status,
-    ).toBe(1);
     writeFileSync(input, "invalid document");
-    const bad = run(input, output);
+    const bad = runConversion(input, output);
     expect(bad.status).toBe(1);
     expect(bad.stderr.trim()).toBe("HOME_SOURCE_OFFSETS_INVALID");
     expect(readFileSync(output, "utf8")).toBe(saved);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
+});
+
+test("provider identifiers and build fixture IDs retain their exact spelling through offsets", () => {
+  withConversionFixture((_dir, raw) => {
+    const feature = JSON.parse(raw).features[0];
+    const compact = hash("synthetic-shape").slice(0, 32);
+    const uuid = [
+      compact.slice(0, 8),
+      compact.slice(8, 12),
+      compact.slice(12, 16),
+      compact.slice(16, 20),
+      compact.slice(20),
+    ].join("-");
+    const ids = [
+      42,
+      "42",
+      "node/42",
+      "way/42",
+      "relation/42",
+      compact,
+      uuid,
+      "synthetic-shape",
+      "dup-0",
+      "gob-part-0",
+      "ms-precision-a",
+    ];
+    for (const licence of ["ODbL-1.0", "CC-BY-4.0", "CC0-1.0"]) {
+      const source = JSON.stringify({
+        type: "FeatureCollection",
+        licence,
+        features: ids.map((id) => ({ ...feature, id })),
+      });
+      const stored = encodeHomeSource(source, origin);
+      expect(JSON.parse(stored).features.map((item: { id: string | number }) => item.id)).toEqual(
+        ids,
+      );
+      expect(hash(decodeHomeSource(stored, origin))).toBe(hash(source));
+    }
+  });
+});
+
+test("rejects numeric category and parent fields before publishing provider offsets", () => {
+  withConversionFixture((dir, raw) => {
+    const input = path.join(dir, "source.geojson");
+    const output = path.join(dir, "source.offsets.json");
+    const valid = encodeHomeSource(raw, origin);
+    writeFileSync(output, valid);
+    for (const field of [
+      "type",
+      "building",
+      "building:part",
+      "roof:shape",
+      "roof",
+      "building:parent",
+    ]) {
+      for (const value of [origin.latitude, String(origin.longitude + 0.25)]) {
+        const source = JSON.parse(raw);
+        source.features[0].properties[field] = value;
+        expect(() => encodeHomeSource(JSON.stringify(source), origin)).toThrow(
+          "HOME_SOURCE_OFFSETS_INVALID",
+        );
+        const altered = JSON.parse(valid);
+        altered.features[0].properties[field] = value;
+        expect(() => decodeHomeSource(JSON.stringify(altered), origin)).toThrow(
+          "HOME_SOURCE_OFFSETS_INVALID",
+        );
+        if (field === "type") {
+          writeFileSync(input, JSON.stringify(source));
+          const rejected = runConversion(input, output);
+          expect(rejected.status).toBe(1);
+          expect(rejected.stderr.trim()).toBe("HOME_SOURCE_OFFSETS_INVALID");
+          expect(readFileSync(output, "utf8") === valid).toBe(true);
+        }
+      }
+    }
+  });
+});
+
+test("conversion rejects location-bearing IDs and licences before replacing a provider snapshot", () => {
+  withConversionFixture((dir, raw) => {
+    const input = path.join(dir, "source.geojson");
+    const output = path.join(dir, "source.offsets.json");
+    const convert = (id: string, licence?: string) => {
+      const source = JSON.parse(raw);
+      source.features[0].id = id;
+      source.licence = licence;
+      writeFileSync(input, JSON.stringify(source) + "\n");
+      return runConversion(input, output);
+    };
+    expect(convert("way/42").status).toBe(0);
+    const previous = readFileSync(output, "utf8");
+    expect(JSON.parse(previous).features[0].id).toBe("way/42");
+    const latitude = Math.abs(origin.latitude).toFixed(6).replace(".", "_");
+    const longitude = Math.abs(origin.longitude).toFixed(6).replace(".", "_");
+    const hemisphereId = `${origin.latitude < 0 ? "S" : "N"}${latitude}_${origin.longitude < 0 ? "W" : "E"}${longitude}`;
+    const labelledLicence = `latE7-${Math.round(origin.latitude * 1e7)}-lonE7-${Math.round(origin.longitude * 1e7)}`;
+    const validOffsets = encodeHomeSource(raw, origin);
+    for (const [id, licence] of [
+      [`lat_${origin.latitude * 1e7}_lon_${origin.longitude * 1e7}`, undefined],
+      [`feature_${origin.latitude * 1e7}_${origin.longitude * 1e7}`, undefined],
+      [`latitudeE7_${origin.latitude * 1e7}`, undefined],
+      [hemisphereId, undefined],
+      [["synthetic", "street", "name", 123].join("-"), undefined],
+      ["way/42", labelledLicence],
+    ] as const) {
+      const rejected = convert(id, licence);
+      expect(rejected.status).toBe(1);
+      expect(rejected.stderr.trim()).toBe("HOME_SOURCE_OFFSETS_INVALID");
+      expect(readFileSync(output, "utf8") === previous).toBe(true);
+      const altered = JSON.parse(validOffsets);
+      altered.features[0].id = id;
+      altered.licence = licence;
+      expect(() => decodeHomeSource(JSON.stringify(altered), origin)).toThrow(
+        "HOME_SOURCE_OFFSETS_INVALID",
+      );
+    }
+  });
 });
