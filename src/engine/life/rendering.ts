@@ -464,7 +464,7 @@ const setYawScaleMatrixAt = (
   arr[o + 15] = 1;
 };
 
-export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
+export function createLifeRenderer(sim: LifeSimulation, initialTier?: LifeTier): LifeRenderer {
   const group = new THREE.Group();
   group.name = "life-renderer";
   group.userData["nonPickable"] = true;
@@ -497,17 +497,13 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
   });
   const lampGeometry = createLampQuadGeometry(0.16, 0.09, 0.05);
   const lampMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff });
-  const geometries: THREE.BufferGeometry[] = [];
-  const low = sim.diagnostics.tier === "low";
+  let currentLow = (initialTier ?? sim.diagnostics.tier) === "low";
   const kindPairs: Array<{ variant: THREE.BufferGeometry; fixed: THREE.BufferGeometry }> = [];
   for (const kind of LIFE_KINDS) {
-    const pair = geometryPairFor(kind, low);
-    kindPairs.push(pair);
-    geometries.push(pair.variant, pair.fixed);
+    kindPairs.push(geometryPairFor(kind, currentLow));
   }
-  geometries.push(lampGeometry);
 
-  let capacity = capFor(sim.diagnostics.tier);
+  let capacity = capFor(initialTier ?? sim.diagnostics.tier);
   let lampCapacity = capacity * 4;
   let variantMeshes: THREE.InstancedMesh[] = [];
   let fixedMeshes: THREE.InstancedMesh[] = [];
@@ -555,6 +551,21 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
   };
 
   allocateInstancedMeshes(capacity);
+
+  const syncGeometryTier = (nextLow: boolean) => {
+    if (nextLow === currentLow) return;
+    currentLow = nextLow;
+    for (let i = 0; i < LIFE_KINDS.length; i++) {
+      const kind = LIFE_KINDS[i]!;
+      const previous = kindPairs[i]!;
+      const next = geometryPairFor(kind, nextLow);
+      variantMeshes[i]!.geometry = next.variant;
+      fixedMeshes[i]!.geometry = next.fixed;
+      kindPairs[i] = next;
+      previous.variant.dispose();
+      previous.fixed.dispose();
+    }
+  };
 
   const instanceColor = new THREE.Color();
   const counts = new Int32Array(LIFE_KINDS.length);
@@ -747,6 +758,7 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
       if (disposed) return;
       lastHour = Number.isFinite(settings.hour) ? settings.hour! : 12;
       sim.update(dt, settings);
+      syncGeometryTier(sim.diagnostics.tier === "low");
       const show = visible && settings.visible !== false;
       group.visible = show;
       if (show) {
@@ -773,7 +785,12 @@ export function createLifeRenderer(sim: LifeSimulation): LifeRenderer {
       for (const mesh of variantMeshes) mesh.dispose();
       for (const mesh of fixedMeshes) mesh.dispose();
       lamps.dispose();
-      for (const geometry of geometries) geometry.dispose();
+      for (const pair of kindPairs) {
+        pair.variant.dispose();
+        pair.fixed.dispose();
+      }
+      kindPairs.length = 0;
+      lampGeometry.dispose();
       sharedActorMaterial.dispose();
       lampMaterial.dispose();
       group.removeFromParent();

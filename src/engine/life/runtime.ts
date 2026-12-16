@@ -35,7 +35,7 @@ export function createLifeRuntime(options: {
     options.massingPlan,
     options.tier,
   );
-  const rendering = createLifeRenderer(simulation);
+  const rendering = createLifeRenderer(simulation, options.tier);
   let disposed = false;
   let transitioning = false;
   let currentTier: LifeTier = options.tier ?? "mid";

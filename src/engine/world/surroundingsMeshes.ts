@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type {
   PlannedProp,
   PlannedTree,
@@ -171,6 +172,42 @@ function instanced(
   return mesh;
 }
 
+function mergeCrownPuffs(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const merged = mergeGeometries(parts, false);
+  parts.forEach((p) => p.dispose());
+  if (!merged) throw new Error("SURROUNDINGS_CROWN_MERGE_FAILED");
+  merged.computeBoundingBox();
+  merged.computeBoundingSphere();
+  return merged;
+}
+
+function createBroadCrownGeometry(): THREE.BufferGeometry {
+  const center = new THREE.IcosahedronGeometry(1.0, 0);
+  // Orient icosahedron poles onto +/-Y so vertical trunk-to-crown axis spans the full [-1, +1] radius.
+  center.rotateZ(Math.atan2(1, (1 + Math.sqrt(5)) * 0.5));
+  center.scale(0.95, 1.0, 0.95);
+  const puffA = new THREE.OctahedronGeometry(0.68, 0);
+  puffA.scale(1.0, 0.84, 0.95);
+  puffA.translate(0.44, 0.16, 0.24);
+  return mergeCrownPuffs([center, puffA]);
+}
+
+function createRoundCrownGeometry(): THREE.BufferGeometry {
+  const center = new THREE.IcosahedronGeometry(1.0, 0);
+  center.scale(0.92, 1.0, 0.92);
+  const puffA = new THREE.OctahedronGeometry(0.62, 0);
+  puffA.translate(0.38, 0.18, -0.24);
+  return mergeCrownPuffs([center, puffA]);
+}
+
+function createConeCrownGeometry(): THREE.BufferGeometry {
+  const lower = new THREE.ConeGeometry(1.0, 1.0, 6);
+  const upper = new THREE.ConeGeometry(0.7, 0.72, 5);
+  upper.rotateY(Math.PI / 6);
+  upper.translate(0, 0.24, 0);
+  return mergeCrownPuffs([lower, upper]);
+}
+
 export function createSurroundingsMeshes(plan: SurroundingsPlan): SurroundingsMeshes {
   const trees = new THREE.Group();
   trees.name = "surroundings:trees";
@@ -178,9 +215,9 @@ export function createSurroundingsMeshes(plan: SurroundingsPlan): SurroundingsMe
   props.name = "surroundings:props";
   const geometries = {
     trunk: new THREE.CylinderGeometry(0.35, 0.5, 1, 5),
-    broad: new THREE.DodecahedronGeometry(1, 0),
-    round: new THREE.IcosahedronGeometry(1, 0),
-    cone: new THREE.ConeGeometry(1, 1, 7),
+    broad: createBroadCrownGeometry(),
+    round: createRoundCrownGeometry(),
+    cone: createConeCrownGeometry(),
     cylinder: new THREE.CylinderGeometry(0.5, 0.5, 1, 6),
     box: new THREE.BoxGeometry(1, 1, 1),
     umbrella: new THREE.ConeGeometry(1, 1, 8),

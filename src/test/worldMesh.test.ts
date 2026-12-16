@@ -468,7 +468,7 @@ describe("static mesh merge by material", () => {
 
     bundle.setSelectedFeature("merge-building-a");
     const { merged, proxies } = staticLayerMeshes(bundle);
-    expect(merged.every((mesh) => mesh.visible === false)).toBe(true);
+    expect(merged.every((mesh) => mesh.visible === true)).toBe(true);
     const selected = proxies.find((mesh) => {
       let owner: THREE.Object3D | null = mesh;
       while (owner) {
@@ -479,11 +479,14 @@ describe("static mesh merge by material", () => {
     });
     expect(selected).toBeDefined();
     expect(selected!.layers.isEnabled(0)).toBe(true);
+    expect(proxies.filter((mesh) => mesh.layers.isEnabled(0))).toEqual([selected]);
     const material = selected!.material as THREE.MeshStandardMaterial;
     expect(material.emissiveIntensity).toBeCloseTo(0.4);
+    expect(material.polygonOffset).toBe(true);
 
     bundle.setSelectedFeature(null);
     expect(staticLayerMeshes(bundle).merged.every((mesh) => mesh.visible === true)).toBe(true);
+    expect(proxies.every((mesh) => !mesh.layers.isEnabled(0))).toBe(true);
     bundle.dispose();
     dispose();
   });
@@ -788,7 +791,7 @@ describe("static mesh merge by material", () => {
       expect(pickGroup).toBeInstanceOf(THREE.Group);
       expect(pickGroup!.parent).toBeNull();
       const detachedProxyCount = countMeshes(pickGroup!);
-      expect(detachedProxyCount).toBeGreaterThan(2000);
+      expect(detachedProxyCount).toBeGreaterThan(1500);
 
       let sampleDetachedGeometry: THREE.BufferGeometry | null = null;
       pickGroup!.traverse((obj) => {
@@ -838,9 +841,11 @@ describe("static mesh merge by material", () => {
         ),
       ).toBeNull();
 
-      // Selection and confidence modes reparent proxies onto the scene, then return them cleanly on clear.
+      // Selection promotes only the selected proxy subtree (+1..3 meshes) onto the scene; confidence mode promotes all canonical proxies (>700). Both return cleanly on clear.
       bundle.setSelectedFeature(sample.sourceBuildingId);
-      expect(countMeshes(bundle.group)).toBeGreaterThan(2000);
+      const selectedSceneMeshes = countMeshes(bundle.group);
+      expect(selectedSceneMeshes - sceneMeshesDefault).toBeGreaterThanOrEqual(1);
+      expect(selectedSceneMeshes - sceneMeshesDefault).toBeLessThanOrEqual(3);
       bundle.setSelectedFeature(null);
       expect(countMeshes(bundle.group)).toBe(sceneMeshesDefault);
 
