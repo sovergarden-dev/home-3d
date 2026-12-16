@@ -1,4 +1,5 @@
 import {
+  EPSILON,
   segmentsIntersect,
   surfaceContains,
   surfaceAreaIntersects,
@@ -150,14 +151,31 @@ function validateBuilding(issues: WorldIssue[], building: Building) {
 }
 
 function roadsCross(first: WorldData["roads"][number], second: WorldData["roads"][number]) {
-  for (let a = 0; a < first.polylineENU.length - 1; a += 1) {
-    for (let b = 0; b < second.polylineENU.length - 1; b += 1) {
-      const startA = first.polylineENU[a];
-      const endA = first.polylineENU[a + 1];
-      const startB = second.polylineENU[b];
-      const endB = second.polylineENU[b + 1];
-      if (startA && endA && startB && endB && segmentsIntersect(startA, endA, startB, endB))
-        return true;
+  const polyA = first.polylineENU;
+  const polyB = second.polylineENU;
+  const lenA = polyA.length - 1;
+  const lenB = polyB.length - 1;
+  for (let a = 0; a < lenA; a += 1) {
+    const startA = polyA[a];
+    const endA = polyA[a + 1];
+    if (!startA || !endA) continue;
+    const aMinX = (startA[0] < endA[0] ? startA[0] : endA[0]) - EPSILON;
+    const aMaxX = (startA[0] > endA[0] ? startA[0] : endA[0]) + EPSILON;
+    const aMinZ = (startA[1] < endA[1] ? startA[1] : endA[1]) - EPSILON;
+    const aMaxZ = (startA[1] > endA[1] ? startA[1] : endA[1]) + EPSILON;
+    for (let b = 0; b < lenB; b += 1) {
+      const startB = polyB[b];
+      const endB = polyB[b + 1];
+      if (!startB || !endB) continue;
+      if (
+        (startB[0] > endB[0] ? startB[0] : endB[0]) < aMinX ||
+        (startB[0] < endB[0] ? startB[0] : endB[0]) > aMaxX ||
+        (startB[1] > endB[1] ? startB[1] : endB[1]) < aMinZ ||
+        (startB[1] < endB[1] ? startB[1] : endB[1]) > aMaxZ
+      ) {
+        continue;
+      }
+      if (segmentsIntersect(startA, endA, startB, endB)) return true;
     }
   }
   return false;
@@ -259,11 +277,49 @@ export function validateWorld(world: WorldData): WorldValidationReport {
     });
   });
 
-  for (let first = 0; first < world.roads.length; first += 1) {
-    for (let second = first + 1; second < world.roads.length; second += 1) {
-      const a = world.roads[first]!;
+  const roadCount = world.roads.length;
+  const roadMinX = new Float64Array(roadCount);
+  const roadMinZ = new Float64Array(roadCount);
+  const roadMaxX = new Float64Array(roadCount);
+  const roadMaxZ = new Float64Array(roadCount);
+  for (let i = 0; i < roadCount; i += 1) {
+    const pts = world.roads[i]!.polylineENU;
+    let minX = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxZ = -Infinity;
+    for (let j = 0; j < pts.length; j += 1) {
+      const pt = pts[j]!;
+      const x = pt[0];
+      const z = pt[1];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    roadMinX[i] = minX;
+    roadMinZ[i] = minZ;
+    roadMaxX[i] = maxX;
+    roadMaxZ[i] = maxZ;
+  }
+  for (let first = 0; first < roadCount; first += 1) {
+    const a = world.roads[first]!;
+    const aMinX = roadMinX[first]! - EPSILON;
+    const aMaxX = roadMaxX[first]! + EPSILON;
+    const aMinZ = roadMinZ[first]! - EPSILON;
+    const aMaxZ = roadMaxZ[first]! + EPSILON;
+    for (let second = first + 1; second < roadCount; second += 1) {
       const b = world.roads[second]!;
-      if (a.elevationLayer !== b.elevationLayer || !roadsCross(a, b)) continue;
+      if (a.elevationLayer !== b.elevationLayer) continue;
+      if (
+        roadMaxX[second]! < aMinX ||
+        roadMinX[second]! > aMaxX ||
+        roadMaxZ[second]! < aMinZ ||
+        roadMinZ[second]! > aMaxZ
+      ) {
+        continue;
+      }
+      if (!roadsCross(a, b)) continue;
       const connected = a.connectorIds.includes(b.localId) || b.connectorIds.includes(a.localId);
       if (!connected) {
         issues.push({

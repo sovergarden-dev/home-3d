@@ -4,13 +4,13 @@ import {
   polygonsOf,
   ringWithoutClosure,
   signedRingArea,
-  surfaceBounds,
   surfaceCentroid,
   surfaceIntersects,
 } from "@/world/geometry";
 import { HANDCRAFTED_FOCAL_BUILDING_IDS } from "@/engine/world/focalStreetscape";
+import { SpatialGrid } from "@/engine/world/streetStyling";
 import { assessWallHeight } from "@/world/wallHeight";
-import type { BuildingPart, SurfaceGeometry, WorldData } from "@/world/schema";
+import type { Building, BuildingPart, SurfaceGeometry, WorldData } from "@/world/schema";
 
 export type DetailTier = "low" | "mid" | "high";
 type Shape = "box" | "cylinder" | "sphere";
@@ -74,7 +74,25 @@ export function planIllustrativeDetails(
     categories = new Set<string>(),
     limit = budgets[tier];
   let allocationLimit = Math.floor(limit.instances * 0.7);
-  const exclusions = world.lots.map((lot) => lot.geometry);
+  const exclusions = world.lots.map((lot) => {
+    const geom = lot.geometry;
+    let minX = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxZ = -Infinity;
+    const rings = geom.type === "Polygon" ? geom.coordinates : geom.coordinates.flat();
+    for (let ri = 0; ri < rings.length; ri++) {
+      const ring = rings[ri]!;
+      for (let vi = 0; vi < ring.length; vi++) {
+        const pt = ring[vi]!;
+        if (pt[0] < minX) minX = pt[0];
+        if (pt[0] > maxX) maxX = pt[0];
+        if (pt[1] < minZ) minZ = pt[1];
+        if (pt[1] > maxZ) maxZ = pt[1];
+      }
+    }
+    return { geometry: geom, minX, minZ, maxX, maxZ };
+  });
   const put = (
     category: string,
     shape: Shape,
@@ -88,10 +106,27 @@ export function planIllustrativeDetails(
     angle = 0,
     tilt?: THREE.Quaternion,
   ) => {
-    if (instances.length >= allocationLimit || ![x, y, z, sx, sy, sz, angle].every(Number.isFinite))
+    if (
+      instances.length >= allocationLimit ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(z) ||
+      !Number.isFinite(sx) ||
+      !Number.isFinite(sy) ||
+      !Number.isFinite(sz) ||
+      !Number.isFinite(angle)
+    )
       return;
-    const area = footprint(x, z, Math.max(0.05, Math.hypot(sx, sz) / 2, tilt ? sy / 2 : 0));
-    if (exclusions.some((geometry) => surfaceIntersects(area, geometry))) return;
+    if (exclusions.length > 0) {
+      const r = Math.max(0.05, Math.hypot(sx, sz) / 2, tilt ? sy / 2 : 0);
+      let area: SurfaceGeometry | null = null;
+      for (let ei = 0; ei < exclusions.length; ei++) {
+        const ex = exclusions[ei]!;
+        if (x + r < ex.minX || x - r > ex.maxX || z + r < ex.minZ || z - r > ex.maxZ) continue;
+        area ??= footprint(x, z, r);
+        if (surfaceIntersects(area, ex.geometry)) return;
+      }
+    }
     instances.push({ shape, x, y, z, sx, sy, sz, color, angle, ...(tilt ? { tilt } : {}) });
     categories.add(category);
   };
@@ -122,7 +157,8 @@ export function planIllustrativeDetails(
     );
   for (const building of buildings.slice(0, limit.features)) {
     const height = assessWallHeight(building, world.manifest.isSynthetic).renderedHeight;
-    if (height < 2.5 || exclusions.some((g) => surfaceIntersects(building.geometry, g))) continue;
+    if (height < 2.5 || exclusions.some((ex) => surfaceIntersects(building.geometry, ex.geometry)))
+      continue;
     const random = hash(building.localId, seed),
       polygon = polygonsOf(building.geometry)[0];
     if (!polygon) continue;
@@ -269,11 +305,55 @@ export function planIllustrativeDetails(
     }
   }
   allocationLimit = limit.instances;
-  const buildingBounds = world.buildings.map((building) => ({
-    building,
-    bounds: surfaceBounds(building.geometry),
-  }));
+  interface BuildingBoundEntry {
+    building: Building;
+    minX: number;
+    minZ: number;
+    maxX: number;
+    maxZ: number;
+  }
+  const buildingGrid = new SpatialGrid<BuildingBoundEntry>(16, true);
+  const buildingScratch: BuildingBoundEntry[] = [];
+  for (let bi = 0; bi < world.buildings.length; bi++) {
+    const building = world.buildings[bi]!;
+    const geom = building.geometry;
+    let minX = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxZ = -Infinity;
+    if (geom.type === "Polygon") {
+      for (let ri = 0; ri < geom.coordinates.length; ri++) {
+        const ring = geom.coordinates[ri]!;
+        for (let vi = 0; vi < ring.length; vi++) {
+          const pt = ring[vi]!;
+          if (pt[0] < minX) minX = pt[0];
+          if (pt[0] > maxX) maxX = pt[0];
+          if (pt[1] < minZ) minZ = pt[1];
+          if (pt[1] > maxZ) maxZ = pt[1];
+        }
+      }
+    } else {
+      for (let pi = 0; pi < geom.coordinates.length; pi++) {
+        const poly = geom.coordinates[pi]!;
+        for (let ri = 0; ri < poly.length; ri++) {
+          const ring = poly[ri]!;
+          for (let vi = 0; vi < ring.length; vi++) {
+            const pt = ring[vi]!;
+            if (pt[0] < minX) minX = pt[0];
+            if (pt[0] > maxX) maxX = pt[0];
+            if (pt[1] < minZ) minZ = pt[1];
+            if (pt[1] > maxZ) maxZ = pt[1];
+          }
+        }
+      }
+    }
+    if (minX <= maxX && minZ <= maxZ) {
+      buildingGrid.insert(minX, minZ, maxX, maxZ, { building, minX, minZ, maxX, maxZ });
+    }
+  }
   let streetCount = 0;
+  const wireUp = new THREE.Vector3(0, 1, 0);
+  const wireDir = new THREE.Vector3();
   for (const road of [...world.roads].sort((a, b) => a.localId.localeCompare(b.localId))) {
     for (
       let segment = 0;
@@ -289,18 +369,34 @@ export function planIllustrativeDetails(
         side = (road.carriagewayWidth ?? 5) / 2 + 1;
       const x = (a[0] + b[0]) / 2 + dz * side,
         z = (a[1] + b[1]) / 2 - dx * side;
-      const probeArea = footprint(x, z, 2.5);
-      if (
-        buildingBounds.some(
-          ({ building, bounds }) =>
-            x + 2.5 >= bounds.minX &&
-            x - 2.5 <= bounds.maxX &&
-            z + 2.5 >= bounds.minZ &&
-            z - 2.5 <= bounds.maxZ &&
-            surfaceIntersects(probeArea, building.geometry),
-        )
-      )
-        continue;
+      const nearCount = buildingGrid.querySurfaceBoundsInto(
+        x - 2.5,
+        z - 2.5,
+        x + 2.5,
+        z + 2.5,
+        buildingScratch,
+        0,
+      );
+      let blockedByBuilding = false;
+      if (nearCount > 0) {
+        let probeArea: SurfaceGeometry | null = null;
+        for (let ni = 0; ni < nearCount; ni++) {
+          const entry = buildingScratch[ni]!;
+          if (
+            x + 2.5 >= entry.minX &&
+            x - 2.5 <= entry.maxX &&
+            z + 2.5 >= entry.minZ &&
+            z - 2.5 <= entry.maxZ
+          ) {
+            probeArea ??= footprint(x, z, 2.5);
+            if (surfaceIntersects(probeArea, entry.building.geometry)) {
+              blockedByBuilding = true;
+              break;
+            }
+          }
+        }
+      }
+      if (blockedByBuilding) continue;
       const base = road.baseElevation ?? 0,
         random = hash(`${road.localId}:${segment}`, seed);
       put("electric-pole", "cylinder", x, base + 3.5, z, 0.15, 7, 0.15, 0x79766b);
@@ -323,30 +419,27 @@ export function planIllustrativeDetails(
       for (let step = 0; step < 8; step++) {
         const t0 = step / 8,
           t1 = (step + 1) / 8;
-        const from = new THREE.Vector3(
-          x + (endX - x) * t0,
-          base + 6.6 - 0.8 * 4 * t0 * (1 - t0),
-          z + (endZ - z) * t0,
-        );
-        const to = new THREE.Vector3(
-          x + (endX - x) * t1,
-          base + 6.6 - 0.8 * 4 * t1 * (1 - t1),
-          z + (endZ - z) * t1,
-        );
-        const direction = to.clone().sub(from),
-          mid = from.clone().add(to).multiplyScalar(0.5);
-        const tilt = new THREE.Quaternion().setFromUnitVectors(
-          new THREE.Vector3(0, 1, 0),
-          direction.clone().normalize(),
-        );
+        const fx = x + (endX - x) * t0;
+        const fy = base + 6.6 - 0.8 * 4 * t0 * (1 - t0);
+        const fz = z + (endZ - z) * t0;
+        const txW = x + (endX - x) * t1;
+        const tyW = base + 6.6 - 0.8 * 4 * t1 * (1 - t1);
+        const tzW = z + (endZ - z) * t1;
+        const wx = txW - fx;
+        const wy = tyW - fy;
+        const wz = tzW - fz;
+        wireDir.set(wx, wy, wz);
+        const wLen = wireDir.length();
+        wireDir.normalize();
+        const tilt = new THREE.Quaternion().setFromUnitVectors(wireUp, wireDir);
         put(
           "sagging-wire",
           "cylinder",
-          mid.x,
-          mid.y,
-          mid.z,
+          (fx + txW) * 0.5,
+          (fy + tyW) * 0.5,
+          (fz + tzW) * 0.5,
           0.035,
-          direction.length(),
+          wLen,
           0.035,
           0x424d48,
           0,

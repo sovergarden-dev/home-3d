@@ -128,6 +128,7 @@ function createSurfaceMeshes(
   baseElevation: number,
   material: THREE.Material,
   disposables: Disposable[],
+  castShadow = true,
 ) {
   const group = new THREE.Group();
   for (const polygon of polygonsOf(geometry)) {
@@ -139,7 +140,7 @@ function createSurfaceMeshes(
     extruded.rotateX(-Math.PI / 2);
     const mesh = new THREE.Mesh(extruded, material);
     mesh.position.y = baseElevation;
-    mesh.castShadow = true;
+    mesh.castShadow = castShadow;
     mesh.receiveShadow = true;
     group.add(mesh);
     disposables.push(extruded);
@@ -2034,13 +2035,27 @@ function addEstimatedMassingItem(
       prism.userData["origin"] = "estimated_procedural";
       itemGroup.add(prism);
     } else {
-      const cap = createSurfaceMeshes(item.footprint, 0.18, roofBaseY, corrugatedMat, disposables);
+      const cap = createSurfaceMeshes(
+        item.footprint,
+        0.18,
+        roofBaseY,
+        corrugatedMat,
+        disposables,
+        false,
+      );
       cap.name = `estimated-roof:${item.localId}`;
       cap.userData["origin"] = "estimated_procedural";
       itemGroup.add(cap);
     }
   } else {
-    const cap = createSurfaceMeshes(item.footprint, 0.16, roofBaseY, flatCapMaterial, disposables);
+    const cap = createSurfaceMeshes(
+      item.footprint,
+      0.16,
+      roofBaseY,
+      flatCapMaterial,
+      disposables,
+      false,
+    );
     cap.name = `estimated-roof:${item.localId}`;
     cap.userData["origin"] = "estimated_procedural";
     itemGroup.add(cap);

@@ -1519,7 +1519,7 @@ export function buildRoutingNetwork(
     minY: number;
     maxY: number;
   }[] = [];
-  const cache = new Map<LifeKind, KindRouting>();
+  const cache: Partial<Record<LifeKind, KindRouting>> = Object.create(null);
   const pose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
   const discardChainMeta: PieceChainSampleMetaOut = {
     pieceIndex: 0,
@@ -1563,18 +1563,24 @@ export function buildRoutingNetwork(
         }
         if (skipCorner) continue;
 
-        const maxDistSq = (other.width * 0.45) ** 2;
+        const maxDist = other.width * 0.45;
+        const maxDistSq = maxDist * maxDist;
         const nPts = other.points.length / 2;
         let hitsRoad = false;
         for (let i = 0; i < nPts - 1; i++) {
-          const dSq = pointSegDistSq(
-            sx,
-            sz,
-            other.points[i * 2]!,
-            other.points[i * 2 + 1]!,
-            other.points[(i + 1) * 2]!,
-            other.points[(i + 1) * 2 + 1]!,
-          );
+          const ax = other.points[i * 2]!;
+          const az = other.points[i * 2 + 1]!;
+          const bx = other.points[(i + 1) * 2]!;
+          const bz = other.points[(i + 1) * 2 + 1]!;
+          if (
+            sx + maxDist < (ax < bx ? ax : bx) ||
+            sx - maxDist > (ax > bx ? ax : bx) ||
+            sz + maxDist < (az < bz ? az : bz) ||
+            sz - maxDist > (az > bz ? az : bz)
+          ) {
+            continue;
+          }
+          const dSq = pointSegDistSq(sx, sz, ax, az, bx, bz);
           if (dSq < maxDistSq) {
             hitsRoad = true;
             break;
@@ -2976,10 +2982,10 @@ export function buildRoutingNetwork(
     },
     connectors,
     forKind(kind: LifeKind): KindRouting {
-      let cached = cache.get(kind);
+      let cached = cache[kind];
       if (!cached) {
         cached = buildForKind(kind);
-        cache.set(kind, cached);
+        cache[kind] = cached;
       }
       return cached;
     },

@@ -7,9 +7,12 @@
  * the output is sorted by localId. Tier only takes a prefix of one fixed priority order, so
  * low ⊆ mid ⊆ high. The canonical world is never mutated and nothing produced here is a collider.
  */
-import { pointInPolygon, polygonsOf, ringWithoutClosure, surfaceCentroid } from "../geometry";
+import { isDeeplyImmutableWorld } from "@/engine/world/streetStyling";
+import { pointInPolygonXZ, polygonsOf, ringWithoutClosure, surfaceCentroid } from "../geometry";
 import type {
   LandmarkProp,
+  LinearRing,
+  PolygonGeometry,
   Position2,
   Provenance,
   RoadClass,
@@ -70,11 +73,14 @@ export function hash01(key: string) {
 
 /* ------------------------------------------------------------- geometry */
 
-const CELL = 24;
+const CELL = 8;
 const BUILDING_CLEARANCE = 0.6;
+const BUILDING_CLEARANCE_SQ = BUILDING_CLEARANCE * BUILDING_CLEARANCE;
 const JUNCTION_RADIUS = 6;
+const JUNCTION_RADIUS_SQ = JUNCTION_RADIUS * JUNCTION_RADIUS;
 const CARRIAGEWAY_MARGIN = 0.4;
 const round2 = (value: number) => Math.round(value * 100) / 100;
+const EMPTY_GRID_LIST: readonly never[] = Object.freeze([]);
 
 /** Same width inference as the life graph (engine/life/graph.ts) when OSM has no width. */
 export function roadWidth(road: RoadSegment) {
@@ -95,39 +101,70 @@ export function roadWidth(road: RoadSegment) {
 interface Segment {
   a: Position2;
   b: Position2;
+  minX: number;
+  minZ: number;
+  maxX: number;
+  maxZ: number;
   halfWidth: number;
+  clearanceSq: number;
   roadId: string;
 }
 
-function distanceToSegment(p: Position2, a: Position2, b: Position2) {
+function distanceSqToSegment(px: number, pz: number, a: Position2, b: Position2) {
   const dx = b[0] - a[0];
   const dz = b[1] - a[1];
   const lengthSq = dx * dx + dz * dz;
   const t =
-    lengthSq === 0
-      ? 0
-      : Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / lengthSq));
-  return Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dz));
+    lengthSq === 0 ? 0 : Math.max(0, Math.min(1, ((px - a[0]) * dx + (pz - a[1]) * dz) / lengthSq));
+  const ox = px - (a[0] + t * dx);
+  const oz = pz - (a[1] + t * dz);
+  return ox * ox + oz * oz;
 }
 
 class Grid<T> {
-  private cells = new Map<string, T[]>();
+  private readonly columns = new Map<number, Map<number, T[]>>();
+  constructor(private readonly cellSize = CELL) {}
   insert(minX: number, minZ: number, maxX: number, maxZ: number, item: T) {
-    for (let x = Math.floor(minX / CELL); x <= Math.floor(maxX / CELL); x++)
-      for (let z = Math.floor(minZ / CELL); z <= Math.floor(maxZ / CELL); z++) {
-        const key = `${x}:${z}`;
-        const list = this.cells.get(key);
-        if (list) list.push(item);
-        else this.cells.set(key, [item]);
+    const startX = Math.floor(minX / this.cellSize);
+    const endX = Math.floor(maxX / this.cellSize);
+    const startZ = Math.floor(minZ / this.cellSize);
+    const endZ = Math.floor(maxZ / this.cellSize);
+    for (let x = startX; x <= endX; x++) {
+      let col = this.columns.get(x);
+      if (!col) {
+        col = new Map<number, T[]>();
+        this.columns.set(x, col);
       }
+      for (let z = startZ; z <= endZ; z++) {
+        const list = col.get(z);
+        if (list) list.push(item);
+        else col.set(z, [item]);
+      }
+    }
   }
   near(p: Position2): readonly T[] {
-    return this.cells.get(`${Math.floor(p[0] / CELL)}:${Math.floor(p[1] / CELL)}`) ?? [];
+    return (
+      this.columns.get(Math.floor(p[0] / this.cellSize))?.get(Math.floor(p[1] / this.cellSize)) ??
+      EMPTY_GRID_LIST
+    );
   }
 }
 
+interface IndexedBuildingPolygon {
+  polygon: PolygonGeometry;
+  rings: LinearRing[];
+  minX: number;
+  minZ: number;
+  maxX: number;
+  maxZ: number;
+}
+
 interface BuildingShape {
-  polygons: ReturnType<typeof polygonsOf>;
+  polygons: IndexedBuildingPolygon[];
+  minX: number;
+  minZ: number;
+  maxX: number;
+  maxZ: number;
 }
 
 /** Static spatial context derived from the base world only (set semantics, order-free). */
@@ -138,70 +175,150 @@ export interface PlacementContext {
   junctions: Grid<Position2>;
 }
 
+const frozenPlacementContextCache = new WeakMap<WorldData, PlacementContext>();
+
 export function surroundingsHomeCentre(world: WorldData): Position2 {
   const homeLot = world.lots.find((lot) => lot.confirmed && lot.status === "empty");
   return homeLot ? surfaceCentroid(homeLot.geometry) : [0, 0];
 }
 
 export function createPlacementContext(world: WorldData): PlacementContext {
+  const cacheable = isDeeplyImmutableWorld(world);
+  if (cacheable) {
+    const cached = frozenPlacementContextCache.get(world);
+    if (cached) return cached;
+  }
   const buildings = new Grid<BuildingShape>();
-  for (const building of world.buildings) {
+  for (let bi = 0; bi < world.buildings.length; bi++) {
+    const building = world.buildings[bi]!;
     if (building.hidden) continue;
-    const polygons = polygonsOf(building.geometry);
-    const points = polygons.flatMap((polygon) => polygon.coordinates[0] ?? []);
-    if (points.length === 0) continue;
-    const xs = points.map((p) => p[0]);
-    const zs = points.map((p) => p[1]);
-    buildings.insert(
-      Math.min(...xs) - BUILDING_CLEARANCE,
-      Math.min(...zs) - BUILDING_CLEARANCE,
-      Math.max(...xs) + BUILDING_CLEARANCE,
-      Math.max(...zs) + BUILDING_CLEARANCE,
-      { polygons },
-    );
+    const rawPolys = polygonsOf(building.geometry);
+    const indexedPolys: IndexedBuildingPolygon[] = [];
+    let bMinX = Infinity;
+    let bMinZ = Infinity;
+    let bMaxX = -Infinity;
+    let bMaxZ = -Infinity;
+    for (let pi = 0; pi < rawPolys.length; pi++) {
+      const polygon = rawPolys[pi]!;
+      const outer = polygon.coordinates[0];
+      if (!outer || outer.length === 0) continue;
+      let pMinX = Infinity;
+      let pMinZ = Infinity;
+      let pMaxX = -Infinity;
+      let pMaxZ = -Infinity;
+      for (let vi = 0; vi < outer.length; vi++) {
+        const pt = outer[vi]!;
+        const x = pt[0];
+        const z = pt[1];
+        if (x < pMinX) pMinX = x;
+        if (x > pMaxX) pMaxX = x;
+        if (z < pMinZ) pMinZ = z;
+        if (z > pMaxZ) pMaxZ = z;
+      }
+      if (pMinX < bMinX) bMinX = pMinX;
+      if (pMaxX > bMaxX) bMaxX = pMaxX;
+      if (pMinZ < bMinZ) bMinZ = pMinZ;
+      if (pMaxZ > bMaxZ) bMaxZ = pMaxZ;
+      const rings: LinearRing[] = new Array(polygon.coordinates.length);
+      for (let ri = 0; ri < polygon.coordinates.length; ri++) {
+        rings[ri] = ringWithoutClosure(polygon.coordinates[ri]!);
+      }
+      indexedPolys.push({
+        polygon,
+        rings,
+        minX: pMinX - BUILDING_CLEARANCE,
+        minZ: pMinZ - BUILDING_CLEARANCE,
+        maxX: pMaxX + BUILDING_CLEARANCE,
+        maxZ: pMaxZ + BUILDING_CLEARANCE,
+      });
+    }
+    if (indexedPolys.length === 0) continue;
+    const minX = bMinX - BUILDING_CLEARANCE;
+    const minZ = bMinZ - BUILDING_CLEARANCE;
+    const maxX = bMaxX + BUILDING_CLEARANCE;
+    const maxZ = bMaxZ + BUILDING_CLEARANCE;
+    buildings.insert(minX, minZ, maxX, maxZ, { polygons: indexedPolys, minX, minZ, maxX, maxZ });
   }
   const segments = new Grid<Segment>();
-  for (const road of world.roads) {
+  const ends: Array<{ p: Position2; roadId: string }> = [];
+  const endGrid = new Grid<{ p: Position2; roadId: string }>(2);
+  for (let ri = 0; ri < world.roads.length; ri++) {
+    const road = world.roads[ri]!;
+    const pts = road.polylineENU;
     const halfWidth = roadWidth(road) / 2;
-    for (let index = 0; index < road.polylineENU.length - 1; index++) {
-      const a = road.polylineENU[index]!;
-      const b = road.polylineENU[index + 1]!;
-      const pad = halfWidth + CARRIAGEWAY_MARGIN;
-      segments.insert(
-        Math.min(a[0], b[0]) - pad,
-        Math.min(a[1], b[1]) - pad,
-        Math.max(a[0], b[0]) + pad,
-        Math.max(a[1], b[1]) + pad,
-        { a, b, halfWidth, roadId: road.localId },
-      );
+    const pad = halfWidth + CARRIAGEWAY_MARGIN;
+    const clearanceSq = pad * pad;
+    for (let index = 0; index < pts.length - 1; index++) {
+      const a = pts[index]!;
+      const b = pts[index + 1]!;
+      const minX = (a[0] < b[0] ? a[0] : b[0]) - pad;
+      const minZ = (a[1] < b[1] ? a[1] : b[1]) - pad;
+      const maxX = (a[0] > b[0] ? a[0] : b[0]) + pad;
+      const maxZ = (a[1] > b[1] ? a[1] : b[1]) + pad;
+      segments.insert(minX, minZ, maxX, maxZ, {
+        a,
+        b,
+        minX,
+        minZ,
+        maxX,
+        maxZ,
+        halfWidth,
+        clearanceSq,
+        roadId: road.localId,
+      });
+    }
+    if (pts.length >= 2) {
+      const first = { p: pts[0]!, roadId: road.localId };
+      const last = { p: pts[pts.length - 1]!, roadId: road.localId };
+      ends.push(first, last);
+      endGrid.insert(first.p[0] - 1, first.p[1] - 1, first.p[0] + 1, first.p[1] + 1, first);
+      endGrid.insert(last.p[0] - 1, last.p[1] - 1, last.p[0] + 1, last.p[1] + 1, last);
     }
   }
   // A junction is a road end shared by 3+ road ends, or a road end touching another road's body.
-  const ends = world.roads.flatMap((road) =>
-    road.polylineENU.length < 2
-      ? []
-      : [
-          { p: road.polylineENU[0]!, roadId: road.localId },
-          { p: road.polylineENU[road.polylineENU.length - 1]!, roadId: road.localId },
-        ],
-  );
   const junctions = new Grid<Position2>();
-  for (const end of ends) {
-    const shared = ends.filter(
-      (other) => Math.hypot(other.p[0] - end.p[0], other.p[1] - end.p[1]) < 1,
-    ).length;
-    const touchesBody = segments
-      .near(end.p)
-      .some(
-        (segment) =>
-          segment.roadId !== end.roadId && distanceToSegment(end.p, segment.a, segment.b) < 1,
-      );
+  for (let ei = 0; ei < ends.length; ei++) {
+    const end = ends[ei]!;
+    const ex = end.p[0];
+    const ez = end.p[1];
+    let shared = 0;
+    const nearEnds = endGrid.near(end.p);
+    for (let oi = 0; oi < nearEnds.length; oi++) {
+      const other = nearEnds[oi]!;
+      const dx = other.p[0] - ex;
+      const dz = other.p[1] - ez;
+      if (dx * dx + dz * dz < 1) {
+        shared++;
+        if (shared >= 3) break;
+      }
+    }
+    let touchesBody = false;
+    if (shared < 3) {
+      const nearSegs = segments.near(end.p);
+      for (let si = 0; si < nearSegs.length; si++) {
+        const segment = nearSegs[si]!;
+        if (
+          segment.roadId !== end.roadId &&
+          distanceSqToSegment(ex, ez, segment.a, segment.b) < 1
+        ) {
+          touchesBody = true;
+          break;
+        }
+      }
+    }
     if (shared >= 3 || touchesBody) {
       const r = JUNCTION_RADIUS;
-      junctions.insert(end.p[0] - r, end.p[1] - r, end.p[0] + r, end.p[1] + r, end.p);
+      junctions.insert(ex - r, ez - r, ex + r, ez + r, end.p);
     }
   }
-  return { homeCentre: surroundingsHomeCentre(world), buildings, segments, junctions };
+  const ctx: PlacementContext = {
+    homeCentre: surroundingsHomeCentre(world),
+    buildings,
+    segments,
+    junctions,
+  };
+  if (cacheable) frozenPlacementContextCache.set(world, ctx);
+  return ctx;
 }
 
 export type RejectReason = "home" | "building" | "carriageway" | "junction" | null;
@@ -212,26 +329,48 @@ export function rejectReason(
   p: Position2,
   homeExclusionRadius: number,
 ): RejectReason {
-  if (Math.hypot(p[0] - context.homeCentre[0], p[1] - context.homeCentre[1]) < homeExclusionRadius)
+  const px = p[0];
+  const pz = p[1];
+  const hdx = px - context.homeCentre[0];
+  const hdz = pz - context.homeCentre[1];
+  if (homeExclusionRadius > 0 && hdx * hdx + hdz * hdz < homeExclusionRadius * homeExclusionRadius)
     return "home";
-  for (const building of context.buildings.near(p))
-    for (const polygon of building.polygons) {
-      if (pointInPolygon(p, polygon)) return "building";
-      for (const ring of polygon.coordinates) {
-        const points = ringWithoutClosure(ring);
-        for (let index = 0; index < points.length; index++)
-          if (
-            distanceToSegment(p, points[index]!, points[(index + 1) % points.length]!) <
-            BUILDING_CLEARANCE
-          )
-            return "building";
+  const nearBuildings = context.buildings.near(p);
+  for (let bi = 0; bi < nearBuildings.length; bi++) {
+    const building = nearBuildings[bi]!;
+    if (px < building.minX || px > building.maxX || pz < building.minZ || pz > building.maxZ)
+      continue;
+    const polys = building.polygons;
+    for (let pi = 0; pi < polys.length; pi++) {
+      const poly = polys[pi]!;
+      if (px < poly.minX || px > poly.maxX || pz < poly.minZ || pz > poly.maxZ) continue;
+      if (pointInPolygonXZ(px, pz, poly.polygon)) return "building";
+      const rings = poly.rings;
+      for (let ri = 0; ri < rings.length; ri++) {
+        const points = rings[ri]!;
+        const len = points.length;
+        for (let index = 0; index < len; index++) {
+          const a = points[index]!;
+          const b = points[index + 1 === len ? 0 : index + 1]!;
+          if (distanceSqToSegment(px, pz, a, b) < BUILDING_CLEARANCE_SQ) return "building";
+        }
       }
     }
-  for (const segment of context.segments.near(p))
-    if (distanceToSegment(p, segment.a, segment.b) < segment.halfWidth + CARRIAGEWAY_MARGIN)
+  }
+  const nearSegs = context.segments.near(p);
+  for (let si = 0; si < nearSegs.length; si++) {
+    const segment = nearSegs[si]!;
+    if (px < segment.minX || px > segment.maxX || pz < segment.minZ || pz > segment.maxZ) continue;
+    if (distanceSqToSegment(px, pz, segment.a, segment.b) < segment.clearanceSq)
       return "carriageway";
-  for (const junction of context.junctions.near(p))
-    if (Math.hypot(p[0] - junction[0], p[1] - junction[1]) < JUNCTION_RADIUS) return "junction";
+  }
+  const nearJuncs = context.junctions.near(p);
+  for (let ji = 0; ji < nearJuncs.length; ji++) {
+    const junction = nearJuncs[ji]!;
+    const jdx = px - junction[0];
+    const jdz = pz - junction[1];
+    if (jdx * jdx + jdz * jdz < JUNCTION_RADIUS_SQ) return "junction";
+  }
   return null;
 }
 
@@ -333,31 +472,42 @@ interface Candidate<T> {
 const INSTANCE_CLEARANCE = 1.0;
 
 class ClearanceGrid {
-  private cells = new Map<string, Position2[]>();
-  private cellSize: number;
+  private readonly columns = new Map<number, Map<number, Position2[]>>();
+  private readonly cellSize: number;
 
   constructor(cellSize = 2.0) {
     this.cellSize = cellSize;
   }
 
   insert(p: Position2) {
-    const key = `${Math.floor(p[0] / this.cellSize)}:${Math.floor(p[1] / this.cellSize)}`;
-    const list = this.cells.get(key);
+    const cx = Math.floor(p[0] / this.cellSize);
+    const cz = Math.floor(p[1] / this.cellSize);
+    let col = this.columns.get(cx);
+    if (!col) {
+      col = new Map<number, Position2[]>();
+      this.columns.set(cx, col);
+    }
+    const list = col.get(cz);
     if (list) list.push(p);
-    else this.cells.set(key, [p]);
+    else col.set(cz, [p]);
   }
 
   hasConflict(p: Position2, minDistance = INSTANCE_CLEARANCE): boolean {
     const cx = Math.floor(p[0] / this.cellSize);
     const cz = Math.floor(p[1] / this.cellSize);
     const minSq = minDistance * minDistance;
+    const px = p[0];
+    const pz = p[1];
     for (let dx = -1; dx <= 1; dx++) {
+      const col = this.columns.get(cx + dx);
+      if (!col) continue;
       for (let dz = -1; dz <= 1; dz++) {
-        const list = this.cells.get(`${cx + dx}:${cz + dz}`);
+        const list = col.get(cz + dz);
         if (!list) continue;
-        for (const other of list) {
-          const ddx = p[0] - other[0];
-          const ddz = p[1] - other[1];
+        for (let i = 0; i < list.length; i++) {
+          const other = list[i]!;
+          const ddx = px - other[0];
+          const ddz = pz - other[1];
           if (ddx * ddx + ddz * ddz < minSq) return true;
         }
       }
@@ -367,19 +517,28 @@ class ClearanceGrid {
 }
 
 class PropClearanceGrid {
-  private cells = new Map<string, Array<{ p: Position2; clusterKey?: string | undefined }>>();
-  private cellSize: number;
+  private readonly columns = new Map<
+    number,
+    Map<number, Array<{ p: Position2; clusterKey?: string | undefined }>>
+  >();
+  private readonly cellSize: number;
 
   constructor(cellSize = 2.0) {
     this.cellSize = cellSize;
   }
 
   insert(p: Position2, clusterKey?: string | undefined) {
-    const key = `${Math.floor(p[0] / this.cellSize)}:${Math.floor(p[1] / this.cellSize)}`;
-    const list = this.cells.get(key);
+    const cx = Math.floor(p[0] / this.cellSize);
+    const cz = Math.floor(p[1] / this.cellSize);
+    let col = this.columns.get(cx);
+    if (!col) {
+      col = new Map();
+      this.columns.set(cx, col);
+    }
+    const list = col.get(cz);
     const entry: { p: Position2; clusterKey?: string | undefined } = { p, clusterKey };
     if (list) list.push(entry);
-    else this.cells.set(key, [entry]);
+    else col.set(cz, [entry]);
   }
 
   hasConflict(
@@ -390,16 +549,21 @@ class PropClearanceGrid {
     const cx = Math.floor(p[0] / this.cellSize);
     const cz = Math.floor(p[1] / this.cellSize);
     const minSq = minDistance * minDistance;
+    const px = p[0];
+    const pz = p[1];
     for (let dx = -1; dx <= 1; dx++) {
+      const col = this.columns.get(cx + dx);
+      if (!col) continue;
       for (let dz = -1; dz <= 1; dz++) {
-        const list = this.cells.get(`${cx + dx}:${cz + dz}`);
+        const list = col.get(cz + dz);
         if (!list) continue;
-        for (const other of list) {
+        for (let i = 0; i < list.length; i++) {
+          const other = list[i]!;
           if (clusterKey && other.clusterKey && clusterKey === other.clusterKey) {
             continue;
           }
-          const ddx = p[0] - other.p[0];
-          const ddz = p[1] - other.p[1];
+          const ddx = px - other.p[0];
+          const ddz = pz - other.p[1];
           if (ddx * ddx + ddz * ddz < minSq) return true;
         }
       }
