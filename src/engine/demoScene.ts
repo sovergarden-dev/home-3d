@@ -376,11 +376,23 @@ export function isQaTelemetryHistoryEnabled(
   return new URLSearchParams(search).get("qa-telemetry") === "1";
 }
 
+const SHADOW_EARLY_OUT_SNIPPET = "if ( shadowIntensity <= 0.0 ) return 1.0;";
+
+function ensureShadowEarlyOutChunk() {
+  const chunk = THREE.ShaderChunk.shadowmap_pars_fragment;
+  if (chunk.includes(SHADOW_EARLY_OUT_SNIPPET)) return;
+  THREE.ShaderChunk.shadowmap_pars_fragment = chunk.replace(
+    /float shadow = 1\.0;\s*shadowCoord\.xyz \/= shadowCoord\.w;/,
+    `float shadow = 1.0;\n\t\t${SHADOW_EARLY_OUT_SNIPPET}\n\t\tshadowCoord.xyz /= shadowCoord.w;`,
+  );
+}
+
 export function createDemoScene(
   host: HTMLDivElement,
   marker: HTMLDivElement,
   onContextLost: () => void,
 ): SceneRuntime {
+  ensureShadowEarlyOutChunk();
   function clearCameraTelemetry() {
     delete host.dataset["frameLog"];
     delete host.dataset["shadowFrameLog"];
@@ -472,10 +484,12 @@ export function createDemoScene(
       initialPerspectiveFrame?.groundSize ?? 800,
       initialPerspectiveFrame?.groundSize ?? 800,
     ),
-    new THREE.MeshStandardMaterial({ color: "#a8aaa7", roughness: 0.95 }),
+    new THREE.MeshLambertMaterial({ color: "#a8aaa7" }),
   );
   ground.rotation.x = -Math.PI / 2;
   ground.receiveShadow = true;
+  // Render ground after opaque world geometry so Early-Z rejects covered ground pixels.
+  ground.renderOrder = 5;
   scene.add(ground);
 
   const materials = new Map<string, THREE.MeshStandardMaterial>();
@@ -809,7 +823,7 @@ export function createDemoScene(
     const pendingFly = useAppStore.getState().cameraFlyRequest;
     if (pendingFly && pendingFly.id !== appliedFlyId) {
       appliedFlyId = pendingFly.id;
-      startCameraFly(pendingFly.target);
+      startCameraFly(pendingFly.target, true);
     }
   }
 
@@ -990,7 +1004,7 @@ export function createDemoScene(
     useAppStore.getState().setPlanMeasurement(null);
   }
 
-  function startCameraFly(target: CameraFlyTarget) {
+  function startCameraFly(target: CameraFlyTarget, deferRender = false): boolean {
     const mode = target.mode === "topdown" ? "topdown" : "diorama";
     const dest = clampCameraPose({
       mode,
@@ -1005,8 +1019,8 @@ export function createDemoScene(
     if (target.immediate || isReducedMotion() || dest.mode === "topdown") {
       flyAnim = null;
       applyPoseImmediate(dest);
-      render();
-      return;
+      if (!deferRender) render();
+      return true;
     }
     host.dataset["cameraSettled"] = "false";
     flyAnim = {
@@ -1016,6 +1030,7 @@ export function createDemoScene(
       durationMs: 550,
     };
     scheduleFrame();
+    return false;
   }
 
   // One non-pickable atmosphere layer: decorations and weather never enter world geometry.
@@ -1253,6 +1268,7 @@ export function createDemoScene(
     infillColorDraws = 0;
     infillShadowDraws = 0;
     renderer.info.reset();
+    life?.syncRender();
     drawScene();
     const shadowPassRan =
       shadowPassPending && (renderer.shadowMap.autoUpdate || !renderer.shadowMap.needsUpdate);
@@ -1451,7 +1467,7 @@ export function createDemoScene(
     // Input can dirty a stationary POV without requiring another moving frame.
     // Keep that final draw even when update() consumes the pending pose change.
     const lifeFrameRequested = lifeActive();
-    life?.update(delta, frameSnapshot.p50Ms ? 1000 / frameSnapshot.p50Ms : 60);
+    life?.update(delta, frameSnapshot.p50Ms ? 1000 / frameSnapshot.p50Ms : 60, true);
     if (life) worldBundle?.setTrafficSignal(resolveTrafficSignalPhase(life.simulation.clock));
     if (life && now - lastPassbyAt > 1000 && useAppStore.getState().soundOn) {
       lastPassbyAt = now;
@@ -1881,8 +1897,9 @@ export function createDemoScene(
         life?.setMode(null);
         restorePovCamera = false;
       }
-      startCameraFly(newFlyRequest.target);
-      needsRender = true;
+      if (startCameraFly(newFlyRequest.target, true)) {
+        needsRender = true;
+      }
     } else if (
       state.viewMode !== previous.viewMode ||
       state.heading !== previous.heading ||

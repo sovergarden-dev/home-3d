@@ -6,7 +6,8 @@ import type { LifeSettings, LifeSimulation, LifeTier } from "./simulation";
 export interface LifeRenderer {
   readonly group: THREE.Group;
   readonly renderedInstanceCount: number;
-  update(dt: number, settings?: LifeSettings): void;
+  update(dt: number, settings?: LifeSettings, deferMatrixSync?: boolean): void;
+  syncMatrices(): void;
   setVisible(visible: boolean): void;
   setDiorama(enabled: boolean): void;
   dispose(): void;
@@ -49,9 +50,77 @@ const preparePart = (g: THREE.BufferGeometry, hex: number): THREE.BufferGeometry
   return nonIndexed;
 };
 
-const box = (w: number, h: number, d: number, px = 0, py = 0, pz = 0, hex = 0xffffff) => {
-  const g = new THREE.BoxGeometry(w, h, d);
-  g.translate(px, py, pz);
+const box = (
+  w: number,
+  h: number,
+  d: number,
+  px = 0,
+  py = 0,
+  pz = 0,
+  hex = 0xffffff,
+  omitTop = false,
+) => {
+  // Emit 4 side walls + optional +Y top (omits unseen -Y underside while preserving exact metric bounds).
+  const x0 = px - w * 0.5;
+  const x1 = px + w * 0.5;
+  const y0 = py - h * 0.5;
+  const y1 = py + h * 0.5;
+  const z0 = pz - d * 0.5;
+  const z1 = pz + d * 0.5;
+  const faceCount = omitTop ? 4 : 5;
+  const positions = new Float32Array(faceCount * 18);
+  const normals = new Float32Array(faceCount * 18);
+  let p = 0;
+  const quad = (
+    ax: number,
+    ay: number,
+    az: number,
+    bx: number,
+    by: number,
+    bz: number,
+    cx: number,
+    cy: number,
+    cz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    nx: number,
+    ny: number,
+    nz: number,
+  ) => {
+    positions[p] = ax;
+    positions[p + 1] = ay;
+    positions[p + 2] = az;
+    positions[p + 3] = bx;
+    positions[p + 4] = by;
+    positions[p + 5] = bz;
+    positions[p + 6] = cx;
+    positions[p + 7] = cy;
+    positions[p + 8] = cz;
+    positions[p + 9] = ax;
+    positions[p + 10] = ay;
+    positions[p + 11] = az;
+    positions[p + 12] = cx;
+    positions[p + 13] = cy;
+    positions[p + 14] = cz;
+    positions[p + 15] = dx;
+    positions[p + 16] = dy;
+    positions[p + 17] = dz;
+    for (let i = 0; i < 18; i += 3) {
+      normals[p + i] = nx;
+      normals[p + i + 1] = ny;
+      normals[p + i + 2] = nz;
+    }
+    p += 18;
+  };
+  quad(x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, 1, 0, 0);
+  quad(x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, -1, 0, 0);
+  quad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1);
+  quad(x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, 0, 0, -1);
+  if (!omitTop) quad(x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 0, 1, 0);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  g.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
   return preparePart(g, hex);
 };
 
@@ -64,11 +133,138 @@ const wheelCyl = (
   segs = 6,
   axleY = radius,
 ) => {
-  const g = new THREE.CylinderGeometry(radius, radius, width, segs);
-  // Offset odd-half segment counts so opposing vertices sit at exact ±radius vertically (min.y === 0).
-  if (segs % 4 !== 0) g.rotateY(Math.PI / segs);
-  g.rotateZ(Math.PI / 2);
-  g.translate(px, axleY, pz);
+  // Fan-capped axle cylinder with opposing vertices at exact ±radius vertically (min.y === 0); paired wheels omit inward hubcap.
+  const x0 = px - width * 0.5;
+  const x1 = px + width * 0.5;
+  const leftCap = px <= 0;
+  const rightCap = px >= 0;
+  const phase = segs % 4 !== 0 ? Math.PI / segs : 0;
+  const ringY = new Float32Array(segs);
+  const ringZ = new Float32Array(segs);
+  const ringNy = new Float32Array(segs);
+  const ringNz = new Float32Array(segs);
+  for (let i = 0; i < segs; i++) {
+    const theta = (i / segs) * Math.PI * 2 + phase;
+    const ny = Math.sin(theta);
+    const nz = Math.cos(theta);
+    ringNy[i] = ny;
+    ringNz[i] = nz;
+    ringY[i] = axleY + ny * radius;
+    ringZ[i] = pz + nz * radius;
+  }
+  const capTris = (leftCap ? segs - 2 : 0) + (rightCap ? segs - 2 : 0);
+  const totalTris = segs * 2 + capTris;
+  const positions = new Float32Array(totalTris * 9);
+  const normals = new Float32Array(totalTris * 9);
+  let p = 0;
+  const tri = (
+    ax: number,
+    ay: number,
+    az: number,
+    anx: number,
+    any: number,
+    anz: number,
+    bx: number,
+    by: number,
+    bz: number,
+    bnx: number,
+    bny: number,
+    bnz: number,
+    cx: number,
+    cy: number,
+    cz: number,
+    cnx: number,
+    cny: number,
+    cnz: number,
+  ) => {
+    positions[p] = ax;
+    positions[p + 1] = ay;
+    positions[p + 2] = az;
+    positions[p + 3] = bx;
+    positions[p + 4] = by;
+    positions[p + 5] = bz;
+    positions[p + 6] = cx;
+    positions[p + 7] = cy;
+    positions[p + 8] = cz;
+    normals[p] = anx;
+    normals[p + 1] = any;
+    normals[p + 2] = anz;
+    normals[p + 3] = bnx;
+    normals[p + 4] = bny;
+    normals[p + 5] = bnz;
+    normals[p + 6] = cnx;
+    normals[p + 7] = cny;
+    normals[p + 8] = cnz;
+    p += 9;
+  };
+  for (let i = 0; i < segs; i++) {
+    const next = (i + 1) % segs;
+    const yA = ringY[i]!;
+    const zA = ringZ[i]!;
+    const nyA = ringNy[i]!;
+    const nzA = ringNz[i]!;
+    const yB = ringY[next]!;
+    const zB = ringZ[next]!;
+    const nyB = ringNy[next]!;
+    const nzB = ringNz[next]!;
+    tri(x0, yA, zA, 0, nyA, nzA, x1, yA, zA, 0, nyA, nzA, x1, yB, zB, 0, nyB, nzB);
+    tri(x0, yA, zA, 0, nyA, nzA, x1, yB, zB, 0, nyB, nzB, x0, yB, zB, 0, nyB, nzB);
+  }
+  if (leftCap) {
+    const y0 = ringY[0]!;
+    const z0 = ringZ[0]!;
+    for (let i = 1; i < segs - 1; i++) {
+      tri(
+        x0,
+        y0,
+        z0,
+        -1,
+        0,
+        0,
+        x0,
+        ringY[i]!,
+        ringZ[i]!,
+        -1,
+        0,
+        0,
+        x0,
+        ringY[i + 1]!,
+        ringZ[i + 1]!,
+        -1,
+        0,
+        0,
+      );
+    }
+  }
+  if (rightCap) {
+    const y0 = ringY[0]!;
+    const z0 = ringZ[0]!;
+    for (let i = 1; i < segs - 1; i++) {
+      tri(
+        x1,
+        y0,
+        z0,
+        1,
+        0,
+        0,
+        x1,
+        ringY[i + 1]!,
+        ringZ[i + 1]!,
+        1,
+        0,
+        0,
+        x1,
+        ringY[i]!,
+        ringZ[i]!,
+        1,
+        0,
+        0,
+      );
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  g.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
   return preparePart(g, hex);
 };
 
@@ -81,7 +277,7 @@ const cone = (
   hex = 0xffffff,
   segs = 6,
 ) => {
-  const g = new THREE.ConeGeometry(radius, height, segs);
+  const g = new THREE.ConeGeometry(radius, height, segs, 1, true);
   g.translate(px, py, pz);
   return preparePart(g, hex);
 };
@@ -102,24 +298,12 @@ const createLampQuadGeometry = (w: number, h: number, d: number): THREE.BufferGe
     hh,
     hd,
     -hw,
-    -hh,
-    hd,
-    hw,
-    hh,
-    hd,
-    -hw,
     hh,
     hd,
     hw,
     -hh,
     -hd,
     -hw,
-    -hh,
-    -hd,
-    -hw,
-    hh,
-    -hd,
-    hw,
     -hh,
     -hd,
     -hw,
@@ -130,13 +314,59 @@ const createLampQuadGeometry = (w: number, h: number, d: number): THREE.BufferGe
     -hd,
   ]);
   const normals = new Float32Array([
-    0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0,
-    0, -1, 0, 0, -1,
+    0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1,
   ]);
   g.setAttribute("position", new THREE.BufferAttribute(positions, 3));
   g.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
+  g.setIndex([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
   g.computeBoundingSphere();
   return g;
+};
+
+const indexExactVertices = (geometry: THREE.BufferGeometry): THREE.BufferGeometry => {
+  const posAttr = geometry.getAttribute("position") as THREE.BufferAttribute | undefined;
+  const normAttr = geometry.getAttribute("normal") as THREE.BufferAttribute | undefined;
+  const colAttr = geometry.getAttribute("color") as THREE.BufferAttribute | undefined;
+  if (!posAttr || !normAttr || !colAttr || geometry.index) return geometry;
+  const count = posAttr.count;
+  const pos = posAttr.array as Float32Array;
+  const norm = normAttr.array as Float32Array;
+  const col = colAttr.array as Float32Array;
+  const keyToIndex = new Map<string, number>();
+  const outPos: number[] = [];
+  const outNorm: number[] = [];
+  const outCol: number[] = [];
+  const indices = count <= 65535 ? new Uint16Array(count) : new Uint32Array(count);
+  let unique = 0;
+  for (let i = 0; i < count; i++) {
+    const o = i * 3;
+    const px = pos[o]!;
+    const py = pos[o + 1]!;
+    const pz = pos[o + 2]!;
+    const nx = norm[o]!;
+    const ny = norm[o + 1]!;
+    const nz = norm[o + 2]!;
+    const cr = col[o]!;
+    const cg = col[o + 1]!;
+    const cb = col[o + 2]!;
+    const key = `${Math.round(px * 1e5)},${Math.round(py * 1e5)},${Math.round(pz * 1e5)}|${Math.round(nx * 1e4)},${Math.round(ny * 1e4)},${Math.round(nz * 1e4)}|${Math.round(cr * 1e4)},${Math.round(cg * 1e4)},${Math.round(cb * 1e4)}`;
+    let idx = keyToIndex.get(key);
+    if (idx === undefined) {
+      idx = unique++;
+      keyToIndex.set(key, idx);
+      outPos.push(px, py, pz);
+      outNorm.push(nx, ny, nz);
+      outCol.push(cr, cg, cb);
+    }
+    indices[i] = idx;
+  }
+  const indexed = new THREE.BufferGeometry();
+  indexed.setAttribute("position", new THREE.Float32BufferAttribute(outPos, 3));
+  indexed.setAttribute("normal", new THREE.Float32BufferAttribute(outNorm, 3));
+  indexed.setAttribute("color", new THREE.Float32BufferAttribute(outCol, 3));
+  indexed.setIndex(new THREE.BufferAttribute(indices, 1));
+  geometry.dispose();
+  return indexed;
 };
 
 const mergeParts = (parts: THREE.BufferGeometry[]): THREE.BufferGeometry => {
@@ -144,8 +374,10 @@ const mergeParts = (parts: THREE.BufferGeometry[]): THREE.BufferGeometry => {
   for (const part of parts) {
     if (part !== merged) part.dispose();
   }
-  merged.computeBoundingSphere();
-  return merged;
+  const indexed = indexExactVertices(merged);
+  indexed.computeBoundingBox();
+  indexed.computeBoundingSphere();
+  return indexed;
 };
 
 const buildPedestrian = (
@@ -157,12 +389,12 @@ const buildPedestrian = (
   const hair = 0x241d19;
   const pants = 0x2c3440;
 
-  fixed.push(box(0.13, 0.8, 0.18, -0.1, 0.4, 0.02, pants));
-  fixed.push(box(0.13, 0.8, 0.18, 0.1, 0.4, -0.03, pants));
+  fixed.push(box(0.13, 0.8, 0.18, -0.1, 0.4, 0.02, pants, true));
+  fixed.push(box(0.13, 0.8, 0.18, 0.1, 0.4, -0.03, pants, true));
   variant.push(box(0.36, 0.56, 0.22, 0, 1.08, 0, 0xf2f4f7));
   fixed.push(box(0.09, 0.48, 0.1, -0.23, 1.08, 0.03, skin));
   fixed.push(box(0.09, 0.48, 0.1, 0.23, 1.08, -0.02, skin));
-  fixed.push(box(0.18, 0.24, 0.2, 0, 1.52, 0.01, skin));
+  fixed.push(box(0.18, 0.24, 0.2, 0, 1.52, 0.01, skin, true));
   fixed.push(box(0.19, 0.08, 0.21, 0, 1.64, 0, hair));
 };
 
@@ -280,7 +512,7 @@ const buildMotorbike = (
   fixed.push(box(0.42, 0.5, 0.2, 0, 0.55, -0.01, pants));
   fixed.push(box(0.09, 0.09, 0.44, -0.23, 1.02, 0.24, skin));
   fixed.push(box(0.09, 0.09, 0.44, 0.23, 1.02, 0.24, skin));
-  fixed.push(box(0.18, 0.18, 0.19, 0, 1.38, 0.04, skin));
+  fixed.push(box(0.18, 0.18, 0.19, 0, 1.38, 0.04, skin, true));
 };
 
 const buildTricycle = (
@@ -307,7 +539,7 @@ const buildTricycle = (
   fixed.push(box(0.7, 0.05, 0.06, 0, 1.06, 0.92, 0xcfd6de));
   fixed.push(box(0.42, 0.44, 0.18, 0, 0.58, 0.52, pants));
   variant.push(box(0.38, 0.46, 0.24, 0, 1.1, 0.46, 0x3b6ea5));
-  fixed.push(box(0.18, 0.18, 0.19, 0, 1.44, 0.5, skin));
+  fixed.push(box(0.18, 0.18, 0.19, 0, 1.44, 0.5, skin, true));
   variant.push(box(0.24, 0.15, 0.24, 0, 1.58, 0.49, 0xe8ecf0));
 };
 
@@ -329,12 +561,12 @@ const buildCar = (
     fixed.push(wheelCyl(0.33, 0.22, wx, wz, tire, 6));
   }
 
-  fixed.push(box(1.76, 0.2, 4.34, 0, 0.3, 0, trim));
+  fixed.push(box(1.76, 0.2, 4.34, 0, 0.3, 0, trim, true));
   variant.push(box(1.76, 0.46, 4.26, 0, 0.62, 0, 0xf5f6f8));
   variant.push(box(1.7, 0.14, 1.24, 0, 0.84, 1.46, 0xf2f4f7));
   variant.push(box(1.7, 0.16, 1.02, 0, 0.86, -1.6, 0xf2f4f7));
 
-  fixed.push(box(1.4, 0.48, 1.98, 0, 1.14, -0.14, glass));
+  fixed.push(box(1.4, 0.48, 1.98, 0, 1.14, -0.14, glass, true));
   variant.push(box(1.42, 0.08, 1.58, 0, 1.44, -0.16, 0xf5f6f8));
 };
 
@@ -358,7 +590,7 @@ const buildBus = (
     fixed.push(wheelCyl(0.44, 0.26, wx, wz, tire, 6));
   }
 
-  fixed.push(box(2.158, 0.24, 6.8, 0, 0.38, 0, trim));
+  fixed.push(box(2.158, 0.24, 6.8, 0, 0.38, 0, trim, true));
 
   const bodyCenter = 0.9;
   const bodyHeight = 0.86;
@@ -368,9 +600,9 @@ const buildBus = (
   const windowHeight = roofCenter - roofHeight / 2 - sill;
   const windowCenter = sill + windowHeight / 2;
   variant.push(box(2.14, bodyHeight, 6.74, 0, bodyCenter, 0, 0xf5f6f8));
-  fixed.push(box(2.1, windowHeight, 6.6, 0, windowCenter, 0, glass));
-  variant.push(box(2.14, windowHeight, 0.22, 0, windowCenter, -3.26, 0xf2f4f7));
-  variant.push(box(2.14, windowHeight, 0.18, 0, windowCenter, 2.45, 0xf2f4f7));
+  fixed.push(box(2.1, windowHeight, 6.6, 0, windowCenter, 0, glass, true));
+  variant.push(box(2.14, windowHeight, 0.22, 0, windowCenter, -3.26, 0xf2f4f7, true));
+  variant.push(box(2.14, windowHeight, 0.18, 0, windowCenter, 2.45, 0xf2f4f7, true));
   variant.push(box(2.14, roofHeight, 6.72, 0, roofCenter, 0, 0xedf0f4));
 
   fixed.push(box(1.3, 0.22, 2.2, 0, 2.63, -0.35, acPod));
@@ -477,6 +709,7 @@ export function createLifeRenderer(sim: LifeSimulation, initialTier?: LifeTier):
       update(dt, settings = {}) {
         if (!disposed) sim.update(dt, settings);
       },
+      syncMatrices() {},
       setVisible() {
         group.visible = false;
       },
@@ -754,19 +987,24 @@ export function createLifeRenderer(sim: LifeSimulation, initialTier?: LifeTier):
     get renderedInstanceCount() {
       return !disposed && group.visible ? renderedInstances : 0;
     },
-    update(dt, settings = {}) {
+    update(dt, settings = {}, deferMatrixSync = false) {
       if (disposed) return;
       lastHour = Number.isFinite(settings.hour) ? settings.hour! : 12;
       sim.update(dt, settings);
       syncGeometryTier(sim.diagnostics.tier === "low");
       const show = visible && settings.visible !== false;
       group.visible = show;
-      if (show) {
+      if (show && !deferMatrixSync) {
         updateMatrices(lastHour);
         buffersDirty = false;
       } else {
         buffersDirty = true;
       }
+    },
+    syncMatrices() {
+      if (disposed || !group.visible || !buffersDirty) return;
+      updateMatrices(lastHour);
+      buffersDirty = false;
     },
     setVisible(next) {
       if (disposed) return;

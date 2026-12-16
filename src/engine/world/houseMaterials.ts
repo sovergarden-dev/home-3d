@@ -101,7 +101,7 @@ function getOrRasterizePixels(
     canvas.width = size;
     canvas.height = size;
   }
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) return null;
   ctx.clearRect(0, 0, size, size);
   draw(ctx, size);
@@ -359,7 +359,7 @@ function drawTrimAtlas(ctx: CanvasRenderingContext2D) {
   const tileCanvas = document.createElement("canvas");
   tileCanvas.width = INNER_PX;
   tileCanvas.height = INNER_PX;
-  const tileCtx = tileCanvas.getContext("2d");
+  const tileCtx = tileCanvas.getContext("2d", { willReadFrequently: true });
   if (!tileCtx) return;
   const paintTile = (
     col: number,

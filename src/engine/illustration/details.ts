@@ -416,9 +416,9 @@ export function planIllustrativeDetails(
       const endX = x + dx * Math.min(length * 0.45, 15),
         endZ = z + dz * Math.min(length * 0.45, 15);
       put("electric-pole", "cylinder", endX, base + 3.5, endZ, 0.15, 7, 0.15, 0x79766b);
-      for (let step = 0; step < 8; step++) {
-        const t0 = step / 8,
-          t1 = (step + 1) / 8;
+      for (let step = 0; step < 4; step++) {
+        const t0 = step / 4,
+          t1 = (step + 1) / 4;
         const fx = x + (endX - x) * t0;
         const fy = base + 6.6 - 0.8 * 4 * t0 * (1 - t0);
         const fz = z + (endZ - z) * t0;
@@ -530,36 +530,261 @@ export function planIllustrativeDetails(
   return result;
 }
 
+function createTopCappedCylinder(
+  radius: number,
+  height: number,
+  segments: number,
+): THREE.BufferGeometry {
+  const halfH = height * 0.5;
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const indices: number[] = [];
+  // Side ring vertices: bottom [0..segments-1], top [segments..2*segments-1].
+  for (let i = 0; i < segments; i++) {
+    const theta = (i / segments) * Math.PI * 2;
+    const nx = Math.sin(theta);
+    const nz = Math.cos(theta);
+    positions.push(nx * radius, -halfH, nz * radius);
+    normals.push(nx, 0, nz);
+  }
+  for (let i = 0; i < segments; i++) {
+    const theta = (i / segments) * Math.PI * 2;
+    const nx = Math.sin(theta);
+    const nz = Math.cos(theta);
+    positions.push(nx * radius, halfH, nz * radius);
+    normals.push(nx, 0, nz);
+  }
+  for (let i = 0; i < segments; i++) {
+    const next = (i + 1) % segments;
+    const b0 = i;
+    const b1 = next;
+    const t0 = segments + i;
+    const t1 = segments + next;
+    indices.push(b0, b1, t1, b0, t1, t0);
+  }
+  // Top cap fan (omits ground/roof-resting bottom cap while keeping exact [-halfH, +halfH] bounds).
+  const capBase = segments * 2;
+  for (let i = 0; i < segments; i++) {
+    const theta = (i / segments) * Math.PI * 2;
+    positions.push(Math.sin(theta) * radius, halfH, Math.cos(theta) * radius);
+    normals.push(0, 1, 0);
+  }
+  for (let i = 1; i < segments - 1; i++) {
+    indices.push(capBase, capBase + i, capBase + i + 1);
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geometry.setIndex(indices);
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+const IDENTITY_MATRIX = new THREE.Matrix4();
+
+interface PackedBakedGeometry {
+  positions: Float32Array;
+  normals: Float32Array;
+  colors: Float32Array;
+  indices: Uint16Array | Uint32Array;
+  boxMin: [number, number, number];
+  boxMax: [number, number, number];
+  sphereCenter: [number, number, number];
+  sphereRadius: number;
+}
+
+const bakedDetailGeometryCache = new WeakMap<DetailPlan, PackedBakedGeometry | null>();
+
+function unpackBakedGeometry(packed: PackedBakedGeometry): THREE.BufferGeometry {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute(
+    "position",
+    new THREE.BufferAttribute(new Float32Array(packed.positions), 3),
+  );
+  geometry.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(packed.normals), 3));
+  geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(packed.colors), 3));
+  geometry.setIndex(
+    new THREE.BufferAttribute(
+      packed.indices instanceof Uint16Array
+        ? new Uint16Array(packed.indices)
+        : new Uint32Array(packed.indices),
+      1,
+    ),
+  );
+  geometry.boundingBox = new THREE.Box3(
+    new THREE.Vector3(...packed.boxMin),
+    new THREE.Vector3(...packed.boxMax),
+  );
+  geometry.boundingSphere = new THREE.Sphere(
+    new THREE.Vector3(...packed.sphereCenter),
+    packed.sphereRadius,
+  );
+  return geometry;
+}
+
+function packIllustrativeInstances(
+  geometries: Record<Shape, THREE.BufferGeometry>,
+  instances: readonly Instance[],
+): PackedBakedGeometry | null {
+  if (instances.length === 0) return null;
+  let totalVerts = 0;
+  let totalIndices = 0;
+  for (let i = 0; i < instances.length; i++) {
+    const geom = geometries[instances[i]!.shape];
+    const pos = geom.getAttribute("position") as THREE.BufferAttribute;
+    const idx = geom.getIndex();
+    totalVerts += pos.count;
+    totalIndices += idx ? idx.count : pos.count;
+  }
+  const outPos = new Float32Array(totalVerts * 3);
+  const outNorm = new Float32Array(totalVerts * 3);
+  const outCol = new Float32Array(totalVerts * 3);
+  const outIdx =
+    totalVerts <= 65535 ? new Uint16Array(totalIndices) : new Uint32Array(totalIndices);
+  const dummy = new THREE.Object3D();
+  const normalMatrix = new THREE.Matrix3();
+  const color = new THREE.Color();
+  let vCursor = 0;
+  let iCursor = 0;
+  let minX = Infinity,
+    minY = Infinity,
+    minZ = Infinity;
+  let maxX = -Infinity,
+    maxY = -Infinity,
+    maxZ = -Infinity;
+
+  for (let i = 0; i < instances.length; i++) {
+    const item = instances[i]!;
+    const geom = geometries[item.shape];
+    const posArr = (geom.getAttribute("position") as THREE.BufferAttribute).array as Float32Array;
+    const normArr = (geom.getAttribute("normal") as THREE.BufferAttribute).array as Float32Array;
+    const vCount = posArr.length / 3;
+    const idxAttr = geom.getIndex();
+    const idxArr = idxAttr ? idxAttr.array : null;
+    const iCount = idxArr ? idxArr.length : vCount;
+
+    dummy.position.set(item.x, item.y, item.z);
+    dummy.scale.set(item.sx, item.sy, item.sz);
+    if (item.tilt) dummy.quaternion.copy(item.tilt);
+    else dummy.rotation.set(0, item.angle, 0);
+    dummy.updateMatrix();
+    const m = dummy.matrix.elements;
+    const m0 = m[0]!,
+      m1 = m[1]!,
+      m2 = m[2]!,
+      m4 = m[4]!,
+      m5 = m[5]!,
+      m6 = m[6]!,
+      m8 = m[8]!,
+      m9 = m[9]!,
+      m10 = m[10]!,
+      m12 = m[12]!,
+      m13 = m[13]!,
+      m14 = m[14]!;
+    normalMatrix.getNormalMatrix(dummy.matrix);
+    const nm = normalMatrix.elements;
+    const n0 = nm[0]!,
+      n1 = nm[1]!,
+      n2 = nm[2]!,
+      n3 = nm[3]!,
+      n4 = nm[4]!,
+      n5 = nm[5]!,
+      n6 = nm[6]!,
+      n7 = nm[7]!,
+      n8 = nm[8]!;
+    color.setHex(item.color);
+    const cr = color.r;
+    const cg = color.g;
+    const cb = color.b;
+    const vBase = vCursor;
+
+    for (let v = 0; v < vCount; v++) {
+      const s = v * 3;
+      const x = posArr[s]!;
+      const y = posArr[s + 1]!;
+      const z = posArr[s + 2]!;
+      const d = (vBase + v) * 3;
+      const px = m0 * x + m4 * y + m8 * z + m12;
+      const py = m1 * x + m5 * y + m9 * z + m13;
+      const pz = m2 * x + m6 * y + m10 * z + m14;
+      outPos[d] = px;
+      outPos[d + 1] = py;
+      outPos[d + 2] = pz;
+      if (px < minX) minX = px;
+      if (py < minY) minY = py;
+      if (pz < minZ) minZ = pz;
+      if (px > maxX) maxX = px;
+      if (py > maxY) maxY = py;
+      if (pz > maxZ) maxZ = pz;
+
+      const nx = normArr[s]!;
+      const ny = normArr[s + 1]!;
+      const nz = normArr[s + 2]!;
+      const tx = n0 * nx + n3 * ny + n6 * nz;
+      const ty = n1 * nx + n4 * ny + n7 * nz;
+      const tz = n2 * nx + n5 * ny + n8 * nz;
+      const invLen = 1 / (Math.hypot(tx, ty, tz) || 1);
+      outNorm[d] = tx * invLen;
+      outNorm[d + 1] = ty * invLen;
+      outNorm[d + 2] = tz * invLen;
+
+      outCol[d] = cr;
+      outCol[d + 1] = cg;
+      outCol[d + 2] = cb;
+    }
+
+    if (idxArr) {
+      for (let k = 0; k < iCount; k++) outIdx[iCursor++] = vBase + idxArr[k]!;
+    } else {
+      for (let k = 0; k < iCount; k++) outIdx[iCursor++] = vBase + k;
+    }
+    vCursor += vCount;
+  }
+
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  return {
+    positions: outPos,
+    normals: outNorm,
+    colors: outCol,
+    indices: outIdx,
+    boxMin: [minX, minY, minZ],
+    boxMax: [maxX, maxY, maxZ],
+    sphereCenter: [cx, cy, cz],
+    sphereRadius: Math.hypot(maxX - cx, maxY - cy, maxZ - cz),
+  };
+}
+
 export function createIllustrativeDetails(world: WorldData, tier: DetailTier) {
   const plan = planIllustrativeDetails(world, tier),
     group = new THREE.Group();
   group.name = "illustrative-details";
   group.userData["nonPickable"] = true;
-  const geometries = {
-    box: new THREE.BoxGeometry(1, 1, 1),
-    cylinder: new THREE.CylinderGeometry(0.5, 0.5, 1, 6),
-    sphere: new THREE.SphereGeometry(0.5, 5, 3),
-  };
-  const material = new THREE.MeshLambertMaterial();
-  const dummy = new THREE.Object3D(),
-    color = new THREE.Color(),
-    meshes: THREE.InstancedMesh[] = [];
-  for (const shape of ["box", "cylinder", "sphere"] as const) {
-    const rows = plan.instances.filter((item) => item.shape === shape);
-    if (!rows.length) continue;
-    const mesh = new THREE.InstancedMesh(geometries[shape], material, rows.length);
-    mesh.name = `illustrative-${shape}`;
+  const material = new THREE.MeshLambertMaterial({ vertexColors: true });
+  // Bake static decorative instances into one 1-instance mesh (reuses life shader key, avoids per-instance software WebGL cost).
+  let packed = bakedDetailGeometryCache.get(plan);
+  if (packed === undefined) {
+    const geometries: Record<Shape, THREE.BufferGeometry> = {
+      box: new THREE.BoxGeometry(1, 1, 1),
+      cylinder: createTopCappedCylinder(0.5, 1, 5),
+      sphere: new THREE.SphereGeometry(0.5, 5, 3),
+    };
+    packed = packIllustrativeInstances(geometries, plan.instances);
+    for (const geometry of Object.values(geometries)) geometry.dispose();
+    bakedDetailGeometryCache.set(plan, packed);
+  }
+  const bakedGeometry = packed ? unpackBakedGeometry(packed) : null;
+  const meshes: THREE.InstancedMesh[] = [];
+  if (bakedGeometry) {
+    const mesh = new THREE.InstancedMesh(bakedGeometry, material, 1);
+    mesh.name = "illustrative-details:baked";
     mesh.userData["nonPickable"] = true;
-    rows.forEach((item, index) => {
-      dummy.position.set(item.x, item.y, item.z);
-      dummy.scale.set(item.sx, item.sy, item.sz);
-      if (item.tilt) dummy.quaternion.copy(item.tilt);
-      else dummy.rotation.set(0, item.angle, 0);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(index, dummy.matrix);
-      mesh.setColorAt(index, color.setHex(item.color));
-    });
-    mesh.computeBoundingSphere();
+    mesh.setMatrixAt(0, IDENTITY_MATRIX);
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.boundingBox = bakedGeometry.boundingBox!.clone();
+    mesh.boundingSphere = bakedGeometry.boundingSphere!.clone();
     group.add(mesh);
     meshes.push(mesh);
   }
@@ -573,7 +798,7 @@ export function createIllustrativeDetails(world: WorldData, tier: DetailTier) {
       disposed = true;
       group.removeFromParent();
       for (const mesh of meshes) mesh.dispose();
-      for (const geometry of Object.values(geometries)) geometry.dispose();
+      bakedGeometry?.dispose();
       material.dispose();
       group.clear();
     },

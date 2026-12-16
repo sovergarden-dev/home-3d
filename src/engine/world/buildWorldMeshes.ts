@@ -1,5 +1,10 @@
 import { addFocalCrossings } from "./focalCrossings";
-import { createMetricExtrudeUVGenerator, paintExtrudedShellColors } from "./houseGeometry";
+import {
+  createMetricExtrudeUVGenerator,
+  paintExtrudedShellColors,
+  unpackHouseGeometry,
+  type PackedHouseGeometry,
+} from "./houseGeometry";
 import { createHouseMaterialSet } from "./houseMaterials";
 import { buildNeighborhoodHouses, saigonWallColorFor } from "./neighborhoodHouses";
 import { addStorefrontJoinery } from "./storefrontJoinery";
@@ -45,6 +50,7 @@ import {
   dedupeConsecutivePolylinePoints,
   getCachedRaisedSidewalks,
   getCachedStructureSidewalks,
+  isDeeplyImmutableWorld,
   offsetPolyline,
   planProceduralStreetTrim,
   raisedSidewalkPointPosAt,
@@ -653,6 +659,40 @@ function addFrontageMarker(
   disposables.push(geometry);
 }
 
+interface CachedMassingShellEntry {
+  readonly massingPlan: MassingPlan;
+  readonly packed: PackedHouseGeometry;
+  readonly entries: ReadonlyArray<{
+    readonly item: PlannedMassingItem;
+    readonly baseElevation: number;
+  }>;
+  readonly deferredIds: readonly string[];
+}
+
+const frozenMassingShellCache = new WeakMap<WorldData, CachedMassingShellEntry>();
+
+function packMergedBufferGeometry(geometry: THREE.BufferGeometry): PackedHouseGeometry | null {
+  const posAttr = geometry.getAttribute("position") as THREE.BufferAttribute | undefined;
+  const normAttr = geometry.getAttribute("normal") as THREE.BufferAttribute | undefined;
+  const uvAttr = geometry.getAttribute("uv") as THREE.BufferAttribute | undefined;
+  const colAttr = geometry.getAttribute("color") as THREE.BufferAttribute | undefined;
+  if (!posAttr || !normAttr || !uvAttr || !colAttr || geometry.index) return null;
+  if (!geometry.boundingBox) geometry.computeBoundingBox();
+  if (!geometry.boundingSphere) geometry.computeBoundingSphere();
+  const box = geometry.boundingBox!;
+  const sphere = geometry.boundingSphere!;
+  return {
+    positions: new Float32Array(posAttr.array as Float32Array),
+    normals: new Float32Array(normAttr.array as Float32Array),
+    uvs: new Float32Array(uvAttr.array as Float32Array),
+    colors: new Float32Array(colAttr.array as Float32Array),
+    boxMin: [box.min.x, box.min.y, box.min.z],
+    boxMax: [box.max.x, box.max.y, box.max.z],
+    sphereCenter: [sphere.center.x, sphere.center.y, sphere.center.z],
+    sphereRadius: sphere.radius,
+  };
+}
+
 function addBuilding(
   building: Building,
   group: THREE.Group,
@@ -661,12 +701,12 @@ function addBuilding(
     color: string,
     roughness: number,
     metalness: number,
-  ) => THREE.MeshStandardMaterial,
+  ) => { material: THREE.Material; vertexColorHex?: string },
   terraceRoofMaterial: (
     color: string,
     roughness: number,
     metalness: number,
-  ) => THREE.MeshStandardMaterial,
+  ) => { material: THREE.Material; vertexColorHex?: string },
   disposables: Disposable[],
   syntheticWorld: boolean,
   roofMaterials: Map<string, THREE.MeshStandardMaterial>,
@@ -719,13 +759,14 @@ function addBuilding(
 
   for (const part of renderables) {
     const renderedHeight = part.heightAssessment.renderedHeight;
-    const partMaterial = plasteredWallMaterial(part.facadeColor, 0.82, 0.04);
+    const partWall = plasteredWallMaterial(part.facadeColor, 0.82, 0.04);
     const shell = createSurfaceMeshes(
       part.geometry,
       renderedHeight,
       part.baseElevation,
-      partMaterial,
+      partWall.material,
       disposables,
+      partWall.vertexColorHex,
     );
     shell.name = `building-part:${part.localId}`;
     shell.userData["wallHeightStatus"] = part.heightAssessment.status;
@@ -761,12 +802,14 @@ function addBuilding(
       part.roofColor &&
       (part.roofType === "flat" || part.roofType === "terrace_tum")
     ) {
+      const roofCap = terraceRoofMaterial(part.roofColor, 0.86, 0.04);
       const cap = createSurfaceMeshes(
         part.geometry,
         0.16,
         topY,
-        terraceRoofMaterial(part.roofColor, 0.86, 0.04),
+        roofCap.material,
         disposables,
+        roofCap.vertexColorHex,
       );
       cap.name = `roof:${part.localId}`;
       shell.add(cap);
@@ -2158,11 +2201,9 @@ export function createUrbanInfillGroup(
   };
 
   const shellGeometry = new THREE.BoxGeometry(1, 1, 1);
-  const shellMaterial = new THREE.MeshStandardMaterial({
-    ...(plasterTexture ? { map: plasterTexture } : {}),
-    roughness: 0.88,
-    metalness: 0.02,
-  });
+  const shellMaterial = new THREE.MeshLambertMaterial(
+    plasterTexture ? { map: plasterTexture } : undefined,
+  );
   const shellsMesh = new THREE.InstancedMesh(shellGeometry, shellMaterial, infillPlan.items.length);
   shellsMesh.name = "infill-shells:instanced";
   shellsMesh.castShadow = true;
@@ -2335,34 +2376,26 @@ export function buildWorldMeshes(
     world.buildings.length > 0
       ? createHouseMaterialSet(disposables)
       : null;
-  const plasteredWallCache = new Map<string, THREE.MeshStandardMaterial>();
-  const plasteredWallMaterial = (color: string, roughness: number, metalness: number) => {
-    const base = materialFactory(color, roughness, metalness);
-    const plasterMap = houseMaterials?.plasterTexture ?? null;
-    if (!plasterMap) return base;
-    const key = `${base.uuid}:plaster`;
-    let textured = plasteredWallCache.get(key);
-    if (!textured) {
-      textured = base.clone();
-      textured.map = plasterMap;
-      plasteredWallCache.set(key, textured);
-      disposables.push(textured);
+  // Reuse houseMaterials Lambert+map+vertexColor shader for canonical plastered walls & terrace caps (0 extra programs).
+  const plasteredWallMaterial = (
+    color: string,
+    roughness: number,
+    metalness: number,
+  ): { material: THREE.Material; vertexColorHex?: string } => {
+    if (houseMaterials?.plasterTexture) {
+      return { material: houseMaterials.wallPlaster, vertexColorHex: color };
     }
-    return textured;
+    return { material: materialFactory(color, roughness, metalness) };
   };
-  const terraceRoofMaterial = (color: string, roughness: number, metalness: number) => {
-    const base = materialFactory(color, roughness, metalness);
-    const terraceMap = houseMaterials?.terraceTexture ?? null;
-    if (!terraceMap) return base;
-    const key = `${base.uuid}:terrace`;
-    let textured = plasteredWallCache.get(key);
-    if (!textured) {
-      textured = base.clone();
-      textured.map = terraceMap;
-      plasteredWallCache.set(key, textured);
-      disposables.push(textured);
+  const terraceRoofMaterial = (
+    color: string,
+    roughness: number,
+    metalness: number,
+  ): { material: THREE.Material; vertexColorHex?: string } => {
+    if (houseMaterials?.terraceTexture) {
+      return { material: houseMaterials.roofTerrace, vertexColorHex: color };
     }
-    return textured;
+    return { material: materialFactory(color, roughness, metalness) };
   };
   const pickProxies = new Set<THREE.Mesh>();
   const mergedStaticMeshes: THREE.Mesh[] = [];
@@ -2630,38 +2663,78 @@ export function buildWorldMeshes(
       seed: massingPlan.seed,
       provenance: { origin: "estimated_procedural", estimated: true },
     };
-    const massingTempDisposables: Disposable[] = deferPickProxies ? [] : disposables;
-    for (const item of massingPlan.items) {
-      const sourceBuilding = canonicalById.get(item.sourceBuildingId);
-      if (!sourceBuilding || sourceBuilding.hidden) continue;
-      if (assessWallHeight(sourceBuilding, world.manifest.isSynthetic).status !== "unknown")
-        continue;
-      const baseElevation = sourceBuilding.baseElevation ?? 0;
-      renderedMassingEntries.push({ item, baseElevation });
-      addEstimatedMassingItem(
-        item,
-        baseElevation,
+    const cachedShell =
+      deferPickProxies && isDeeplyImmutableWorld(world)
+        ? frozenMassingShellCache.get(world)
+        : undefined;
+    if (cachedShell && cachedShell.massingPlan === massingPlan) {
+      for (const entry of cachedShell.entries) renderedMassingEntries.push(entry);
+      for (const id of cachedShell.deferredIds) deferredMassingItemIds.add(id);
+      const mergedGeometry = unpackHouseGeometry(cachedShell.packed);
+      const merged = new THREE.Mesh(mergedGeometry, houseMaterials.wallPlaster);
+      merged.name = `merged:${houseMaterials.wallPlaster.uuid}`;
+      merged.castShadow = true;
+      merged.receiveShadow = true;
+      merged.userData["mergedStatic"] = true;
+      merged.userData["nonPickable"] = true;
+      merged.userData["mergeKey"] = mergeBucketKey(merged, houseMaterials.wallPlaster);
+      const mergedGroup = new THREE.Group();
+      mergedGroup.name = "merged-static";
+      mergedGroup.userData["nonPickable"] = true;
+      mergedGroup.add(merged);
+      estimatedMassingGroup.add(mergedGroup);
+      disposables.push(mergedGeometry);
+      estimatedMergedMeshes.push(merged);
+    } else {
+      const massingTempDisposables: Disposable[] = deferPickProxies ? [] : disposables;
+      for (const item of massingPlan.items) {
+        const sourceBuilding = canonicalById.get(item.sourceBuildingId);
+        if (!sourceBuilding || sourceBuilding.hidden) continue;
+        if (assessWallHeight(sourceBuilding, world.manifest.isSynthetic).status !== "unknown")
+          continue;
+        const baseElevation = sourceBuilding.baseElevation ?? 0;
+        renderedMassingEntries.push({ item, baseElevation });
+        addEstimatedMassingItem(
+          item,
+          baseElevation,
+          estimatedMassingGroup,
+          houseMaterials.wallPlaster,
+          massingTempDisposables,
+        );
+      }
+      mergeStaticLayer(
         estimatedMassingGroup,
-        houseMaterials.wallPlaster,
-        massingTempDisposables,
+        disposables,
+        estimatedPickProxies,
+        estimatedMergedMeshes,
+        deferPickProxies
+          ? {
+              discardMergedSources: true,
+              disposedGeometries: disposedEarly,
+              discardedParentIds: deferredMassingItemIds,
+            }
+          : undefined,
       );
-    }
-    mergeStaticLayer(
-      estimatedMassingGroup,
-      disposables,
-      estimatedPickProxies,
-      estimatedMergedMeshes,
-      deferPickProxies
-        ? {
-            discardMergedSources: true,
-            disposedGeometries: disposedEarly,
-            discardedParentIds: deferredMassingItemIds,
+      if (deferPickProxies) {
+        for (const d of massingTempDisposables) {
+          if (!disposedEarly.has(d)) disposables.push(d);
+        }
+        if (
+          isDeeplyImmutableWorld(world) &&
+          estimatedMergedMeshes.length === 1 &&
+          estimatedPickProxies.size === 0
+        ) {
+          const single = estimatedMergedMeshes[0]!;
+          const packed = packMergedBufferGeometry(single.geometry);
+          if (packed) {
+            frozenMassingShellCache.set(world, {
+              massingPlan,
+              packed,
+              entries: [...renderedMassingEntries],
+              deferredIds: [...deferredMassingItemIds],
+            });
           }
-        : undefined,
-    );
-    if (deferPickProxies) {
-      for (const d of massingTempDisposables) {
-        if (!disposedEarly.has(d)) disposables.push(d);
+        }
       }
     }
     for (const mergedMesh of estimatedMergedMeshes) {

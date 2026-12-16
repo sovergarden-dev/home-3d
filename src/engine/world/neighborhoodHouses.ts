@@ -1781,6 +1781,7 @@ export function buildNeighborhoodHouses(
     castShadow: boolean,
     receiveShadow: boolean,
     disableRaycast: boolean,
+    renderOrder = 0,
   ) => {
     if (!packed) return;
     const geometry = unpackHouseGeometry(packed);
@@ -1788,6 +1789,7 @@ export function buildNeighborhoodHouses(
     mesh.name = name;
     mesh.castShadow = castShadow;
     mesh.receiveShadow = receiveShadow;
+    mesh.renderOrder = renderOrder;
     // Keep roof meshes raycastable for vertical height probes (pickFeature skips mergedStatic automatically).
     if (disableRaycast) mesh.raycast = () => {};
     mesh.userData = {
@@ -1801,6 +1803,7 @@ export function buildNeighborhoodHouses(
     meshCount += 1;
   };
 
+  // Render textured roofs before extruded massing shells so Early-Z rejects covered flat top-cap pixels.
   attach(
     "neighborhood-roofs:corrugated",
     layout.corrugated,
@@ -1808,10 +1811,19 @@ export function buildNeighborhoodHouses(
     false,
     true,
     false,
+    -2,
   );
-  attach("neighborhood-roofs:terrace", layout.terrace, materials.roofTerrace, false, true, false);
-  attach("neighborhood-roofs:clay", layout.clay, materials.roofClay, false, true, false);
-  attach("neighborhood-facades:trim", layout.trim, materials.trimAtlas, false, true, true);
+  attach(
+    "neighborhood-roofs:terrace",
+    layout.terrace,
+    materials.roofTerrace,
+    false,
+    true,
+    false,
+    -2,
+  );
+  attach("neighborhood-roofs:clay", layout.clay, materials.roofClay, false, true, false, -2);
+  attach("neighborhood-facades:trim", layout.trim, materials.trimAtlas, false, true, true, 0);
 
   return {
     group,
