@@ -35,7 +35,7 @@ Bài thử `src/test/planMassing.test.ts` đối chiếu SHA-256 của JSON chu�
 | ------------- | ----: | --------------------------------: | ------------------------------------------------------------------ |
 | `planMassing` |   916 |                                15 | `5fdefc32e4ab599d18ed6896e507546bb0271688febab0accad6ac0cad44976e` |
 
-Bộ dựng khối ước tính bỏ qua 15 công trình khảo sát đã được chủ dự án cho phép sử dụng (`source: "survey"`, có thông tin xác minh về chiều cao hoặc từng phần). Mỗi khối trong số 916 khối còn lại mang `origin: "estimated_procedural"` và lùi 0,08 m vào trong đường bao để tránh giao nhau hoặc nhấp nháy ở tường chung. Đối chiếu với 931 công trình cho 0 trường hợp khối ước tính chồng lấn.
+Bộ dựng khối ước tính bỏ qua 15 công trình khảo sát đã được chủ dự án cho phép sử dụng (`source: "survey"`, có thông tin xác minh về chiều cao hoặc từng phần). Trong 916 khối `origin: "estimated_procedural"` còn lại, bước thu biên bảo toàn hình học lùi `0,08 m` cho 905 khối, `0,04 m` cho 5 khối, `0,02 m` cho 5 khối và giữ nguyên `0,00 m` cho 1 khối để tránh giao nhau hoặc nhấp nháy ở tường chung. Đối chiếu với 931 công trình cho 0 trường hợp khối ước tính chồng lấn.
 
 ## Mốc đối chiếu chi tiết đường phố và vỉa hè nổi (PR-5, PR #54 & PR #55A)
 
