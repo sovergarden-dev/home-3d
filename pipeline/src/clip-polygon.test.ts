@@ -328,3 +328,73 @@ test("subtractConvexBlockers handles angled diagonal cuts with expanded blockers
     1,
   );
 });
+
+test("subtractConvexBlockers preserves interior holes with 1 cm obstacle chamfers", () => {
+  const subject = rect(0, 0, 10, 10);
+  const chamferedObstacle: Position2[] = [
+    [4.01, 4],
+    [6, 4],
+    [6, 6],
+    [4, 6],
+    [4, 4.01],
+  ];
+  const clipped = subtractConvexBlockers(subject, [chamferedObstacle]);
+  expect(clipped).not.toBe(null);
+  expect(validateSurfaceGeometry(clipped!.geometry)).toEqual([]);
+  expect(hasValidSurfaceTopology(clipped!.geometry)).toBe(true);
+  expect(clipped!.geometry.type).toBe("Polygon");
+  expect(clipped!.geometry.coordinates).toHaveLength(2);
+  expect(surfaceArea(clipped!.geometry)).toBeCloseTo(96.00005, 4);
+  expect(
+    surfaceIntersectionArea(clipped!.geometry, {
+      type: "Polygon",
+      coordinates: [[...chamferedObstacle, chamferedObstacle[0]!]],
+    }),
+  ).toBeLessThan(1e-4);
+
+  const fourCornerChamfer: Position2[] = [
+    [4.01, 4],
+    [5.99, 4],
+    [6, 4.01],
+    [6, 5.99],
+    [5.99, 6],
+    [4.01, 6],
+    [4, 5.99],
+    [4, 4.01],
+  ];
+  const clippedMulti = subtractConvexBlockers(subject, [fourCornerChamfer]);
+  expect(clippedMulti).not.toBe(null);
+  expect(validateSurfaceGeometry(clippedMulti!.geometry)).toEqual([]);
+  expect(hasValidSurfaceTopology(clippedMulti!.geometry)).toBe(true);
+  expect(surfaceArea(clippedMulti!.geometry)).toBeCloseTo(96.0002, 4);
+  expect(
+    surfaceIntersectionArea(clippedMulti!.geometry, {
+      type: "Polygon",
+      coordinates: [[...fourCornerChamfer, fourCornerChamfer[0]!]],
+    }),
+  ).toBeLessThan(1e-4);
+});
+
+test("subtractConvexBlockers preserves aggregate area conservation across curved multi-facet blockers", () => {
+  const subject = rect(0, 0, 5, 5);
+  const disk = (cx: number, cz: number, radius: number, segments: number): Position2[] =>
+    Array.from({ length: segments }, (_, i) => {
+      const a = (i / segments) * Math.PI * 2;
+      return [cx + Math.cos(a) * radius, cz + Math.sin(a) * radius];
+    });
+  const rawBlockers = [
+    disk(2.5, 6.2, 1.5, 24),
+    disk(2.5, -1.2, 1.5, 24),
+    disk(-1.2, 2.5, 1.5, 24),
+    disk(6.2, 2.5, 1.5, 24),
+  ];
+  const expandedBlockers = rawBlockers.map((blocker) => expandConvexPolygon(blocker, 0.05));
+  const clipped = subtractConvexBlockers(subject, expandedBlockers, { rawBlockers });
+  expect(clipped).not.toBe(null);
+  expect(validateSurfaceGeometry(clipped!.geometry)).toEqual([]);
+  expect(hasValidSurfaceTopology(clipped!.geometry)).toBe(true);
+  const tol = Math.max(0.02, clipped!.originalArea * 1e-3);
+  expect(
+    Math.abs(clipped!.originalArea - (clipped!.keptArea + clipped!.cutArea + clipped!.droppedArea)),
+  ).toBeLessThan(tol + 1e-12);
+});

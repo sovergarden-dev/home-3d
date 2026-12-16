@@ -834,9 +834,10 @@ function simplifyClippedRingMicroFacets(
       const closedCandidate: LinearRing = [...candidate, candidate[0]!];
       if (!isSimpleRing(closedCandidate)) continue;
 
-      const expandsSolid = isOuter ? cross2 < 0 : cross2 > 0;
+      // Both CCW outer rings and CW hole rings keep solid interior on the left, so cross2 < 0 always expands solid.
+      const expandsSolid = cross2 < 0;
       if (expandsSolid && triArea > 1e-9) {
-        const triCcw: Position2[] = cross2 < 0 ? [a, c, b] : [a, b, c];
+        const triCcw: Position2[] = [a, c, b];
         const triPoly: PolygonGeometry = {
           type: "Polygon",
           coordinates: [[...triCcw, triCcw[0]!]],
@@ -1039,6 +1040,34 @@ export function subtractConvexBlockers(
     const simplified: PolygonGeometry = { type: "Polygon", coordinates: [nextOuter, ...nextHoles] };
     return hasValidSurfaceTopology(simplified) ? simplified : comp;
   });
+
+  // Recheck aggregate area conservation after micro-facet simplification and revert the largest shifts first if tolerance is exceeded.
+  let simplifiedTotalArea = simplifiedComponents.reduce(
+    (sum, poly) => sum + polygonSurfaceArea(poly),
+    0,
+  );
+  if (
+    Math.abs(originalArea - (simplifiedTotalArea + cutArea + droppedTinyArea)) > areaConservationTol
+  ) {
+    const diffs = simplifiedComponents
+      .map((comp, idx) => {
+        const orig = allComponents[idx]!;
+        const delta = polygonSurfaceArea(comp) - polygonSurfaceArea(orig);
+        return { idx, delta, absDelta: Math.abs(delta) };
+      })
+      .filter((entry) => entry.absDelta > 0)
+      .sort((a, b) => b.absDelta - a.absDelta || a.idx - b.idx);
+    for (const entry of diffs) {
+      simplifiedComponents[entry.idx] = allComponents[entry.idx]!;
+      simplifiedTotalArea -= entry.delta;
+      if (
+        Math.abs(originalArea - (simplifiedTotalArea + cutArea + droppedTinyArea)) <=
+        areaConservationTol
+      ) {
+        break;
+      }
+    }
+  }
 
   const minCompArea = options?.minComponentArea ?? 0;
   const minCompWidth = options?.minComponentWidth ?? 0;

@@ -376,15 +376,124 @@ export function isQaTelemetryHistoryEnabled(
   return new URLSearchParams(search).get("qa-telemetry") === "1";
 }
 
-const SHADOW_EARLY_OUT_SNIPPET = "if ( shadowIntensity <= 0.0 ) return 1.0;";
+export const SHADOW_EARLY_OUT_SNIPPET = "if ( shadowIntensity <= 0.0 ) return 1.0;";
 
-function ensureShadowEarlyOutChunk() {
-  const chunk = THREE.ShaderChunk.shadowmap_pars_fragment;
-  if (chunk.includes(SHADOW_EARLY_OUT_SNIPPET)) return;
-  THREE.ShaderChunk.shadowmap_pars_fragment = chunk.replace(
-    /float shadow = 1\.0;\s*shadowCoord\.xyz \/= shadowCoord\.w;/,
+export const SHADOW_EARLY_OUT_ANCHOR =
+  /float shadow = 1\.0;\s*shadowCoord\.xyz \/= shadowCoord\.w;/;
+
+export function patchShadowEarlyOutChunk(chunk: string): string {
+  if (chunk.includes(SHADOW_EARLY_OUT_SNIPPET)) return chunk;
+  return chunk.replace(
+    SHADOW_EARLY_OUT_ANCHOR,
     `float shadow = 1.0;\n\t\t${SHADOW_EARLY_OUT_SNIPPET}\n\t\tshadowCoord.xyz /= shadowCoord.w;`,
   );
+}
+
+function ensureShadowEarlyOutChunk() {
+  THREE.ShaderChunk.shadowmap_pars_fragment = patchShadowEarlyOutChunk(
+    THREE.ShaderChunk.shadowmap_pars_fragment,
+  );
+}
+
+export const DETAIL_TIER_MAX_DPR: Record<DetailTier, number> = {
+  low: 1,
+  mid: 1.5,
+  high: 2,
+};
+
+export function resolveRendererPixelRatio(
+  tier: DetailTier,
+  devicePixelRatio: number,
+  softwareRenderer: boolean,
+): number {
+  if (softwareRenderer) return 1;
+  const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+  return Math.min(dpr, DETAIL_TIER_MAX_DPR[tier]);
+}
+
+export function applyDetailTierPixelRatio(
+  renderer: Pick<THREE.WebGLRenderer, "getPixelRatio" | "setPixelRatio">,
+  tier: DetailTier,
+  devicePixelRatio: number,
+  softwareRenderer: boolean,
+): number {
+  const nextRatio = resolveRendererPixelRatio(tier, devicePixelRatio, softwareRenderer);
+  if (renderer.getPixelRatio() !== nextRatio) {
+    renderer.setPixelRatio(nextRatio);
+  }
+  return nextRatio;
+}
+
+export function restoreViewportAfterPostcardCapture(params: {
+  disposed: boolean;
+  renderer: Pick<THREE.WebGLRenderer, "getPixelRatio" | "setPixelRatio" | "setSize">;
+  perspectiveCamera: Pick<THREE.PerspectiveCamera, "aspect" | "updateProjectionMatrix">;
+  hostWidth: number;
+  hostHeight: number;
+  fallbackWidth: number;
+  fallbackHeight: number;
+  fallbackAspect: number;
+  syncDetailTier: () => void;
+  applyPlanCameraIfActive: () => void;
+  render: () => void;
+}): boolean {
+  if (params.disposed) return false;
+  params.syncDetailTier();
+  const width = params.hostWidth > 0 ? params.hostWidth : params.fallbackWidth;
+  const height = params.hostHeight > 0 ? params.hostHeight : params.fallbackHeight;
+  params.renderer.setSize(width, height, false);
+  params.perspectiveCamera.aspect = height > 0 ? width / height : params.fallbackAspect;
+  params.perspectiveCamera.updateProjectionMatrix();
+  params.applyPlanCameraIfActive();
+  params.render();
+  return true;
+}
+
+export function buildSelectedFeatureInfo(
+  world: WorldData,
+  selection: FeatureSelection,
+): SelectedFeatureInfo | null {
+  if (selection.featureType === "road") {
+    const road = world.roads.find((item) => item.localId === selection.featureId);
+    if (!road) return null;
+    return {
+      id: road.localId,
+      kind: "road",
+      nameVi: resolveRoadDisplayName(road.localId, road.roadClass, "vi"),
+      nameEn: resolveRoadDisplayName(road.localId, road.roadClass, "en"),
+      roadClass: road.roadClass,
+      ...(typeof road.carriagewayWidth === "number"
+        ? { widthMetres: Math.round(road.carriagewayWidth * 10) / 10 }
+        : {}),
+      provenanceSource: road.provenance.source,
+    };
+  }
+  if (selection.featureType === "building" || selection.featureType === "building-part") {
+    const targetId =
+      selection.featureType === "building-part" && selection.parentFeatureId
+        ? selection.parentFeatureId
+        : selection.featureId;
+    const building = world.buildings.find((item) => item.localId === targetId);
+    if (!building) return null;
+    const assessed = assessWallHeight(building, world.manifest.isSynthetic);
+    const heightMetres = selection.estimatedWallHeight ?? assessed.renderedHeight;
+    const levels = selection.estimatedLevels ?? building.levels;
+    const roofType = selection.estimatedRoofType ?? building.roofType;
+    const subtitle = FOCAL_BUILDING_SUBTITLES[building.localId];
+    return {
+      id: building.localId,
+      kind: "building",
+      nameVi: resolveBuildingDisplayName(building.localId, "vi"),
+      nameEn: resolveBuildingDisplayName(building.localId, "en"),
+      ...(subtitle ? { subtitleVi: subtitle.vi, subtitleEn: subtitle.en } : {}),
+      ...(heightMetres > 0 ? { heightMetres: Math.round(heightMetres * 10) / 10 } : {}),
+      ...(typeof levels === "number" && levels > 0 ? { levels } : {}),
+      ...(roofType ? { roofType } : {}),
+      ...(selection.estimatedOrigin === "estimated_procedural" ? { estimated: true } : {}),
+      provenanceSource: building.provenance.source,
+    };
+  }
+  return null;
 }
 
 export function createDemoScene(
@@ -410,9 +519,17 @@ export function createDemoScene(
 
   const renderer = new THREE.WebGLRenderer({ canvas, context, antialias: true });
   const frameFence = createFrameFence(renderer.getContext());
-  renderer.setPixelRatio(
-    softwareRenderer ? 1 : Math.min(window.devicePixelRatio, window.innerWidth < 768 ? 1 : 1.5),
-  );
+  const currentDetailTier = (state = useAppStore.getState()): DetailTier =>
+    resolveSceneDetailTier(
+      state.detailTier,
+      renderer.capabilities.maxTextureSize,
+      window.innerWidth,
+    );
+  const syncRendererPixelRatio = (tier: DetailTier) => {
+    applyDetailTierPixelRatio(renderer, tier, window.devicePixelRatio, softwareRenderer);
+  };
+  let appliedDetailTier: DetailTier = currentDetailTier();
+  syncRendererPixelRatio(appliedDetailTier);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = softwareRenderer ? THREE.BasicShadowMap : THREE.PCFShadowMap;
   renderer.shadowMap.autoUpdate = false;
@@ -623,13 +740,6 @@ export function createDemoScene(
   let illustrativeDetailsTier: DetailTier | null = null;
   let surroundings: SurroundingsMeshes | null = null;
   let surroundingsNightLights: ReturnType<typeof createSurroundingsNightLights> | null = null;
-  const currentDetailTier = (state = useAppStore.getState()): DetailTier =>
-    resolveSceneDetailTier(
-      state.detailTier,
-      renderer.capabilities.maxTextureSize,
-      window.innerWidth,
-    );
-  let appliedDetailTier: DetailTier = currentDetailTier();
 
   function isNightLighting(state = useAppStore.getState()) {
     return (
@@ -678,6 +788,7 @@ export function createDemoScene(
   function syncDetailTier(state = useAppStore.getState()): boolean {
     const nextTier = currentDetailTier(state);
     host.dataset["detailTier"] = nextTier;
+    syncRendererPixelRatio(nextTier);
     if (nextTier === appliedDetailTier) return false;
     appliedDetailTier = nextTier;
     if ("world" in currentWorld && worldBundle) {
@@ -730,6 +841,7 @@ export function createDemoScene(
     surroundings = null;
     worldBundle?.dispose();
     appliedDetailTier = currentDetailTier();
+    syncRendererPixelRatio(appliedDetailTier);
     const meshBuildStartedAt = performance.now();
     const massingPlan = snapshot.world === HOME_NEIGHBORHOOD ? getHomeMassingPlan() : null;
     const facadePlan = snapshot.world === HOME_NEIGHBORHOOD ? getHomeFacadePlan(massingPlan) : null;
@@ -1517,8 +1629,8 @@ export function createDemoScene(
     if (disposed || !host.clientWidth || !host.clientHeight) return;
     perspectiveCamera.aspect = host.clientWidth / host.clientHeight;
     perspectiveCamera.updateProjectionMatrix();
-    renderer.setSize(host.clientWidth, host.clientHeight, false);
     syncDetailTier();
+    renderer.setSize(host.clientWidth, host.clientHeight, false);
     applyView();
     render();
   }
@@ -1635,48 +1747,7 @@ export function createDemoScene(
 
   function resolveSelectedFeatureInfo(selection: FeatureSelection): SelectedFeatureInfo | null {
     if (!("world" in currentWorld)) return null;
-    const world = currentWorld.world;
-    if (selection.featureType === "road") {
-      const road = world.roads.find((item) => item.localId === selection.featureId);
-      if (!road) return null;
-      return {
-        id: road.localId,
-        kind: "road",
-        nameVi: resolveRoadDisplayName(road.localId, road.roadClass, "vi"),
-        nameEn: resolveRoadDisplayName(road.localId, road.roadClass, "en"),
-        roadClass: road.roadClass,
-        ...(typeof road.carriagewayWidth === "number"
-          ? { widthMetres: Math.round(road.carriagewayWidth * 10) / 10 }
-          : {}),
-        provenanceSource: road.provenance.source,
-      };
-    }
-    if (selection.featureType === "building" || selection.featureType === "building-part") {
-      const targetId =
-        selection.featureType === "building-part" && selection.parentFeatureId
-          ? selection.parentFeatureId
-          : selection.featureId;
-      const building = world.buildings.find((item) => item.localId === targetId);
-      if (!building) return null;
-      const assessed = assessWallHeight(building, world.manifest.isSynthetic);
-      const heightMetres = selection.estimatedWallHeight ?? assessed.renderedHeight;
-      const levels = selection.estimatedLevels ?? building.levels;
-      const roofType = selection.estimatedRoofType ?? building.roofType;
-      const subtitle = FOCAL_BUILDING_SUBTITLES[building.localId];
-      return {
-        id: building.localId,
-        kind: "building",
-        nameVi: resolveBuildingDisplayName(building.localId, "vi"),
-        nameEn: resolveBuildingDisplayName(building.localId, "en"),
-        ...(subtitle ? { subtitleVi: subtitle.vi, subtitleEn: subtitle.en } : {}),
-        ...(heightMetres > 0 ? { heightMetres: Math.round(heightMetres * 10) / 10 } : {}),
-        ...(typeof levels === "number" && levels > 0 ? { levels } : {}),
-        ...(roofType ? { roofType } : {}),
-        ...(selection.estimatedOrigin === "estimated_procedural" ? { estimated: true } : {}),
-        provenanceSource: building.provenance.source,
-      };
-    }
-    return null;
+    return buildSelectedFeatureInfo(currentWorld.world, selection);
   }
 
   function onPlanPointerEnd(event: PointerEvent) {
@@ -2067,7 +2138,6 @@ export function createDemoScene(
       throw new Error("SCENE_UNAVAILABLE");
     }
     const prevSize = renderer.getSize(new THREE.Vector2());
-    const prevPixelRatio = renderer.getPixelRatio();
     const prevAspect = perspectiveCamera.aspect;
     try {
       renderer.setPixelRatio(1);
@@ -2091,14 +2161,27 @@ export function createDemoScene(
         );
       });
     } finally {
-      renderer.setPixelRatio(prevPixelRatio);
-      renderer.setSize(prevSize.x, prevSize.y, false);
-      perspectiveCamera.aspect = prevAspect;
-      perspectiveCamera.updateProjectionMatrix();
-      if (activeCamera === planCamera) {
-        configurePlanCamera(planCamera, planConfig());
-      }
-      render();
+      restoreViewportAfterPostcardCapture({
+        disposed,
+        renderer,
+        perspectiveCamera,
+        hostWidth: host.clientWidth,
+        hostHeight: host.clientHeight,
+        fallbackWidth: prevSize.x,
+        fallbackHeight: prevSize.y,
+        fallbackAspect: prevAspect,
+        syncDetailTier: () => {
+          syncDetailTier();
+        },
+        applyPlanCameraIfActive: () => {
+          if (activeCamera === planCamera) {
+            configurePlanCamera(planCamera, planConfig());
+          }
+        },
+        render: () => {
+          render();
+        },
+      });
     }
   });
 

@@ -118,16 +118,37 @@ export function footprintPrincipalAxis(geometry: SurfaceGeometry): { ex: number;
   return { ex: bestEx, ez: bestEz };
 }
 
-function segmentsIntersectProper(a: Position2, b: Position2, c: Position2, d: Position2): boolean {
-  const cross = (p: Position2, q: Position2, r: Position2) =>
-    (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
-  const d1 = cross(a, b, c);
-  const d2 = cross(a, b, d);
-  const d3 = cross(c, d, a);
-  const d4 = cross(c, d, b);
+function segmentIntersectsAxisBox(
+  u0: number,
+  v0: number,
+  u1: number,
+  v1: number,
+  halfW: number,
+  halfD: number,
+): boolean {
+  if (halfW < 0 || halfD < 0) return false;
+  let tMin = 0;
+  let tMax = 1;
+  const du = u1 - u0;
+  const dv = v1 - v0;
+  const clip = (p: number, q: number): boolean => {
+    if (Math.abs(p) <= 1e-12) return q >= 0;
+    const t = q / p;
+    if (p < 0) {
+      if (t > tMax) return false;
+      if (t > tMin) tMin = t;
+    } else {
+      if (t < tMin) return false;
+      if (t < tMax) tMax = t;
+    }
+    return true;
+  };
   return (
-    ((d1 > 1e-7 && d2 < -1e-7) || (d1 < -1e-7 && d2 > 1e-7)) &&
-    ((d3 > 1e-7 && d4 < -1e-7) || (d3 < -1e-7 && d4 > 1e-7))
+    clip(-du, u0 + halfW) &&
+    clip(du, halfW - u0) &&
+    clip(-dv, v0 + halfD) &&
+    clip(dv, halfD - v0) &&
+    tMin <= tMax
   );
 }
 
@@ -140,6 +161,7 @@ export function rotatedRectFitsPolygon(
   halfW: number,
   halfD: number,
 ): boolean {
+  if (halfW <= 0 || halfD <= 0) return false;
   const px = -ez;
   const pz = ex;
   const corners: [Position2, Position2, Position2, Position2] = [
@@ -155,15 +177,29 @@ export function rotatedRectFitsPolygon(
     if (!pointInPolygon(c0, polygon)) return false;
     if (!pointInPolygon([(c0[0] + c1[0]) * 0.5, (c0[1] + c1[1]) * 0.5], polygon)) return false;
   }
-  // Guard concave notches and courtyard holes that could intrude between checked corners/midpoints.
-  for (const ring of polygon.coordinates) {
-    const pts = ringWithoutClosure(ring);
+  const innerHalfW = Math.max(0, halfW - 1e-6);
+  const innerHalfD = Math.max(0, halfD - 1e-6);
+  const holeHalfW = halfW + 1e-6;
+  const holeHalfD = halfD + 1e-6;
+  // Reject concave outer-ring intrusions and any courtyard hole overlapping or fully enclosed inside the rectangle.
+  for (let ringIdx = 0; ringIdx < polygon.coordinates.length; ringIdx += 1) {
+    const pts = ringWithoutClosure(polygon.coordinates[ringIdx] ?? []);
+    if (pts.length < 2) continue;
+    const isHole = ringIdx > 0;
+    const boxW = isHole ? holeHalfW : innerHalfW;
+    const boxD = isHole ? holeHalfD : innerHalfD;
     for (let j = 0; j < pts.length; j += 1) {
       const r0 = pts[j]!;
       const r1 = pts[(j + 1) % pts.length]!;
-      for (let i = 0; i < 4; i += 1) {
-        if (segmentsIntersectProper(corners[i]!, corners[(i + 1) % 4]!, r0, r1)) return false;
-      }
+      const dx0 = r0[0] - cx;
+      const dz0 = r0[1] - cz;
+      const dx1 = r1[0] - cx;
+      const dz1 = r1[1] - cz;
+      const u0 = dx0 * ex + dz0 * ez;
+      const v0 = dx0 * px + dz0 * pz;
+      const u1 = dx1 * ex + dz1 * ez;
+      const v1 = dx1 * px + dz1 * pz;
+      if (segmentIntersectsAxisBox(u0, v0, u1, v1, boxW, boxD)) return false;
     }
   }
   return true;

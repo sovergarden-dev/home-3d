@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { confidenceColor } from "@/engine/confidence/wallConfidence";
 import { createLifeRenderer } from "@/engine/life/rendering";
 import { createLifeSimulation } from "@/engine/life/simulation";
+import { pointInPolygon, polygonsOf, ringWithoutClosure, signedRingArea } from "@/world/geometry";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing } from "@/world/enrichment/planMassing";
 import { planMassingFacades } from "@/world/enrichment/planMassingFacades";
@@ -312,6 +313,37 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     // Inside the bottom-left wing (1.5, 1.5) fits cleanly.
     expect(rotatedRectFitsPolygon(lShape, 1.5, 1.5, 1, 0, 1.0, 1.0)).toBe(true);
 
+    // Off-center courtyard hole fully enclosed inside a candidate rectangle must be rejected.
+    const offCenterCourtyard: PolygonGeometry = {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [5.4, 5.2],
+          [6.2, 5.2],
+          [6.2, 6.0],
+          [5.4, 6.0],
+          [5.4, 5.2],
+        ],
+      ],
+    };
+    // Center (5,5), all 4 corners, and all 4 edge midpoints lie outside the off-center hole.
+    expect(rotatedRectFitsPolygon(offCenterCourtyard, 5, 5, 1, 0, 2, 2)).toBe(false);
+    expect(
+      rotatedRectFitsPolygon(offCenterCourtyard, 5, 5, Math.SQRT1_2, Math.SQRT1_2, 2.2, 2.2),
+    ).toBe(false);
+    // Touching the hole edge at x = 5.4 is also rejected.
+    expect(rotatedRectFitsPolygon(offCenterCourtyard, 4.4, 5.6, 1, 0, 1.0, 1.0)).toBe(false);
+    // Clear wing away from the courtyard hole fits cleanly (including touching outer wall).
+    expect(rotatedRectFitsPolygon(offCenterCourtyard, 2.5, 5, 1, 0, 1.5, 1.5)).toBe(true);
+    expect(rotatedRectFitsPolygon(offCenterCourtyard, 2, 2, 1, 0, 2, 2)).toBe(true);
+
     const rect: PolygonGeometry = {
       type: "Polygon",
       coordinates: [
@@ -371,6 +403,455 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
         geo.dispose();
       }
       expect(totalVerts).toBeGreaterThan(0);
+    }
+  });
+
+  it("clips pitched corrugated roofs to footprints across skewed/concave quads and all 916 canonical massing items", () => {
+    const triArea2D = (ax: number, az: number, bx: number, bz: number, cx: number, cz: number) =>
+      Math.abs((bx - ax) * (cz - az) - (bz - az) * (cx - ax)) * 0.5;
+
+    const surfaceArea2D = (polys: readonly PolygonGeometry[]) => {
+      let area = 0;
+      for (const poly of polys) {
+        let polyArea = Math.abs(signedRingArea(ringWithoutClosure(poly.coordinates[0] ?? [])));
+        for (let h = 1; h < poly.coordinates.length; h += 1) {
+          polyArea -= Math.abs(signedRingArea(ringWithoutClosure(poly.coordinates[h] ?? [])));
+        }
+        area += Math.max(0, polyArea);
+      }
+      return area;
+    };
+
+    const assertRoofContained = (
+      id: string,
+      footprint: PolygonGeometry,
+      roofType: "corrugated" | "flat" | "terrace_tum",
+      wallHeight: number,
+      levels: number,
+      expectPitched: boolean,
+    ) => {
+      const builders = {
+        corrugated: new HouseGeometry(),
+        terrace: new HouseGeometry(),
+        clay: new HouseGeometry(),
+        trim: new HouseGeometry(),
+      };
+      addHouseRoof(
+        {
+          id,
+          footprint,
+          baseElevation: 0,
+          wallHeight,
+          roofType,
+          wallColor: "#dfd3be",
+          levels,
+          detailed: true,
+        },
+        builders,
+      );
+      const footArea = surfaceArea2D([footprint]);
+      const deckBuilders =
+        roofType === "corrugated" ? [builders.corrugated, builders.clay] : [builders.terrace];
+      let roofArea = 0;
+      let maxY = -Infinity;
+      let minY = Infinity;
+      const allowance = roofType === "corrugated" ? 0.18 : roofType === "flat" ? 0.16 : 2.26;
+      for (const builder of deckBuilders) {
+        const geo = builder.build();
+        if (!geo) continue;
+        const pos = geo.getAttribute("position");
+        const norm = geo.getAttribute("normal");
+        for (let i = 0; i < pos.count; i += 3) {
+          const ax = pos.getX(i),
+            ay = pos.getY(i),
+            az = pos.getZ(i);
+          const bx = pos.getX(i + 1),
+            by = pos.getY(i + 1),
+            bz = pos.getZ(i + 1);
+          const cx = pos.getX(i + 2),
+            cy = pos.getY(i + 2),
+            cz = pos.getZ(i + 2);
+          roofArea += triArea2D(ax, az, bx, bz, cx, cz);
+          maxY = Math.max(maxY, ay, by, cy);
+          minY = Math.min(minY, ay, by, cy);
+          expect(Math.max(ay, by, cy)).toBeLessThanOrEqual(wallHeight + allowance + 1e-4);
+          const e1x = bx - ax,
+            e1y = by - ay,
+            e1z = bz - az;
+          const e2x = cx - ax,
+            e2y = cy - ay,
+            e2z = cz - az;
+          const crossDot =
+            (e1y * e2z - e1z * e2y) * norm.getX(i) +
+            (e1z * e2x - e1x * e2z) * norm.getY(i) +
+            (e1x * e2y - e1y * e2x) * norm.getZ(i);
+          expect(crossDot).toBeGreaterThanOrEqual(0);
+          const mx = (ax + bx + cx) / 3;
+          const mz = (az + bz + cz) / 3;
+          expect(pointInPolygon([mx, mz], footprint, 1e-3)).toBe(true);
+          for (const [vx, vz] of [
+            [ax, az],
+            [bx, bz],
+            [cx, cz],
+          ] as const) {
+            // Pull slightly toward triangle centroid so hole-boundary vertices stay strictly inside solid area.
+            const px = vx + (mx - vx) * 0.02;
+            const pz = vz + (mz - vz) * 0.02;
+            expect(pointInPolygon([px, pz], footprint, 1e-3)).toBe(true);
+          }
+        }
+        geo.dispose();
+      }
+      expect(Math.abs(roofArea - footArea)).toBeLessThanOrEqual(0.01);
+      if (expectPitched) {
+        expect(maxY - minY).toBeGreaterThan(0.05);
+      } else if (roofType === "corrugated") {
+        expect(maxY - minY).toBeLessThan(1e-3);
+      }
+      // Verify corrugated ridge flashing caps / skylights stay strictly inside the footprint.
+      if (roofType === "corrugated") {
+        const trimGeo = builders.trim.build();
+        if (trimGeo) {
+          const pos = trimGeo.getAttribute("position");
+          const norm = trimGeo.getAttribute("normal");
+          for (let i = 0; i < pos.count; i += 3) {
+            if (norm.getY(i) < 0.5) continue;
+            for (let k = 0; k < 3; k += 1) {
+              expect(pointInPolygon([pos.getX(i + k), pos.getZ(i + k)], footprint, 1e-3)).toBe(
+                true,
+              );
+            }
+          }
+          trimGeo.dispose();
+        }
+      }
+    };
+
+    // 1. Skewed parallelogram quad: must emit pitched ridge clipped strictly inside the footprint.
+    const skewedQuad: PolygonGeometry = {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [8, 0],
+          [12, 5],
+          [4, 5],
+          [0, 0],
+        ],
+      ],
+    };
+    assertRoofContained("skewed-quad", skewedQuad, "corrugated", 6.6, 2, true);
+
+    // 2. Concave dart quad (4 vertices, non-convex): must fall back cleanly to a flat corrugated deck.
+    const concaveDart: PolygonGeometry = {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [5, 2],
+          [5, 8],
+          [0, 0],
+        ],
+      ],
+    };
+    assertRoofContained("concave-dart", concaveDart, "corrugated", 6.6, 2, false);
+
+    // 3. All 916 canonical massing items: <= 0.01 m² overflow, 0 neighbor overhangs, full footprint coverage.
+    const { massingPlan } = canonicalPlans();
+    expect(massingPlan.items).toHaveLength(916);
+    const neighborBounds = massingPlan.items.map((item) => {
+      const polys = polygonsOf(item.footprint);
+      let minX = Infinity,
+        minZ = Infinity,
+        maxX = -Infinity,
+        maxZ = -Infinity;
+      for (const poly of polys) {
+        for (const [x, z] of ringWithoutClosure(poly.coordinates[0] ?? [])) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (z < minZ) minZ = z;
+          if (z > maxZ) maxZ = z;
+        }
+      }
+      return { id: item.localId, polys, minX, minZ, maxX, maxZ };
+    });
+
+    let pitchedCorrugatedCount = 0;
+    let maxOverflowArea = 0;
+    let maxCoverageGap = 0;
+    let neighborOverhangHits = 0;
+
+    for (let idx = 0; idx < massingPlan.items.length; idx += 1) {
+      const item = massingPlan.items[idx]!;
+      const polys = neighborBounds[idx]!.polys;
+      const footArea = surfaceArea2D(polys);
+      const builders = {
+        corrugated: new HouseGeometry(),
+        terrace: new HouseGeometry(),
+        clay: new HouseGeometry(),
+        trim: new HouseGeometry(),
+      };
+      addHouseRoof(
+        {
+          id: item.localId,
+          footprint: item.footprint,
+          baseElevation: 0,
+          wallHeight: item.wallHeight,
+          roofType: item.roofType,
+          wallColor: "#dfd3be",
+          levels: item.levels,
+          detailed: true,
+        },
+        builders,
+      );
+      const deckBuilders =
+        item.roofType === "corrugated" ? [builders.corrugated, builders.clay] : [builders.terrace];
+      let roofArea = 0;
+      let overflowArea = 0;
+      let maxY = -Infinity;
+      let minY = Infinity;
+      const allowance =
+        item.roofType === "corrugated" ? 0.18 : item.roofType === "flat" ? 0.16 : 2.26;
+
+      for (const builder of deckBuilders) {
+        const geo = builder.build();
+        if (!geo) continue;
+        const pos = geo.getAttribute("position");
+        for (let i = 0; i < pos.count; i += 3) {
+          const ax = pos.getX(i),
+            ay = pos.getY(i),
+            az = pos.getZ(i);
+          const bx = pos.getX(i + 1),
+            by = pos.getY(i + 1),
+            bz = pos.getZ(i + 1);
+          const cx = pos.getX(i + 2),
+            cy = pos.getY(i + 2),
+            cz = pos.getZ(i + 2);
+          const area = triArea2D(ax, az, bx, bz, cx, cz);
+          roofArea += area;
+          maxY = Math.max(maxY, ay, by, cy);
+          minY = Math.min(minY, ay, by, cy);
+          expect(Math.max(ay, by, cy)).toBeLessThanOrEqual(item.wallHeight + allowance + 1e-4);
+          const mx = (ax + bx + cx) / 3;
+          const mz = (az + bz + cz) / 3;
+          const samples: readonly (readonly [number, number])[] = [
+            [mx, mz],
+            [ax + (mx - ax) * 0.02, az + (mz - az) * 0.02],
+            [bx + (mx - bx) * 0.02, bz + (mz - bz) * 0.02],
+            [cx + (mx - cx) * 0.02, cz + (mz - cz) * 0.02],
+          ];
+          const outsideCount = samples.filter(
+            ([sx, sz]) => !polys.some((poly) => pointInPolygon([sx, sz], poly, 1e-3)),
+          ).length;
+          if (outsideCount > 0) overflowArea += (area * outsideCount) / samples.length;
+
+          if (item.roofType === "corrugated") {
+            const triMinX = Math.min(ax, bx, cx);
+            const triMaxX = Math.max(ax, bx, cx);
+            const triMinZ = Math.min(az, bz, cz);
+            const triMaxZ = Math.max(az, bz, cz);
+            for (let nIdx = 0; nIdx < neighborBounds.length; nIdx += 1) {
+              if (nIdx === idx) continue;
+              const nb = neighborBounds[nIdx]!;
+              if (
+                triMaxX < nb.minX ||
+                triMinX > nb.maxX ||
+                triMaxZ < nb.minZ ||
+                triMinZ > nb.maxZ
+              ) {
+                continue;
+              }
+              if (
+                samples.some(([sx, sz]) => nb.polys.some((poly) => pointInPolygon([sx, sz], poly)))
+              ) {
+                neighborOverhangHits += 1;
+              }
+            }
+          }
+        }
+        geo.dispose();
+      }
+      if (item.roofType === "corrugated" && maxY - minY > 0.01) pitchedCorrugatedCount += 1;
+      if (overflowArea > maxOverflowArea) maxOverflowArea = overflowArea;
+      const gap = Math.abs(roofArea - footArea);
+      if (gap > maxCoverageGap) maxCoverageGap = gap;
+
+      if (item.roofType === "corrugated") {
+        const trimGeo = builders.trim.build();
+        if (trimGeo) {
+          const pos = trimGeo.getAttribute("position");
+          const norm = trimGeo.getAttribute("normal");
+          for (let i = 0; i < pos.count; i += 3) {
+            if (norm.getY(i) < 0.5) continue;
+            for (let k = 0; k < 3; k += 1) {
+              const x = pos.getX(i + k);
+              const z = pos.getZ(i + k);
+              expect(polys.some((poly) => pointInPolygon([x, z], poly, 1e-3))).toBe(true);
+            }
+          }
+          trimGeo.dispose();
+        }
+      }
+    }
+
+    expect(pitchedCorrugatedCount).toBeGreaterThanOrEqual(200);
+    expect(maxOverflowArea).toBeLessThanOrEqual(0.01);
+    expect(maxCoverageGap).toBeLessThanOrEqual(0.01);
+    expect(neighborOverhangHits).toBe(0);
+  }, 20_000);
+
+  it("seals pitched corrugated perimeter gables up to the clipped slope height with outward winding", () => {
+    const cases: ReadonlyArray<{ id: string; footprint: PolygonGeometry; distant: boolean }> = [
+      {
+        id: "gable-rect-near",
+        distant: false,
+        footprint: {
+          type: "Polygon",
+          coordinates: [
+            [
+              [0, 0],
+              [7, 0],
+              [7, 6],
+              [0, 6],
+              [0, 0],
+            ],
+          ],
+        },
+      },
+      {
+        id: "gable-skewed-near",
+        distant: false,
+        footprint: {
+          type: "Polygon",
+          coordinates: [
+            [
+              [0, 0],
+              [8, 0],
+              [12, 5],
+              [4, 5],
+              [0, 0],
+            ],
+          ],
+        },
+      },
+      {
+        id: "gable-skewed-distant",
+        distant: true,
+        footprint: {
+          type: "Polygon",
+          coordinates: [
+            [
+              [0, 0],
+              [8, 0],
+              [12, 5],
+              [4, 5],
+              [0, 0],
+            ],
+          ],
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const wallHeight = 6.6;
+      const builders = {
+        corrugated: new HouseGeometry(),
+        terrace: new HouseGeometry(),
+        clay: new HouseGeometry(),
+        trim: new HouseGeometry(),
+      };
+      addHouseRoof(
+        {
+          id: tc.id,
+          footprint: tc.footprint,
+          baseElevation: 0,
+          wallHeight,
+          roofType: "corrugated",
+          wallColor: "#dfd3be",
+          levels: 2,
+          detailed: true,
+          distant: tc.distant,
+        },
+        builders,
+      );
+
+      // Collect boundary ridge crown points from the clipped pitched roof surface (y ~= wallHeight + 0.175).
+      const crownBoundaryPts: Array<readonly [number, number, number]> = [];
+      for (const deck of [builders.corrugated, builders.clay]) {
+        const geo = deck.build();
+        if (!geo) continue;
+        const pos = geo.getAttribute("position");
+        for (let i = 0; i < pos.count; i += 1) {
+          const x = pos.getX(i),
+            y = pos.getY(i),
+            z = pos.getZ(i);
+          if (
+            y >= wallHeight + 0.17 &&
+            !crownBoundaryPts.some(([px, , pz]) => Math.hypot(px - x, pz - z) < 1e-3)
+          ) {
+            crownBoundaryPts.push([x, y, z]);
+          }
+        }
+        geo.dispose();
+      }
+      expect(crownBoundaryPts).toHaveLength(2);
+
+      const trimGeo = builders.trim.build();
+      expect(trimGeo).not.toBeNull();
+      const pos = trimGeo!.getAttribute("position");
+      const norm = trimGeo!.getAttribute("normal");
+      let verticalGableTris = 0;
+      let interiorRidgeWallTris = 0;
+      const crownMaxClosureY = crownBoundaryPts.map(() => -Infinity);
+      const a = new THREE.Vector3();
+      const b = new THREE.Vector3();
+      const c = new THREE.Vector3();
+      const n = new THREE.Vector3();
+
+      for (let i = 0; i < pos.count; i += 3) {
+        a.fromBufferAttribute(pos, i);
+        b.fromBufferAttribute(pos, i + 1);
+        c.fromBufferAttribute(pos, i + 2);
+        n.fromBufferAttribute(norm, i);
+        expect(Math.max(a.y, b.y, c.y)).toBeLessThanOrEqual(wallHeight + 0.18 + 1e-4);
+        expect(b.clone().sub(a).cross(c.clone().sub(a)).dot(n)).toBeGreaterThanOrEqual(0);
+        if (Math.abs(n.y) > 0.1) continue;
+        const triMaxY = Math.max(a.y, b.y, c.y);
+        const triMinY = Math.min(a.y, b.y, c.y);
+        if (triMinY > wallHeight + 0.05) continue; // skip ridge flashing cap side faces
+        verticalGableTris += 1;
+        // No vertical closure quad should ever sit strictly inside the footprint along the internal ridge chord.
+        const midX = (a.x + b.x + c.x) / 3;
+        const midZ = (a.z + b.z + c.z) / 3;
+        const minDistToCrownLine = Math.min(
+          ...crownBoundaryPts.map(([cx, , cz]) => Math.hypot(midX - cx, midZ - cz)),
+        );
+        if (
+          minDistToCrownLine > 0.25 &&
+          pointInPolygon([midX, midZ], tc.footprint) &&
+          pointInPolygon([midX + n.x * 0.02, midZ + n.z * 0.02], tc.footprint)
+        ) {
+          interiorRidgeWallTris += 1;
+        }
+        for (let ci = 0; ci < crownBoundaryPts.length; ci += 1) {
+          const [cx, , cz] = crownBoundaryPts[ci]!;
+          for (const v of [a, b, c]) {
+            if (Math.hypot(v.x - cx, v.z - cz) <= 0.02 && v.y > crownMaxClosureY[ci]!) {
+              crownMaxClosureY[ci] = v.y;
+            }
+          }
+        }
+        expect(triMaxY).toBeLessThanOrEqual(wallHeight + 0.176);
+      }
+      trimGeo!.dispose();
+
+      expect(verticalGableTris).toBeGreaterThanOrEqual(8);
+      expect(interiorRidgeWallTris).toBe(0);
+      for (let ci = 0; ci < crownBoundaryPts.length; ci += 1) {
+        // Perimeter gable closure reaches the exact clipped ridge crown (+0.175 m), leaving 0 gap.
+        expect(crownBoundaryPts[ci]![1] - crownMaxClosureY[ci]!).toBeLessThanOrEqual(1e-3);
+      }
     }
   });
 
