@@ -35,7 +35,7 @@ export function createLifeRuntime(options: {
     options.massingPlan,
     options.tier,
   );
-  const rendering = createLifeRenderer(simulation);
+  const rendering = createLifeRenderer(simulation, options.tier);
   let disposed = false;
   let transitioning = false;
   let currentTier: LifeTier = options.tier ?? "mid";
@@ -107,6 +107,10 @@ export function createLifeRuntime(options: {
     group: rendering.group,
     simulation,
     pov,
+    syncRender() {
+      if (disposed) return;
+      rendering.syncMatrices();
+    },
     configure,
     setTier(tier: LifeTier) {
       currentTier = tier;
@@ -122,12 +126,12 @@ export function createLifeRuntime(options: {
       transitioning = false;
       configure();
     },
-    update(dt: number, fps?: number) {
+    update(dt: number, fps?: number, deferMatrixSync = false) {
       if (disposed) return;
       configure();
       if (fps !== undefined) settings.fps = fps;
       const started = performance.now();
-      rendering.update(dt, settings);
+      rendering.update(dt, settings, deferMatrixSync);
       cpu[cpuIndex] = performance.now() - started;
       cpuIndex = (cpuIndex + 1) % cpu.length;
       cpuCount = Math.min(cpu.length, cpuCount + 1);

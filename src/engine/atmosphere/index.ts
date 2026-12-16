@@ -360,7 +360,7 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
   group.add(moonVisual);
 
   const skyDomeRadius = 420;
-  const skyDomeGeo = geometry(new THREE.SphereGeometry(skyDomeRadius, 24, 14));
+  const skyDomeGeo = geometry(new THREE.SphereGeometry(skyDomeRadius, 12, 8));
   const skyPosAttr = skyDomeGeo.attributes["position"] as THREE.BufferAttribute;
   const skyVertexCount = skyPosAttr.count;
   const skyVertexNy = new Float32Array(skyVertexCount);
@@ -375,12 +375,23 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
       vertexColors: true,
       side: THREE.BackSide,
       fog: false,
+      depthTest: true,
       depthWrite: false,
+      depthFunc: THREE.LessEqualDepth,
     }),
   );
+  // Clamp clip-space depth just inside the far plane so sky renders after opaque world/ground and Early-Z rejects covered sky pixels.
+  skyDomeMat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader.replace(
+      "#include <project_vertex>",
+      "#include <project_vertex>\ngl_Position.z = gl_Position.w * 0.999999;",
+    );
+  };
+  skyDomeMat.customProgramCacheKey = () => "sky-dome-far-plane";
   const skyDome = new THREE.Mesh(skyDomeGeo, skyDomeMat);
   skyDome.name = "atmosphere-sky-dome";
-  skyDome.renderOrder = -10;
+  skyDome.frustumCulled = false;
+  skyDome.renderOrder = 8;
   group.add(skyDome);
 
   group.traverse((object) => {

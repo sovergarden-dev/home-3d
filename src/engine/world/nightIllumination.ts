@@ -7,6 +7,11 @@ import type { Building, SurfaceGeometry, WorldData } from "@/world/schema";
 
 type Disposable = { dispose: () => void };
 
+export interface NightWindowPane {
+  matrix: THREE.Matrix4;
+  color: THREE.Color;
+}
+
 export interface NightIlluminationLayer {
   group: THREE.Group;
   setNight: (active: boolean) => void;
@@ -16,7 +21,11 @@ export interface NightIlluminationLayer {
 
 const WINDOW_COLORS = ["#ffe2a6", "#ffd078", "#fff1cc", "#f7bc6e"] as const;
 const MAX_CORE_RADIUS_SQ = 165 * 165;
-const MAX_WINDOW_INSTANCES = 1600;
+const MAX_GENERIC_INSTANCES = 1600;
+const MAX_TOTAL_WINDOW_INSTANCES = 2600;
+const PANE_WIDTH = 1.15;
+const PANE_HEIGHT = 1.05;
+const PANE_DEPTH = 0.08;
 
 interface WindowBox {
   x: number;
@@ -26,14 +35,72 @@ interface WindowBox {
   color: string;
 }
 
+/** 4-triangle skirtless double-face quad (front + back) keeping exact 1.15x1.05x0.08 bounds while cutting tris 67%. */
+function createNightPaneGeometry(): THREE.BufferGeometry {
+  const hw = PANE_WIDTH * 0.5;
+  const hh = PANE_HEIGHT * 0.5;
+  const hd = PANE_DEPTH * 0.5;
+  const positions = new Float32Array([
+    // Front (+Z) face
+    -hw,
+    -hh,
+    hd,
+    hw,
+    -hh,
+    hd,
+    hw,
+    hh,
+    hd,
+    -hw,
+    -hh,
+    hd,
+    hw,
+    hh,
+    hd,
+    -hw,
+    hh,
+    hd,
+    // Back (-Z) face
+    hw,
+    -hh,
+    -hd,
+    -hw,
+    -hh,
+    -hd,
+    -hw,
+    hh,
+    -hd,
+    hw,
+    -hh,
+    -hd,
+    -hw,
+    hh,
+    -hd,
+    hw,
+    hh,
+    -hd,
+  ]);
+  const normals = new Float32Array([
+    0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0,
+    0, -1, 0, 0, -1,
+  ]);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
 function collectBuildingWindows(
   localId: string,
   geometry: SurfaceGeometry,
   baseElevation: number,
   wallHeight: number,
   out: WindowBox[],
+  limit = MAX_GENERIC_INSTANCES,
 ) {
-  if (wallHeight < 4.2 || out.length >= MAX_WINDOW_INSTANCES) return;
+  if (wallHeight < 4.2 || out.length >= limit) return;
   const polygon = polygonsOf(geometry)[0];
   const outer = polygon?.coordinates[0];
   if (!outer) return;
@@ -82,7 +149,7 @@ function collectBuildingWindows(
       const y = baseElevation + 3.8 + floor * 3.0;
       if (y > baseElevation + wallHeight - 0.9) break;
       for (let col = 0; col < cols; col += 1) {
-        if (out.length >= MAX_WINDOW_INSTANCES) return;
+        if (out.length >= limit) return;
         const seed = `${localId}:${Math.round(edge.ax)}:${floor}:${col}`;
         if (hash01(seed) > 0.44) continue;
         const along = ((col + 0.5) / cols) * (edge.len - 1.0) + 0.5;
@@ -105,6 +172,7 @@ export function createWorldNightWindows(
   massingPlan: MassingPlan | null,
   disposables: Disposable[],
   framed?: { buildingIds: ReadonlySet<string>; panes: readonly THREE.Matrix4[] },
+  neighborhoodPanes?: readonly NightWindowPane[],
 ): NightIlluminationLayer {
   const group = new THREE.Group();
   group.name = "world-night-windows";
@@ -129,10 +197,20 @@ export function createWorldNightWindows(
       building.baseElevation ?? 0,
       h,
       items,
+      MAX_GENERIC_INSTANCES,
     );
   }
   const sourcedCount = items.length;
-  if (massingPlan) {
+  const litPanes = framed?.panes.filter((_, index) => hash01(`pane:${index}`) < 0.44) ?? [];
+  const fixedCount = Math.min(MAX_TOTAL_WINDOW_INSTANCES, sourcedCount + litPanes.length);
+  const clampedFramedCount = Math.max(0, fixedCount - sourcedCount);
+  const remainingSlots = Math.max(0, MAX_TOTAL_WINDOW_INSTANCES - fixedCount);
+
+  const customPanes =
+    neighborhoodPanes !== undefined ? neighborhoodPanes.slice(0, remainingSlots) : undefined;
+
+  if (!customPanes && massingPlan && remainingSlots > 0) {
+    const massingCap = Math.min(sourcedCount + remainingSlots, MAX_GENERIC_INSTANCES);
     for (const massing of massingPlan.items) {
       const src = buildingMap.get(massing.sourceBuildingId);
       if (src?.hidden || framed?.buildingIds.has(massing.localId)) continue;
@@ -144,15 +222,16 @@ export function createWorldNightWindows(
         src?.baseElevation ?? 0,
         massing.wallHeight,
         items,
+        massingCap,
       );
     }
   }
 
-  const litPanes = framed?.panes.filter((_, index) => hash01(`pane:${index}`) < 0.44) ?? [];
-  const count = items.length + litPanes.length;
+  const estimatedCount = customPanes ? customPanes.length : items.length - sourcedCount;
+  const count = fixedCount + estimatedCount;
   let windows: THREE.InstancedMesh | undefined;
   if (count > 0) {
-    const geo = new THREE.BoxGeometry(1.15, 1.05, 0.08);
+    const geo = createNightPaneGeometry();
     const mat = new THREE.MeshBasicMaterial({ color: "#ffffff" });
     const mesh = new THREE.InstancedMesh(geo, mat, count);
     windows = mesh;
@@ -164,26 +243,43 @@ export function createWorldNightWindows(
 
     const dummy = new THREE.Object3D();
     const color = new THREE.Color();
-    for (let i = 0; i < items.length; i += 1) {
+    for (let i = 0; i < sourcedCount && i < fixedCount; i += 1) {
       const w = items[i]!;
       dummy.position.set(w.x, w.y, w.z);
       dummy.rotation.set(0, w.yaw, 0);
       dummy.updateMatrix();
-      // Keep estimated lights last so inspection can hide them in the same draw call.
-      const slot = i < sourcedCount ? i : i + litPanes.length;
-      mesh.setMatrixAt(slot, dummy.matrix);
-      mesh.setColorAt(slot, color.set(w.color));
+      mesh.setMatrixAt(i, dummy.matrix);
+      mesh.setColorAt(i, color.set(w.color));
     }
 
-    const { width, height, depth } = geo.parameters;
-    const unitBox = new THREE.Vector3(1 / width, 1 / height, 1 / depth);
+    const unitBox = new THREE.Vector3(1 / PANE_WIDTH, 1 / PANE_HEIGHT, 1 / PANE_DEPTH);
     const paneMatrix = new THREE.Matrix4();
-    for (const [index, pane] of litPanes.entries()) {
+    for (let index = 0; index < clampedFramedCount; index += 1) {
+      const pane = litPanes[index]!;
       const slot = sourcedCount + index;
       mesh.setMatrixAt(slot, paneMatrix.copy(pane).scale(unitBox));
       const shade = WINDOW_COLORS[index % WINDOW_COLORS.length]!;
       mesh.setColorAt(slot, color.set(shade).multiplyScalar(0.68));
     }
+
+    // Keep estimated massing/neighborhood lights last so confidence inspection hides them in the same draw call.
+    if (customPanes) {
+      for (let i = 0; i < customPanes.length; i += 1) {
+        const pane = customPanes[i]!;
+        mesh.setMatrixAt(fixedCount + i, paneMatrix.copy(pane.matrix).scale(unitBox));
+        mesh.setColorAt(fixedCount + i, pane.color);
+      }
+    } else {
+      for (let i = sourcedCount; i < items.length; i += 1) {
+        const w = items[i]!;
+        dummy.position.set(w.x, w.y, w.z);
+        dummy.rotation.set(0, w.yaw, 0);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(fixedCount + (i - sourcedCount), dummy.matrix);
+        mesh.setColorAt(fixedCount + (i - sourcedCount), color.set(w.color));
+      }
+    }
+
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     mesh.computeBoundingBox();
@@ -198,7 +294,7 @@ export function createWorldNightWindows(
       group.visible = active;
     },
     setMassingVisible(visible: boolean) {
-      if (windows) windows.count = visible ? count : sourcedCount + litPanes.length;
+      if (windows) windows.count = visible ? count : fixedCount;
     },
   };
 }
