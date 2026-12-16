@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { buildLifeGraph } from "@/engine/life/graph";
-import { createLifeSimulation } from "@/engine/life/simulation";
+import {
+  buildRoutingNetwork,
+  samplePieceChain,
+  type LanePoseOut,
+  type PieceChainSampleMetaOut,
+} from "@/engine/life/routing";
+import {
+  createLifeSimulation,
+  findLeaderAhead,
+  resolveTrafficSignalPhase,
+  type LeaderAheadContext,
+  type LeaderAheadOut,
+} from "@/engine/life/simulation";
 import type { Lot, Position2, RoadSegment, WorldData } from "@/world/schema";
 
 const road = (
@@ -181,5 +193,131 @@ describe("P9 life graph and simulation", () => {
     expect(countKind(livelyPed.agents, "pedestrian")).toBeGreaterThan(
       countKind(balanced.agents, "pedestrian") * 2,
     );
+  });
+
+  it("reuses caller output buffers with exact parity in samplePieceChain, findLeaderAhead, and resolveTrafficSignalPhase", () => {
+    const turnWorld = world([
+      road("west-east", [
+        [-30, 0],
+        [0, 0],
+      ]),
+      road("south-north", [
+        [0, 0],
+        [0, 30],
+      ]),
+    ]);
+    const graph = buildLifeGraph(turnWorld);
+    const routing = buildRoutingNetwork(graph, () => true, null);
+    const carRouting = routing.forKind("car");
+    const curvedConnector = routing.connectors.find((conn) =>
+      conn.pieces.some((piece) => Number.isFinite(piece.vCap)),
+    );
+    expect(curvedConnector).toBeDefined();
+
+    const poseA: LanePoseOut = { x: -1, z: -1, tx: 0, tz: 0, angle: -1, vCap: -1 };
+    const poseB: LanePoseOut = { x: 9, z: 8, tx: 0, tz: 1, angle: 1, vCap: 5 };
+    const metaOut: PieceChainSampleMetaOut = {
+      pieceIndex: 99,
+      vCapUpcoming: -1,
+      distToNextCurve: -1,
+    };
+    const sampleS = Math.min(0.25, curvedConnector!.length * 0.25);
+    const baselineMeta = samplePieceChain(curvedConnector!.pieces, sampleS, poseA);
+    const reusedMeta = samplePieceChain(curvedConnector!.pieces, sampleS, poseB, metaOut);
+    expect(reusedMeta).toBe(metaOut);
+    expect(reusedMeta).toEqual(baselineMeta);
+    expect(poseB).toEqual(poseA);
+
+    metaOut.pieceIndex = 7;
+    metaOut.vCapUpcoming = 3.5;
+    metaOut.distToNextCurve = 2.2;
+    const emptyBaseline = samplePieceChain([], 4, poseA);
+    const emptyReused = samplePieceChain([], 4, poseB, metaOut);
+    expect(emptyReused).toBe(metaOut);
+    expect(emptyReused).toEqual({
+      pieceIndex: 0,
+      vCapUpcoming: Infinity,
+      distToNextCurve: Infinity,
+    });
+    expect(emptyReused).toEqual(emptyBaseline);
+    expect(poseB).toEqual({ x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 });
+
+    const dId = carRouting.transitions.findIndex((links) => links.length > 0);
+    expect(dId).toBeGreaterThanOrEqual(0);
+    const link = carRouting.transitions[dId]![0]!;
+    const lane = carRouting.lanes[dId]!;
+    const laneHead = new Int32Array(Math.max(1, routing.dCount)).fill(-1);
+    const laneNext = new Int32Array(4).fill(-1);
+    const connNodeHead = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
+    const connNodeNext = new Int32Array(4).fill(-1);
+    const slotMode = new Uint8Array(4);
+    const slotConnId = new Int32Array(4).fill(-1);
+    const snapS = new Float32Array(4);
+    const snapSpeed = new Float32Array(4);
+    const agents = [
+      { active: true, kind: "car" as const },
+      { active: true, kind: "motorbike" as const },
+      { active: true, kind: "car" as const },
+    ];
+    const ctx: LeaderAheadContext = {
+      agents,
+      laneHead,
+      laneNext,
+      connNodeHead,
+      connNodeNext,
+      slotMode,
+      slotConnId,
+      snapS,
+      snapSpeed,
+    };
+
+    const selfS = Math.max(0.5, link.fromS - 8);
+    laneHead[dId] = 1;
+    snapS[1] = selfS + 5;
+    snapSpeed[1] = 3.25;
+    const leaderOut: LeaderAheadOut = { bestGap: -99, bestSpeed: -99 };
+    const laneBaseline = findLeaderAhead(ctx, routing, 0, "car", dId, selfS, link, 20);
+    const laneReused = findLeaderAhead(ctx, routing, 0, "car", dId, selfS, link, 20, leaderOut);
+    expect(laneReused).toBe(leaderOut);
+    expect(laneReused).toEqual(laneBaseline);
+    expect(laneReused.bestGap).toBeGreaterThan(0);
+    expect(laneReused.bestGap).toBeLessThan(5);
+    expect(laneReused.bestSpeed).toBe(3.25);
+
+    laneHead[dId] = -1;
+    connNodeHead[lane.toNode] = 2;
+    slotMode[2] = 1;
+    slotConnId[2] = link.connectorId;
+    snapS[2] = 0.5;
+    snapSpeed[2] = 1.75;
+    const connBaseline = findLeaderAhead(ctx, routing, 0, "car", dId, selfS, link, 20);
+    const connReused = findLeaderAhead(ctx, routing, 0, "car", dId, selfS, link, 20, leaderOut);
+    expect(connReused).toBe(leaderOut);
+    expect(connReused).toEqual(connBaseline);
+    expect(connReused.bestSpeed).toBe(1.75);
+
+    connNodeHead[lane.toNode] = -1;
+    const emptyLeaderBaseline = findLeaderAhead(ctx, routing, 0, "car", dId, selfS, link, 20);
+    const emptyLeaderReused = findLeaderAhead(
+      ctx,
+      routing,
+      0,
+      "car",
+      dId,
+      selfS,
+      link,
+      20,
+      leaderOut,
+    );
+    expect(emptyLeaderReused).toBe(leaderOut);
+    expect(emptyLeaderReused).toEqual({ bestGap: Infinity, bestSpeed: 0 });
+    expect(emptyLeaderReused).toEqual(emptyLeaderBaseline);
+
+    expect(resolveTrafficSignalPhase(0)).toBe(resolveTrafficSignalPhase(9.5));
+    expect(resolveTrafficSignalPhase(10)).toBe(resolveTrafficSignalPhase(11.9));
+    expect(resolveTrafficSignalPhase(12)).toBe(resolveTrafficSignalPhase(21.5));
+    expect(resolveTrafficSignalPhase(22)).toBe(resolveTrafficSignalPhase(23.5));
+    expect(resolveTrafficSignalPhase(0)).toEqual({ phaseIndex: 0, ns: "green", ew: "red" });
+    expect(resolveTrafficSignalPhase(12)).toEqual({ phaseIndex: 2, ns: "red", ew: "green" });
   });
 });

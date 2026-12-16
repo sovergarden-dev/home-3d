@@ -58,6 +58,12 @@ export interface LanePoseOut {
   vCap: number;
 }
 
+export interface PieceChainSampleMetaOut {
+  pieceIndex: number;
+  vCapUpcoming: number;
+  distToNextCurve: number;
+}
+
 export interface DirectedLane {
   readonly dId: number;
   readonly edgeId: number;
@@ -550,7 +556,15 @@ export const samplePieceChain = (
   pieces: readonly CurvePiece[],
   sMeters: number,
   out: LanePoseOut,
-): { pieceIndex: number; vCapUpcoming: number; distToNextCurve: number } => {
+  metaOut?: PieceChainSampleMetaOut,
+): PieceChainSampleMetaOut => {
+  const meta =
+    metaOut ??
+    ({
+      pieceIndex: 0,
+      vCapUpcoming: Infinity,
+      distToNextCurve: Infinity,
+    } as PieceChainSampleMetaOut);
   if (pieces.length === 0) {
     out.x = 0;
     out.z = 0;
@@ -558,7 +572,10 @@ export const samplePieceChain = (
     out.tz = 0;
     out.angle = 0;
     out.vCap = 0;
-    return { pieceIndex: 0, vCapUpcoming: Infinity, distToNextCurve: Infinity };
+    meta.pieceIndex = 0;
+    meta.vCapUpcoming = Infinity;
+    meta.distToNextCurve = Infinity;
+    return meta;
   }
   const last = pieces[pieces.length - 1]!;
   const clamped = sMeters <= 0 ? 0 : sMeters >= last.sEnd ? last.sEnd : sMeters;
@@ -577,7 +594,10 @@ export const samplePieceChain = (
       break;
     }
   }
-  return { pieceIndex: idx, vCapUpcoming, distToNextCurve };
+  meta.pieceIndex = idx;
+  meta.vCapUpcoming = vCapUpcoming;
+  meta.distToNextCurve = distToNextCurve;
+  return meta;
 };
 
 function cornerDistances(
@@ -1403,6 +1423,11 @@ export function buildRoutingNetwork(
   }[] = [];
   const cache = new Map<LifeKind, KindRouting>();
   const pose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+  const discardChainMeta: PieceChainSampleMetaOut = {
+    pieceIndex: 0,
+    vCapUpcoming: Infinity,
+    distToNextCurve: Infinity,
+  };
 
   const sidewalkOverlapsOtherRoad = (pieces: readonly CurvePiece[], edge: LifeEdge): boolean => {
     if (pieces.length === 0) return false;
@@ -1415,7 +1440,7 @@ export function buildRoutingNetwork(
     sampleDistances.push(0.5 * totalLen, totalLen);
 
     for (const ds of sampleDistances) {
-      samplePieceChain(pieces, ds, pose);
+      samplePieceChain(pieces, ds, pose, discardChainMeta);
       const sx = pose.x;
       const sz = pose.z;
       for (const other of graph.edges) {
@@ -1503,7 +1528,7 @@ export function buildRoutingNetwork(
     for (let s = 0; ; s += Math.min(1, totalLen)) {
       const ds = Math.min(s, totalLen);
       const frac = totalLen > 0 ? ds / totalLen : 0;
-      samplePieceChain(pieces, ds, pose);
+      samplePieceChain(pieces, ds, pose, discardChainMeta);
       const deckY =
         interpolateDeckY && frac !== 1 ? deckYStart + (deckYEnd - deckYStart) * frac : deckYEnd;
       if (walkerWithWorld && deckY !== undefined) {
@@ -1537,11 +1562,11 @@ export function buildRoutingNetwork(
     const total = pieces[pieces.length - 1]!.sEnd;
     const step = 1.0;
     let prevS = 0;
-    samplePieceChain(pieces, 0, pose);
+    samplePieceChain(pieces, 0, pose, discardChainMeta);
     let prevR = Math.hypot(pose.x, pose.z);
     for (let s = step; ; s += step) {
       const ds = Math.min(s, total);
-      samplePieceChain(pieces, ds, pose);
+      samplePieceChain(pieces, ds, pose, discardChainMeta);
       const r = Math.hypot(pose.x, pose.z);
       if (inward && prevR > targetR && r <= targetR) {
         const t = prevR - r > 1e-5 ? (prevR - targetR) / (prevR - r) : 0.5;
@@ -1692,8 +1717,8 @@ export function buildRoutingNetwork(
       const pHi = Math.min(hi, piece.sEnd);
       if (pHi < pLo - 1e-6) continue;
       if (piece.kind === 0 && !interpolateDeck) {
-        samplePieceChain(pieces, pLo, startPose);
-        samplePieceChain(pieces, pHi, subPose);
+        samplePieceChain(pieces, pLo, startPose, discardChainMeta);
+        samplePieceChain(pieces, pHi, subPose, discardChainMeta);
         if (!segmentFootprintSupported(startPose, subPose)) return false;
       } else {
         const subLen = Math.max(0, pHi - pLo);
@@ -1710,7 +1735,7 @@ export function buildRoutingNetwork(
         }
         cuts.push(pHi);
         cuts.sort((a, b) => a - b);
-        samplePieceChain(pieces, cuts[0]!, startPose);
+        samplePieceChain(pieces, cuts[0]!, startPose, discardChainMeta);
         let prevS = cuts[0]!;
         let prevX = startPose.x;
         let prevZ = startPose.z;
@@ -1719,7 +1744,7 @@ export function buildRoutingNetwork(
         for (let i = 1; i < cuts.length; i += 1) {
           const s = cuts[i]!;
           if (s <= prevS + 1e-7) continue;
-          samplePieceChain(pieces, s, subPose);
+          samplePieceChain(pieces, s, subPose, discardChainMeta);
           const from = deckAt(prevS),
             to = deckAt(s);
           if (
@@ -1942,9 +1967,9 @@ export function buildRoutingNetwork(
         const laneAccessOk = accessOk && deckFits;
         const evaluateCandidate = (candPieces: readonly CurvePiece[], offsetVal: number) => {
           const candLen = candPieces[candPieces.length - 1]!.sEnd;
-          samplePieceChain(candPieces, 0, pose);
+          samplePieceChain(candPieces, 0, pose, discardChainMeta);
           const rF = Math.hypot(pose.x - centerX, pose.z - centerZ);
-          samplePieceChain(candPieces, candLen, pose);
+          samplePieceChain(candPieces, candLen, pose, discardChainMeta);
           const rT = Math.hypot(pose.x - centerX, pose.z - centerZ);
           const geoSafe =
             laneAccessOk &&
@@ -2080,7 +2105,7 @@ export function buildRoutingNetwork(
           } else {
             if (portalEntryS > maxPortalS) portalEntryS = maxPortalS;
             if (portalEntryS < minPortalS) portalEntryS = minPortalS;
-            samplePieceChain(pieces, portalEntryS, pose);
+            samplePieceChain(pieces, portalEntryS, pose, discardChainMeta);
             let portalPoseSafe = safePose(pose.x, pose.z, pose.angle, kind, edgeDeckY);
             if (walker && world !== undefined && edgeDeckY !== undefined) {
               const surf = resolveWalkerSurfaceElevation(
@@ -2246,8 +2271,8 @@ export function buildRoutingNetwork(
     ) => {
       const p0: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
       const p1: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
-      samplePieceChain(laneA.pieces, fromEndS, p0);
-      samplePieceChain(laneB.pieces, toStartS, p1);
+      samplePieceChain(laneA.pieces, fromEndS, p0, discardChainMeta);
+      samplePieceChain(laneB.pieces, toStartS, p1, discardChainMeta);
       if (walker && !turnaround) {
         // A landing beyond the corner avoids turning back on a trimmed approach.
         const { lead, remaining } = cornerDistances(
@@ -2261,7 +2286,7 @@ export function buildRoutingNetwork(
         const landing = toStartS - remaining + 0.35;
         if (lead > 0.08 && remaining < -0.08 && landing < laneB.stopLineS) {
           toStartS = landing;
-          samplePieceChain(laneB.pieces, toStartS, p1);
+          samplePieceChain(laneB.pieces, toStartS, p1, discardChainMeta);
         }
       }
       const connectorPath = (followCorner: boolean) =>
@@ -2400,7 +2425,7 @@ export function buildRoutingNetwork(
       let minZ = Infinity;
       let maxZ = -Infinity;
       for (let i = 0; i < 5; i++) {
-        samplePieceChain(pieces, (totalLen * i) / 4, pose);
+        samplePieceChain(pieces, (totalLen * i) / 4, pose, discardChainMeta);
         pts[i * 2] = pose.x;
         pts[i * 2 + 1] = pose.z;
         if (pose.x < minX) minX = pose.x;
@@ -2421,7 +2446,7 @@ export function buildRoutingNetwork(
         }
       }
       const endPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
-      samplePieceChain(pieces, totalLen, endPose);
+      samplePieceChain(pieces, totalLen, endPose, discardChainMeta);
       const y0 = roadDeckY(roadA) ?? 0.02;
       const y1 = roadDeckY(roadB) ?? y0;
       const connectorId = connectors.length;
@@ -2495,8 +2520,8 @@ export function buildRoutingNetwork(
             } else {
               const p0: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
               const p1: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
-              samplePieceChain(laneA.pieces, fromS, p0);
-              samplePieceChain(laneB.pieces, targetEntryS, p1);
+              samplePieceChain(laneA.pieces, fromS, p0, discardChainMeta);
+              samplePieceChain(laneB.pieces, targetEntryS, p1, discardChainMeta);
               const dx = p1.x - p0.x;
               const dz = p1.z - p0.z;
               if (dx * p0.tx + dz * p0.tz >= 0.25 && dx * p1.tx + dz * p1.tz >= 0.25) {

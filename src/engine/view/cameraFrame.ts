@@ -58,15 +58,20 @@ export interface ProjectedMarker {
   visible: boolean;
 }
 
+const projectedNdcScratch = new THREE.Vector3();
+
 export function projectMarkerAndCull(
   camera: THREE.Camera,
   point: THREE.Vector3,
   margin = 0,
+  out: ProjectedMarker = { x: 0, y: 0, visible: false },
 ): ProjectedMarker {
-  const ndc = point.clone().project(camera);
-  const visible =
+  const ndc = projectedNdcScratch.copy(point).project(camera);
+  out.x = (ndc.x + 1) / 2;
+  out.y = (1 - ndc.y) / 2;
+  out.visible =
     ndc.z >= -1 && ndc.z <= 1 && Math.abs(ndc.x) <= 1 + margin && Math.abs(ndc.y) <= 1 + margin;
-  return { x: (ndc.x + 1) / 2, y: (1 - ndc.y) / 2, visible };
+  return out;
 }
 
 export function projectPlanMarkerAndCull(

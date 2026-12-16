@@ -50,7 +50,7 @@ import {
   derivePrivateWorldPlanFrame,
   type PrivateWorldPlanFrame,
 } from "./view/privateWorldPlanFrame";
-import { projectMarkerAndCull } from "./view/cameraFrame";
+import { projectMarkerAndCull, type ProjectedMarker } from "./view/cameraFrame";
 import { resolveSceneDetailTier, useAppStore, type SelectedFeatureInfo } from "@/state/appStore";
 import { SITE_CONFIG } from "@/config/site";
 import { bindCameraPoseReader, type CameraFlyTarget } from "@/world/cameraPresets";
@@ -480,6 +480,7 @@ export function createDemoScene(
 
   const materials = new Map<string, THREE.MeshStandardMaterial>();
   const markerPosition = new THREE.Vector3();
+  const markerProjection: ProjectedMarker = { x: 0, y: 0, visible: false };
   const lastShadowSunPos = new THREE.Vector3(NaN, NaN, NaN);
   const lastShadowTargetPos = new THREE.Vector3(NaN, NaN, NaN);
   const FRAME_LOG_LIMIT = 256;
@@ -1269,7 +1270,7 @@ export function createDemoScene(
       lastMetricsSnapshotAt = renderedAt;
     }
     markerPosition.set(homeCentre.x, homeMarkerY, homeCentre.z);
-    const projected = projectMarkerAndCull(activeCamera, markerPosition, -0.06);
+    const projected = projectMarkerAndCull(activeCamera, markerPosition, -0.06, markerProjection);
     marker.style.transform = `translate(-50%, -100%) translate(${projected.x * host.clientWidth}px, ${projected.y * host.clientHeight - 10}px)`;
     marker.style.visibility = projected.visible ? "visible" : "hidden";
     const cameraSettled = flyAnim === null;
