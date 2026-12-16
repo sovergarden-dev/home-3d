@@ -625,12 +625,52 @@ export function resolveRoadSurfaceStyle(road: RoadSegment): RoadSurfaceStyle {
 
 const EMPTY_GRID_RESULTS: readonly never[] = Object.freeze([]);
 
-export class SpatialGrid<T> {
-  private readonly columns = new Map<number, Map<number, T[]>>();
+interface SpatialCell<T> {
+  items: T[];
+  ids: number[];
+}
 
-  constructor(private readonly cellMetres = SPATIAL_CELL_METRES) {}
+export class SpatialGrid<T> {
+  private readonly columns = new Map<number, Map<number, SpatialCell<T>>>();
+  private readonly itemIds: Map<T, number> | null;
+  private nextId = 0;
+  private seenStamp = new Int32Array(64);
+  private stamp = 0;
+
+  constructor(
+    private readonly cellMetres = SPATIAL_CELL_METRES,
+    uniqueInserts = false,
+  ) {
+    this.itemIds = uniqueInserts ? null : new Map<T, number>();
+  }
+
+  private acquireStamp(): number {
+    if (this.seenStamp.length < this.nextId) {
+      let nextLen = this.seenStamp.length;
+      while (nextLen < this.nextId) nextLen *= 2;
+      this.seenStamp = new Int32Array(nextLen);
+      this.stamp = 0;
+    }
+    if (this.stamp === 0x7fffffff) {
+      this.seenStamp.fill(0);
+      this.stamp = 0;
+    }
+    return ++this.stamp;
+  }
 
   insert(minX: number, minZ: number, maxX: number, maxZ: number, item: T) {
+    let id: number;
+    if (this.itemIds === null) {
+      id = this.nextId++;
+    } else {
+      const existing = this.itemIds.get(item);
+      if (existing === undefined) {
+        id = this.nextId++;
+        this.itemIds.set(item, id);
+      } else {
+        id = existing;
+      }
+    }
     const startX = Math.floor(minX / this.cellMetres);
     const endX = Math.floor(maxX / this.cellMetres);
     const startZ = Math.floor(minZ / this.cellMetres);
@@ -638,21 +678,25 @@ export class SpatialGrid<T> {
     for (let x = startX; x <= endX; x++) {
       let column = this.columns.get(x);
       if (!column) {
-        column = new Map<number, T[]>();
+        column = new Map<number, SpatialCell<T>>();
         this.columns.set(x, column);
       }
       for (let z = startZ; z <= endZ; z++) {
-        const bucket = column.get(z);
-        if (bucket) bucket.push(item);
-        else column.set(z, [item]);
+        const cell = column.get(z);
+        if (cell) {
+          cell.items.push(item);
+          cell.ids.push(id);
+        } else {
+          column.set(z, { items: [item], ids: [id] });
+        }
       }
     }
   }
 
   queryXZ(x: number, z: number): readonly T[] {
     return (
-      this.columns.get(Math.floor(x / this.cellMetres))?.get(Math.floor(z / this.cellMetres)) ??
-      EMPTY_GRID_RESULTS
+      this.columns.get(Math.floor(x / this.cellMetres))?.get(Math.floor(z / this.cellMetres))
+        ?.items ?? EMPTY_GRID_RESULTS
     );
   }
 
@@ -666,25 +710,48 @@ export class SpatialGrid<T> {
     const startZ = Math.floor(minZ / this.cellMetres);
     const endZ = Math.floor(maxZ / this.cellMetres);
     if (startX === endX && startZ === endZ)
-      return this.columns.get(startX)?.get(startZ) ?? EMPTY_GRID_RESULTS;
-    let firstBucket: T[] | null = null;
-    let seen: Set<T> | null = null;
+      return this.columns.get(startX)?.get(startZ)?.items ?? EMPTY_GRID_RESULTS;
+    let firstCell: SpatialCell<T> | null = null;
+    let out: T[] | null = null;
+    let stamp = 0;
+    let stamps: Int32Array | null = null;
     for (let x = startX; x <= endX; x++) {
       const column = this.columns.get(x);
       if (!column) continue;
       for (let z = startZ; z <= endZ; z++) {
-        const bucket = column.get(z);
-        if (!bucket || bucket.length === 0) continue;
-        if (!firstBucket) {
-          firstBucket = bucket;
+        const cell = column.get(z);
+        if (!cell || cell.items.length === 0) continue;
+        if (!firstCell) {
+          firstCell = cell;
         } else {
-          if (!seen) seen = new Set<T>(firstBucket);
-          for (let i = 0; i < bucket.length; i++) seen.add(bucket[i]!);
+          if (!out) {
+            stamp = this.acquireStamp();
+            stamps = this.seenStamp;
+            out = [];
+            const fItems = firstCell.items;
+            const fIds = firstCell.ids;
+            for (let i = 0; i < fItems.length; i++) {
+              const id = fIds[i]!;
+              if (stamps[id] !== stamp) {
+                stamps[id] = stamp;
+                out.push(fItems[i]!);
+              }
+            }
+          }
+          const cItems = cell.items;
+          const cIds = cell.ids;
+          for (let i = 0; i < cItems.length; i++) {
+            const id = cIds[i]!;
+            if (stamps![id] !== stamp) {
+              stamps![id] = stamp;
+              out.push(cItems[i]!);
+            }
+          }
         }
       }
     }
-    if (seen) return [...seen];
-    return firstBucket ?? EMPTY_GRID_RESULTS;
+    if (out) return out;
+    return firstCell ? firstCell.items : EMPTY_GRID_RESULTS;
   }
 
   querySurfaceBoundsInto(
@@ -699,38 +766,109 @@ export class SpatialGrid<T> {
     const endX = Math.floor(maxX / this.cellMetres);
     const startZ = Math.floor(minZ / this.cellMetres);
     const endZ = Math.floor(maxZ / this.cellMetres);
+    if (startX === endX && startZ === endZ) {
+      const cell = this.columns.get(startX)?.get(startZ);
+      if (!cell) return start;
+      const items = cell.items;
+      let end = start;
+      for (let i = 0; i < items.length; i++) entries[end++] = items[i]!;
+      return end;
+    }
+    let firstCell: SpatialCell<T> | null = null;
     let end = start;
+    let stamp = 0;
+    let stamps: Int32Array | null = null;
     for (let x = startX; x <= endX; x++) {
       const column = this.columns.get(x);
       if (!column) continue;
       for (let z = startZ; z <= endZ; z++) {
-        const bucket = column.get(z);
-        if (!bucket) continue;
-        for (let i = 0; i < bucket.length; i++) {
-          const item = bucket[i]!;
-          let previous = start;
-          while (previous < end && entries[previous] !== item) previous++;
-          if (previous === end) entries[end++] = item;
+        const cell = column.get(z);
+        if (!cell || cell.items.length === 0) continue;
+        if (!firstCell) {
+          firstCell = cell;
+        } else {
+          if (!stamps) {
+            stamp = this.acquireStamp();
+            stamps = this.seenStamp;
+            const fItems = firstCell.items;
+            const fIds = firstCell.ids;
+            for (let i = 0; i < fItems.length; i++) {
+              const id = fIds[i]!;
+              if (stamps[id] !== stamp) {
+                stamps[id] = stamp;
+                entries[end++] = fItems[i]!;
+              }
+            }
+          }
+          const cItems = cell.items;
+          const cIds = cell.ids;
+          for (let i = 0; i < cItems.length; i++) {
+            const id = cIds[i]!;
+            if (stamps[id] !== stamp) {
+              stamps[id] = stamp;
+              entries[end++] = cItems[i]!;
+            }
+          }
         }
       }
     }
+    if (!stamps && firstCell) {
+      const items = firstCell.items;
+      for (let i = 0; i < items.length; i++) entries[end++] = items[i]!;
+    }
     return end;
   }
+
   queryBounds(minX: number, minZ: number, maxX: number, maxZ: number): T[] {
-    const startX = Math.floor(minX / this.cellMetres),
-      endX = Math.floor(maxX / this.cellMetres);
-    const startZ = Math.floor(minZ / this.cellMetres),
-      endZ = Math.floor(maxZ / this.cellMetres);
-    const seen = new Set<T>();
+    const startX = Math.floor(minX / this.cellMetres);
+    const endX = Math.floor(maxX / this.cellMetres);
+    const startZ = Math.floor(minZ / this.cellMetres);
+    const endZ = Math.floor(maxZ / this.cellMetres);
+    if (startX === endX && startZ === endZ) {
+      const cell = this.columns.get(startX)?.get(startZ);
+      return cell ? cell.items.slice() : [];
+    }
+    let firstCell: SpatialCell<T> | null = null;
+    let out: T[] | null = null;
+    let stamp = 0;
+    let stamps: Int32Array | null = null;
     for (let x = startX; x <= endX; x++) {
       const column = this.columns.get(x);
       if (!column) continue;
       for (let z = startZ; z <= endZ; z++) {
-        const bucket = column.get(z);
-        if (bucket) for (const item of bucket) seen.add(item);
+        const cell = column.get(z);
+        if (!cell || cell.items.length === 0) continue;
+        if (!firstCell) {
+          firstCell = cell;
+        } else {
+          if (!out) {
+            stamp = this.acquireStamp();
+            stamps = this.seenStamp;
+            out = [];
+            const fItems = firstCell.items;
+            const fIds = firstCell.ids;
+            for (let i = 0; i < fItems.length; i++) {
+              const id = fIds[i]!;
+              if (stamps[id] !== stamp) {
+                stamps[id] = stamp;
+                out.push(fItems[i]!);
+              }
+            }
+          }
+          const cItems = cell.items;
+          const cIds = cell.ids;
+          for (let i = 0; i < cItems.length; i++) {
+            const id = cIds[i]!;
+            if (stamps![id] !== stamp) {
+              stamps![id] = stamp;
+              out.push(cItems[i]!);
+            }
+          }
+        }
       }
     }
-    return [...seen];
+    if (out) return out;
+    return firstCell ? firstCell.items.slice() : [];
   }
 }
 
@@ -1629,12 +1767,13 @@ function isSimpleQuad(a: Position2, b: Position2, c: Position2, d: Position2): b
   return !segmentsIntersect(a, b, c, d) && !segmentsIntersect(b, c, d, a);
 }
 
-function convexQuadFace(
+function convexQuadFaceInto(
   a: Position2,
   b: Position2,
   c: Position2,
   d: Position2,
-): Position2[] | null {
+  out: [Position2, Position2, Position2, Position2],
+): [Position2, Position2, Position2, Position2] | null {
   const t0 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
   if (!Number.isFinite(t0) || Math.abs(t0) <= EPSILON) return null;
   const t1 = (c[0] - b[0]) * (d[1] - b[1]) - (c[1] - b[1]) * (d[0] - b[0]);
@@ -1643,7 +1782,52 @@ function convexQuadFace(
   if (!Number.isFinite(t2) || Math.abs(t2) <= EPSILON || t2 * t0 < 0) return null;
   const t3 = (a[0] - d[0]) * (b[1] - d[1]) - (a[1] - d[1]) * (b[0] - d[0]);
   if (!Number.isFinite(t3) || Math.abs(t3) <= EPSILON || t3 * t0 < 0) return null;
-  return t0 < 0 ? [d, c, b, a] : [a, b, c, d];
+  if (t0 < 0) {
+    out[0] = d;
+    out[1] = c;
+    out[2] = b;
+    out[3] = a;
+  } else {
+    out[0] = a;
+    out[1] = b;
+    out[2] = c;
+    out[3] = d;
+  }
+  return out;
+}
+
+function convexQuadFace(
+  a: Position2,
+  b: Position2,
+  c: Position2,
+  d: Position2,
+): Position2[] | null {
+  return convexQuadFaceInto(a, b, c, d, [a, b, c, d]);
+}
+
+function convexQuadSeparatedFromConvex(
+  ccwQuad: readonly [Position2, Position2, Position2, Position2],
+  other: readonly Position2[],
+): boolean {
+  const n = other.length;
+  for (let e = 0; e < 4; e += 1) {
+    const p = ccwQuad[e]!;
+    const q = ccwQuad[(e + 1) & 3]!;
+    const dx = q[0] - p[0];
+    const dz = q[1] - p[1];
+    const px = p[0];
+    const pz = p[1];
+    let allOutside = true;
+    for (let i = 0; i < n; i += 1) {
+      const v = other[i]!;
+      if (dx * (v[1] - pz) - dz * (v[0] - px) > 0) {
+        allOutside = false;
+        break;
+      }
+    }
+    if (allOutside) return true;
+  }
+  return false;
 }
 
 function convexPolygonFace(polygon: PolygonGeometry): Position2[] | null {
@@ -1694,24 +1878,24 @@ function pointInSimpleQuadXZ(
   q2: Position2,
   q3: Position2,
 ): boolean {
-  const ring: readonly [Position2, Position2, Position2, Position2] = [q0, q1, q2, q3];
   let inside = false;
-  for (let i = 0, prev = 3; i < 4; prev = i++) {
-    const cur = ring[i]!;
-    const p = ring[prev]!;
+  for (let i = 0; i < 4; i += 1) {
+    const p = i === 0 ? q3 : i === 1 ? q0 : i === 2 ? q1 : q2;
+    const cur = i === 0 ? q0 : i === 1 ? q1 : i === 2 ? q2 : q3;
+    const px = p[0];
+    const pz = p[1];
+    const cx = cur[0];
+    const cz = cur[1];
     if (
-      x >= Math.min(p[0], cur[0]) - EPSILON &&
-      x <= Math.max(p[0], cur[0]) + EPSILON &&
-      z >= Math.min(p[1], cur[1]) - EPSILON &&
-      z <= Math.max(p[1], cur[1]) + EPSILON &&
-      Math.abs((cur[0] - p[0]) * (z - p[1]) - (cur[1] - p[1]) * (x - p[0])) <= EPSILON
+      x >= (px < cx ? px : cx) - EPSILON &&
+      x <= (px > cx ? px : cx) + EPSILON &&
+      z >= (pz < cz ? pz : cz) - EPSILON &&
+      z <= (pz > cz ? pz : cz) + EPSILON &&
+      Math.abs((cx - px) * (z - pz) - (cz - pz) * (x - px)) <= EPSILON
     ) {
       return true;
     }
-    if (
-      cur[1] > z !== p[1] > z &&
-      x < ((p[0] - cur[0]) * (z - cur[1])) / (p[1] - cur[1]) + cur[0]
-    ) {
+    if (cz > z !== pz > z && x < ((px - cx) * (z - cz)) / (pz - cz) + cx) {
       inside = !inside;
     }
   }
@@ -1727,11 +1911,15 @@ function quadIntersectsPolygonFast(
   poly: PolygonGeometry,
   polyBounds: { minX: number; minZ: number; maxX: number; maxZ: number },
 ): boolean {
+  const qMinX = qBounds.minX - EPSILON;
+  const qMaxX = qBounds.maxX + EPSILON;
+  const qMinZ = qBounds.minZ - EPSILON;
+  const qMaxZ = qBounds.maxZ + EPSILON;
   if (
-    qBounds.maxX + EPSILON < polyBounds.minX ||
-    polyBounds.maxX + EPSILON < qBounds.minX ||
-    qBounds.maxZ + EPSILON < polyBounds.minZ ||
-    polyBounds.maxZ + EPSILON < qBounds.minZ
+    qMaxX < polyBounds.minX ||
+    polyBounds.maxX < qMinX ||
+    qMaxZ < polyBounds.minZ ||
+    polyBounds.maxZ < qMinZ
   ) {
     return false;
   }
@@ -1743,6 +1931,12 @@ function quadIntersectsPolygonFast(
     for (let i = 0; i < count; i += 1) {
       const b1 = ring[i]!;
       const b2 = ring[i + 1 === count ? 0 : i + 1]!;
+      const b1x = b1[0];
+      const b2x = b2[0];
+      if ((b1x < b2x ? b1x : b2x) > qMaxX || (b1x > b2x ? b1x : b2x) < qMinX) continue;
+      const b1z = b1[1];
+      const b2z = b2[1];
+      if ((b1z < b2z ? b1z : b2z) > qMaxZ || (b1z > b2z ? b1z : b2z) < qMinZ) continue;
       if (
         segmentsIntersect(q0, q1, b1, b2) ||
         segmentsIntersect(q1, q2, b1, b2) ||
@@ -1762,7 +1956,7 @@ function quadIntersectsPolygonFast(
 function buildBuildingObstacleGrid(
   buildings: readonly Building[],
   isSynthetic: boolean,
-  grid = new SpatialGrid<IndexedPolygonObstacle>(10),
+  grid = new SpatialGrid<IndexedPolygonObstacle>(10, true),
 ): SpatialGrid<IndexedPolygonObstacle> {
   const insertSurface = (
     surface: WorldData["buildings"][number]["geometry"],
@@ -2315,9 +2509,9 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
   );
   const quadConvexArea = createConvexIntersectionAreaSampler(4, 16);
   const obstacleGrid = buildObstacleGrid(world);
-  const roadQuadGrid = new SpatialGrid<IndexedRoadQuad>();
-  const hullGrid = new SpatialGrid<RoadJunctionHull>();
-  const emittedSidewalkGrid = new SpatialGrid<{
+  const roadQuadGrid = new SpatialGrid<IndexedRoadQuad>(SPATIAL_CELL_METRES, true);
+  const hullGrid = new SpatialGrid<RoadJunctionHull>(SPATIAL_CELL_METRES, true);
+  type EmittedSidewalkEntry = {
     roadId: string;
     structure: "surface" | "bridge" | "tunnel";
     elevationLayer: number;
@@ -2329,7 +2523,41 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
     convexFace: Position2[] | null;
     bounds: ReturnType<typeof surfaceBounds>;
     triangles: IndexedSeamTriangle[];
-  }>(10);
+  };
+  const emittedSidewalkGrid = new SpatialGrid<EmittedSidewalkEntry>(10, true);
+  const obsScratch: IndexedPolygonObstacle[] = [];
+  const roadScratch: IndexedRoadQuad[] = [];
+  const hullScratch: RoadJunctionHull[] = [];
+  const swScratch: EmittedSidewalkEntry[] = [];
+  type SameSideRawEntry = {
+    segIdx: number;
+    polygon: PolygonGeometry;
+    convexFace: Position2[] | null;
+    bounds: ReturnType<typeof surfaceBounds>;
+  };
+  const rawScratch: SameSideRawEntry[] = [];
+  const SLICE_OK = Object.freeze({ ok: true as const, blockReason: "none" as const });
+  const SLICE_BLOCK_ROAD = Object.freeze({ ok: false as const, blockReason: "road" as const });
+  const SLICE_BLOCK_OBSTACLE = Object.freeze({
+    ok: false as const,
+    blockReason: "obstacle" as const,
+  });
+  const scratchInA: Position2 = [0, 0];
+  const scratchInB: Position2 = [0, 0];
+  const scratchOutA: Position2 = [0, 0];
+  const scratchOutB: Position2 = [0, 0];
+  const scratchCurbA: Position2 = [0, 0];
+  const scratchCurbB: Position2 = [0, 0];
+  const scratchObsOutA: Position2 = [0, 0];
+  const scratchObsOutB: Position2 = [0, 0];
+  const scratchBounds = { minX: 0, minZ: 0, maxX: 0, maxZ: 0 };
+  const scratchObsBounds = { minX: 0, minZ: 0, maxX: 0, maxZ: 0 };
+  const scratchConvex4: [Position2, Position2, Position2, Position2] = [
+    scratchInA,
+    scratchInB,
+    scratchOutB,
+    scratchOutA,
+  ];
   const endpoints: Array<{
     roadId: string;
     atStart: boolean;
@@ -2543,15 +2771,7 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
         tierCurbPts.set(candidateW, offsetPolyline(pts, side * (half + curbW)));
       }
 
-      const sameSideRawGrid =
-        pts.length >= 3
-          ? new SpatialGrid<{
-              segIdx: number;
-              polygon: PolygonGeometry;
-              convexFace: Position2[] | null;
-              bounds: ReturnType<typeof surfaceBounds>;
-            }>(10)
-          : null;
+      const sameSideRawGrid = pts.length >= 3 ? new SpatialGrid<SameSideRawEntry>(10, true) : null;
 
       const classifySlice = (
         segIdx: number,
@@ -2571,93 +2791,135 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
       } => {
         const u0 = t0 / segLen;
         const u1 = t1 / segLen;
-        const inA = lerp2(innerPts[segIdx]!, innerPts[segIdx + 1]!, u0);
-        const inB = lerp2(innerPts[segIdx]!, innerPts[segIdx + 1]!, u1);
+        const inP0 = innerPts[segIdx]!;
+        const inP1 = innerPts[segIdx + 1]!;
+        const inAx = inP0[0] + (inP1[0] - inP0[0]) * u0;
+        const inAz = inP0[1] + (inP1[1] - inP0[1]) * u0;
+        const inBx = inP0[0] + (inP1[0] - inP0[0]) * u1;
+        const inBz = inP0[1] + (inP1[1] - inP0[1]) * u1;
         const outerPts = tierOuterPts.get(candidateW)!;
-        const outA = lerp2(outerPts[segIdx]!, outerPts[segIdx + 1]!, u0);
-        const outB = lerp2(outerPts[segIdx]!, outerPts[segIdx + 1]!, u1);
+        const outP0 = outerPts[segIdx]!;
+        const outP1 = outerPts[segIdx + 1]!;
+        const outAx = outP0[0] + (outP1[0] - outP0[0]) * u0;
+        const outAz = outP0[1] + (outP1[1] - outP0[1]) * u0;
+        const outBx = outP0[0] + (outP1[0] - outP0[0]) * u1;
+        const outBz = outP0[1] + (outP1[1] - outP0[1]) * u1;
         if (
-          (inB[0] - inA[0]) * ux + (inB[1] - inA[1]) * uz <= 1e-4 ||
-          (outB[0] - outA[0]) * ux + (outB[1] - outA[1]) * uz <= 1e-4
+          (inBx - inAx) * ux + (inBz - inAz) * uz <= 1e-4 ||
+          (outBx - outAx) * ux + (outBz - outAz) * uz <= 1e-4
         ) {
-          return { ok: false, blockReason: "road" };
+          return SLICE_BLOCK_ROAD;
         }
         const twiceFullArea =
-          inA[0] * inB[1] -
-          inB[0] * inA[1] +
-          inB[0] * outB[1] -
-          outB[0] * inB[1] +
-          outB[0] * outA[1] -
-          outA[0] * outB[1] +
-          outA[0] * inA[1] -
-          inA[0] * outA[1];
-        if (Math.abs(twiceFullArea * 0.5) < 1e-4) return { ok: false, blockReason: "road" };
+          inAx * inBz -
+          inBx * inAz +
+          inBx * outBz -
+          outBx * inBz +
+          outBx * outAz -
+          outAx * outBz +
+          outAx * inAz -
+          inAx * outAz;
+        if (Math.abs(twiceFullArea * 0.5) < 1e-4) return SLICE_BLOCK_ROAD;
 
-        if (!isSimpleQuad(inA, inB, outB, outA)) {
-          return { ok: false, blockReason: "road" };
+        scratchInA[0] = inAx;
+        scratchInA[1] = inAz;
+        scratchInB[0] = inBx;
+        scratchInB[1] = inBz;
+        scratchOutB[0] = outBx;
+        scratchOutB[1] = outBz;
+        scratchOutA[0] = outAx;
+        scratchOutA[1] = outAz;
+        if (!isSimpleQuad(scratchInA, scratchInB, scratchOutB, scratchOutA)) {
+          return SLICE_BLOCK_ROAD;
         }
-        const emittedBounds = quadBoundsOf(inA, inB, outB, outA);
-        const emittedConvex = convexQuadFace(inA, inB, outB, outA);
+        const obsOuterFrac = 1 + 0.005 / candidateW;
+        const obsOutBx = inBx + (outBx - inBx) * obsOuterFrac;
+        const obsOutBz = inBz + (outBz - inBz) * obsOuterFrac;
+        const obsOutAx = inAx + (outAx - inAx) * obsOuterFrac;
+        const obsOutAz = inAz + (outAz - inAz) * obsOuterFrac;
+        const obsMinX = Math.min(inAx, inBx, obsOutBx, obsOutAx);
+        const obsMinZ = Math.min(inAz, inBz, obsOutBz, obsOutAz);
+        const obsMaxX = Math.max(inAx, inBx, obsOutBx, obsOutAx);
+        const obsMaxZ = Math.max(inAz, inBz, obsOutBz, obsOutAz);
+
+        const obsCount = obstacleGrid.querySurfaceBoundsInto(
+          obsMinX,
+          obsMinZ,
+          obsMaxX,
+          obsMaxZ,
+          obsScratch,
+          0,
+        );
+        if (obsCount > 0) {
+          scratchObsOutB[0] = obsOutBx;
+          scratchObsOutB[1] = obsOutBz;
+          scratchObsOutA[0] = obsOutAx;
+          scratchObsOutA[1] = obsOutAz;
+          scratchObsBounds.minX = obsMinX;
+          scratchObsBounds.minZ = obsMinZ;
+          scratchObsBounds.maxX = obsMaxX;
+          scratchObsBounds.maxZ = obsMaxZ;
+          const obsMaxY = deckTopY + SIDEWALK_PEDESTRIAN_HEADROOM_METRES;
+          for (let oi = 0; oi < obsCount; oi += 1) {
+            if (
+              obstacleIntersectsQuadAtElevation(
+                obsScratch[oi]!,
+                scratchInA,
+                scratchInB,
+                scratchObsOutB,
+                scratchObsOutA,
+                scratchObsBounds,
+                substrateY,
+                obsMaxY,
+              )
+            ) {
+              return SLICE_BLOCK_OBSTACLE;
+            }
+          }
+        }
+
+        scratchBounds.minX = Math.min(inAx, inBx, outBx, outAx);
+        scratchBounds.minZ = Math.min(inAz, inBz, outBz, outAz);
+        scratchBounds.maxX = Math.max(inAx, inBx, outBx, outAx);
+        scratchBounds.maxZ = Math.max(inAz, inBz, outBz, outAz);
+        const emittedConvex = convexQuadFaceInto(
+          scratchInA,
+          scratchInB,
+          scratchOutB,
+          scratchOutA,
+          scratchConvex4,
+        );
         let emittedQuad: PolygonGeometry | undefined;
-        const getEmittedQuad = () => (emittedQuad ??= makeClosedQuad(inA, inB, outB, outA));
+        const getEmittedQuad = () =>
+          (emittedQuad ??= makeClosedQuad(scratchInA, scratchInB, scratchOutB, scratchOutA));
         let emittedTopTriangles: PolygonGeometry[] | undefined;
-        let curbA: Position2 | undefined;
-        let curbB: Position2 | undefined;
+        let curbComputed = false;
         let curbPartitionChecked = false;
         let curbPartitionInside = false;
-        const getCurbEndpoints = () => {
-          if (!curbA) {
+        const ensureCurbEndpoints = () => {
+          if (!curbComputed) {
+            curbComputed = true;
             const curbPts = tierCurbPts.get(candidateW)!;
-            curbA = lerp2(curbPts[segIdx]!, curbPts[segIdx + 1]!, u0);
-            curbB = lerp2(curbPts[segIdx]!, curbPts[segIdx + 1]!, u1);
+            const cP0 = curbPts[segIdx]!;
+            const cP1 = curbPts[segIdx + 1]!;
+            scratchCurbA[0] = cP0[0] + (cP1[0] - cP0[0]) * u0;
+            scratchCurbA[1] = cP0[1] + (cP1[1] - cP0[1]) * u0;
+            scratchCurbB[0] = cP0[0] + (cP1[0] - cP0[0]) * u1;
+            scratchCurbB[1] = cP0[1] + (cP1[1] - cP0[1]) * u1;
           }
-          return [curbA, curbB!] as const;
         };
         const isCurbPartitionInside = () => {
           if (!curbPartitionChecked) {
             curbPartitionChecked = true;
             if (emittedConvex !== null) {
-              const [cA, cB] = getCurbEndpoints();
+              ensureCurbEndpoints();
               curbPartitionInside =
-                pointOnClosedSegment2d(cA, inA, outA) && pointOnClosedSegment2d(cB, inB, outB);
+                pointOnClosedSegment2d(scratchCurbA, scratchInA, scratchOutA) &&
+                pointOnClosedSegment2d(scratchCurbB, scratchInB, scratchOutB);
             }
           }
           return curbPartitionInside;
         };
-
-        const obsOuterFrac = 1 + 0.005 / candidateW;
-        const obsOutBx = inB[0] + (outB[0] - inB[0]) * obsOuterFrac;
-        const obsOutBz = inB[1] + (outB[1] - inB[1]) * obsOuterFrac;
-        const obsOutAx = inA[0] + (outA[0] - inA[0]) * obsOuterFrac;
-        const obsOutAz = inA[1] + (outA[1] - inA[1]) * obsOuterFrac;
-        const obsMinX = Math.min(inA[0], inB[0], obsOutBx, obsOutAx);
-        const obsMinZ = Math.min(inA[1], inB[1], obsOutBz, obsOutAz);
-        const obsMaxX = Math.max(inA[0], inB[0], obsOutBx, obsOutAx);
-        const obsMaxZ = Math.max(inA[1], inB[1], obsOutBz, obsOutAz);
-
-        const obsCandidates = obstacleGrid.querySurfaceBounds(obsMinX, obsMinZ, obsMaxX, obsMaxZ);
-        if (obsCandidates.length > 0) {
-          const obsOutB: Position2 = [obsOutBx, obsOutBz];
-          const obsOutA: Position2 = [obsOutAx, obsOutAz];
-          const obsBounds = { minX: obsMinX, minZ: obsMinZ, maxX: obsMaxX, maxZ: obsMaxZ };
-          const obsMaxY = deckTopY + SIDEWALK_PEDESTRIAN_HEADROOM_METRES;
-          for (let oi = 0; oi < obsCandidates.length; oi += 1) {
-            if (
-              obstacleIntersectsQuadAtElevation(
-                obsCandidates[oi]!,
-                inA,
-                inB,
-                obsOutB,
-                obsOutA,
-                obsBounds,
-                substrateY,
-                obsMaxY,
-              )
-            ) {
-              return { ok: false, blockReason: "obstacle" };
-            }
-          }
-        }
 
         const segA = pts[segIdx]!;
         const tMid = (t0 + t1) * 0.5;
@@ -2668,14 +2930,16 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
         const isEstimatedResolution = resolution.origin === "estimated_procedural";
         const candidateW2 = candidateW * 2;
 
-        const roadCandidates = roadQuadGrid.querySurfaceBounds(
-          emittedBounds.minX - 2,
-          emittedBounds.minZ - 2,
-          emittedBounds.maxX + 2,
-          emittedBounds.maxZ + 2,
+        const roadCount = roadQuadGrid.querySurfaceBoundsInto(
+          scratchBounds.minX - 2,
+          scratchBounds.minZ - 2,
+          scratchBounds.maxX + 2,
+          scratchBounds.maxZ + 2,
+          roadScratch,
+          0,
         );
-        for (let ri = 0; ri < roadCandidates.length; ri += 1) {
-          const other = roadCandidates[ri]!;
+        for (let ri = 0; ri < roadCount; ri += 1) {
+          const other = roadScratch[ri]!;
           if (
             !decksVerticallyConflict(
               road.elevationLayer,
@@ -2688,7 +2952,7 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
           ) {
             continue;
           }
-          if (boundsOverlap2d(emittedBounds, other.bounds)) {
+          if (boundsOverlap2d(scratchBounds, other.bounds)) {
             let overlapsRoad = false;
             if (
               other.polygon === rampContact &&
@@ -2696,33 +2960,35 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
             ) {
               overlapsRoad = true;
             } else if (emittedConvex && other.convexFace) {
-              const area = quadConvexArea(emittedConvex, other.convexFace);
+              const area = convexQuadSeparatedFromConvex(emittedConvex, other.convexFace)
+                ? 0
+                : quadConvexArea(emittedConvex, other.convexFace);
               if (area > 1e-4 + 1e-8) {
                 overlapsRoad = true;
               } else if (area < 1e-4 - 1e-8 && isCurbPartitionInside()) {
                 overlapsRoad = false;
               } else {
-                const [cA, cB] = getCurbEndpoints();
+                ensureCurbEndpoints();
                 overlapsRoad =
                   polygonsHaveAreaOverlap(getEmittedQuad(), other.polygon) ||
                   (emittedTopTriangles ??= [
-                    nonDegenerateTriangle(inA, inB, cB),
-                    nonDegenerateTriangle(inA, cB, cA),
-                    nonDegenerateTriangle(cA, cB, outB),
-                    nonDegenerateTriangle(cA, outB, outA),
+                    nonDegenerateTriangle(scratchInA, scratchInB, scratchCurbB),
+                    nonDegenerateTriangle(scratchInA, scratchCurbB, scratchCurbA),
+                    nonDegenerateTriangle(scratchCurbA, scratchCurbB, scratchOutB),
+                    nonDegenerateTriangle(scratchCurbA, scratchOutB, scratchOutA),
                   ].filter((tri): tri is PolygonGeometry => tri !== null)).some((tri) =>
                     polygonsHaveAreaOverlap(tri, other.polygon),
                   );
               }
             } else {
-              const [cA, cB] = getCurbEndpoints();
+              ensureCurbEndpoints();
               overlapsRoad =
                 polygonsHaveAreaOverlap(getEmittedQuad(), other.polygon) ||
                 (emittedTopTriangles ??= [
-                  nonDegenerateTriangle(inA, inB, cB),
-                  nonDegenerateTriangle(inA, cB, cA),
-                  nonDegenerateTriangle(cA, cB, outB),
-                  nonDegenerateTriangle(cA, outB, outA),
+                  nonDegenerateTriangle(scratchInA, scratchInB, scratchCurbB),
+                  nonDegenerateTriangle(scratchInA, scratchCurbB, scratchCurbA),
+                  nonDegenerateTriangle(scratchCurbA, scratchCurbB, scratchOutB),
+                  nonDegenerateTriangle(scratchCurbA, scratchOutB, scratchOutA),
                 ].filter((tri): tri is PolygonGeometry => tri !== null)).some((tri) =>
                   polygonsHaveAreaOverlap(tri, other.polygon),
                 );
@@ -2745,7 +3011,7 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
                       : {}),
                     blockTargetTopY: round3(other.renderY + SIDEWALK_RAMP_END_OFFSET_METRES),
                   }
-                : { ok: false, blockReason: "obstacle" };
+                : SLICE_BLOCK_OBSTACLE;
             }
           }
           if (
@@ -2786,7 +3052,7 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
                 if (otherFacingTiers.length > 0) {
                   const medianGap = Math.hypot(dpx, dpz) - half - other.halfWidth;
                   if (medianGap < candidateW2) {
-                    return { ok: false, blockReason: "road" };
+                    return SLICE_BLOCK_ROAD;
                   }
                 }
               }
@@ -2794,14 +3060,16 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
           }
         }
 
-        const hullCandidates = hullGrid.querySurfaceBounds(
-          emittedBounds.minX,
-          emittedBounds.minZ,
-          emittedBounds.maxX,
-          emittedBounds.maxZ,
+        const hullCount = hullGrid.querySurfaceBoundsInto(
+          scratchBounds.minX,
+          scratchBounds.minZ,
+          scratchBounds.maxX,
+          scratchBounds.maxZ,
+          hullScratch,
+          0,
         );
-        for (let hi = 0; hi < hullCandidates.length; hi += 1) {
-          const hull = hullCandidates[hi]!;
+        for (let hi = 0; hi < hullCount; hi += 1) {
+          const hull = hullScratch[hi]!;
           if (
             !decksVerticallyConflict(
               road.elevationLayer,
@@ -2814,12 +3082,14 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
           ) {
             continue;
           }
-          if (!boundsOverlap2d(emittedBounds, hull.bounds)) continue;
+          if (!boundsOverlap2d(scratchBounds, hull.bounds)) continue;
           let overlapsHull = false;
           if (hull.polygon === rampContact && surfaceIntersects(getEmittedQuad(), hull.polygon)) {
             overlapsHull = true;
           } else if (emittedConvex && hull.hull.length <= 16) {
-            const area = quadConvexArea(emittedConvex, hull.hull);
+            const area = convexQuadSeparatedFromConvex(emittedConvex, hull.hull)
+              ? 0
+              : quadConvexArea(emittedConvex, hull.hull);
             if (Math.abs(area - 1e-4) > 1e-8) overlapsHull = area > 1e-4;
             else overlapsHull = polygonsHaveAreaOverlap(getEmittedQuad(), hull.polygon);
           } else {
@@ -2843,18 +3113,20 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
                     : {}),
                   blockTargetTopY: round3(hull.renderY + SIDEWALK_RAMP_END_OFFSET_METRES),
                 }
-              : { ok: false, blockReason: "obstacle" };
+              : SLICE_BLOCK_OBSTACLE;
           }
         }
 
-        const prevSwCandidates = emittedSidewalkGrid.querySurfaceBounds(
-          emittedBounds.minX,
-          emittedBounds.minZ,
-          emittedBounds.maxX,
-          emittedBounds.maxZ,
+        const prevSwCount = emittedSidewalkGrid.querySurfaceBoundsInto(
+          scratchBounds.minX,
+          scratchBounds.minZ,
+          scratchBounds.maxX,
+          scratchBounds.maxZ,
+          swScratch,
+          0,
         );
-        for (let pi = 0; pi < prevSwCandidates.length; pi += 1) {
-          const prevSw = prevSwCandidates[pi]!;
+        for (let pi = 0; pi < prevSwCount; pi += 1) {
+          const prevSw = swScratch[pi]!;
           if (
             !sidewalksVerticallyConflict(
               road.elevationLayer,
@@ -2869,10 +3141,12 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
           ) {
             continue;
           }
-          if (!boundsOverlap2d(emittedBounds, prevSw.bounds)) continue;
+          if (!boundsOverlap2d(scratchBounds, prevSw.bounds)) continue;
           let overlapsPrev = false;
           if (emittedConvex && prevSw.convexFace) {
-            const area = quadConvexArea(emittedConvex, prevSw.convexFace);
+            const area = convexQuadSeparatedFromConvex(emittedConvex, prevSw.convexFace)
+              ? 0
+              : quadConvexArea(emittedConvex, prevSw.convexFace);
             if (Math.abs(area - 1e-4) > 1e-8) overlapsPrev = area > 1e-4;
             else overlapsPrev = polygonsHaveAreaOverlap(getEmittedQuad(), prevSw.polygon);
           } else {
@@ -2888,42 +3162,47 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
                 prevSw.renderY,
                 prevSw.structure,
               );
-            return {
-              ok: false,
-              blockReason: connectedCrossing ? "road" : "obstacle",
-              ...(connectedCrossing
-                ? { blockSource: "sidewalk" as const, blockTargetTopY: prevSw.deckTopY }
-                : {}),
-            };
+            return connectedCrossing
+              ? {
+                  ok: false,
+                  blockReason: "road",
+                  blockSource: "sidewalk" as const,
+                  blockTargetTopY: prevSw.deckTopY,
+                }
+              : SLICE_BLOCK_OBSTACLE;
           }
         }
 
         if (sameSideRawGrid) {
-          const sameSideCandidates = sameSideRawGrid.querySurfaceBounds(
-            emittedBounds.minX,
-            emittedBounds.minZ,
-            emittedBounds.maxX,
-            emittedBounds.maxZ,
+          const sameSideCount = sameSideRawGrid.querySurfaceBoundsInto(
+            scratchBounds.minX,
+            scratchBounds.minZ,
+            scratchBounds.maxX,
+            scratchBounds.maxZ,
+            rawScratch,
+            0,
           );
-          for (let si = 0; si < sameSideCandidates.length; si += 1) {
-            const prevRaw = sameSideCandidates[si]!;
+          for (let si = 0; si < sameSideCount; si += 1) {
+            const prevRaw = rawScratch[si]!;
             if (prevRaw.segIdx === segIdx) continue;
-            if (!boundsOverlap2d(emittedBounds, prevRaw.bounds)) continue;
+            if (!boundsOverlap2d(scratchBounds, prevRaw.bounds)) continue;
             let overlapsRaw = false;
             if (emittedConvex && prevRaw.convexFace) {
-              const area = quadConvexArea(emittedConvex, prevRaw.convexFace);
+              const area = convexQuadSeparatedFromConvex(emittedConvex, prevRaw.convexFace)
+                ? 0
+                : quadConvexArea(emittedConvex, prevRaw.convexFace);
               if (Math.abs(area - 1e-4) > 1e-8) overlapsRaw = area > 1e-4;
               else overlapsRaw = polygonsHaveAreaOverlap(getEmittedQuad(), prevRaw.polygon);
             } else {
               overlapsRaw = polygonsHaveAreaOverlap(getEmittedQuad(), prevRaw.polygon);
             }
             if (overlapsRaw) {
-              return { ok: false, blockReason: "obstacle" };
+              return SLICE_BLOCK_OBSTACLE;
             }
           }
         }
 
-        return { ok: true, blockReason: "none" };
+        return SLICE_OK;
       };
 
       const rawSlices: SidewalkSlice[] = [];
@@ -3662,48 +3941,80 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
           for (let i = 0; i < points.length - 1; i += 1) {
             const p0 = points[i]!;
             const p1 = points[i + 1]!;
-            const in0 = clonePos2(p0.inner);
-            const in1 = clonePos2(p1.inner);
-            const out1 = clonePos2(p1.outer);
-            const out0 = clonePos2(p0.outer);
-            const quadPoly = makeClosedQuad(in0, in1, out1, out0);
-            const quadBounds = quadBoundsOf(in0, in1, out1, out0);
+            scratchInA[0] = p0.inner[0];
+            scratchInA[1] = p0.inner[1];
+            scratchInB[0] = p1.inner[0];
+            scratchInB[1] = p1.inner[1];
+            scratchOutB[0] = p1.outer[0];
+            scratchOutB[1] = p1.outer[1];
+            scratchOutA[0] = p0.outer[0];
+            scratchOutA[1] = p0.outer[1];
+            const in0 = scratchInA;
+            const in1 = scratchInB;
+            const out1 = scratchOutB;
+            const out0 = scratchOutA;
             const quadMaxTopY = Math.max(
               raisedSidewalkPointSpanY(p0).maxY,
               raisedSidewalkPointSpanY(p1).maxY,
             );
-            const obsOut1 = lerp2(in1, out1, obsOuterFrac);
-            const obsOut0 = lerp2(in0, out0, obsOuterFrac);
-            const obsBounds = quadBoundsOf(in0, in1, obsOut1, obsOut0);
-            for (const obs of obstacleGrid.querySurfaceBounds(
-              obsBounds.minX,
-              obsBounds.minZ,
-              obsBounds.maxX,
-              obsBounds.maxZ,
-            )) {
-              if (
-                obstacleIntersectsQuadAtElevation(
-                  obs,
-                  in0,
-                  in1,
-                  obsOut1,
-                  obsOut0,
-                  obsBounds,
-                  runSubY,
-                  quadMaxTopY + SIDEWALK_PEDESTRIAN_HEADROOM_METRES,
-                )
-              ) {
-                return false;
+            const obsOut1x = in1[0] + (out1[0] - in1[0]) * obsOuterFrac;
+            const obsOut1z = in1[1] + (out1[1] - in1[1]) * obsOuterFrac;
+            const obsOut0x = in0[0] + (out0[0] - in0[0]) * obsOuterFrac;
+            const obsOut0z = in0[1] + (out0[1] - in0[1]) * obsOuterFrac;
+            scratchObsBounds.minX = Math.min(in0[0], in1[0], obsOut1x, obsOut0x);
+            scratchObsBounds.minZ = Math.min(in0[1], in1[1], obsOut1z, obsOut0z);
+            scratchObsBounds.maxX = Math.max(in0[0], in1[0], obsOut1x, obsOut0x);
+            scratchObsBounds.maxZ = Math.max(in0[1], in1[1], obsOut1z, obsOut0z);
+            const obsCount = obstacleGrid.querySurfaceBoundsInto(
+              scratchObsBounds.minX,
+              scratchObsBounds.minZ,
+              scratchObsBounds.maxX,
+              scratchObsBounds.maxZ,
+              obsScratch,
+              0,
+            );
+            if (obsCount > 0) {
+              scratchObsOutB[0] = obsOut1x;
+              scratchObsOutB[1] = obsOut1z;
+              scratchObsOutA[0] = obsOut0x;
+              scratchObsOutA[1] = obsOut0z;
+              const obsMaxY = quadMaxTopY + SIDEWALK_PEDESTRIAN_HEADROOM_METRES;
+              for (let oi = 0; oi < obsCount; oi += 1) {
+                if (
+                  obstacleIntersectsQuadAtElevation(
+                    obsScratch[oi]!,
+                    in0,
+                    in1,
+                    scratchObsOutB,
+                    scratchObsOutA,
+                    scratchObsBounds,
+                    runSubY,
+                    obsMaxY,
+                  )
+                ) {
+                  return false;
+                }
               }
             }
-            for (const prevSw of emittedSidewalkGrid.querySurfaceBounds(
-              quadBounds.minX,
-              quadBounds.minZ,
-              quadBounds.maxX,
-              quadBounds.maxZ,
-            )) {
+            scratchBounds.minX = Math.min(in0[0], in1[0], out1[0], out0[0]);
+            scratchBounds.minZ = Math.min(in0[1], in1[1], out1[1], out0[1]);
+            scratchBounds.maxX = Math.max(in0[0], in1[0], out1[0], out0[0]);
+            scratchBounds.maxZ = Math.max(in0[1], in1[1], out1[1], out0[1]);
+            const quadConvex = convexQuadFaceInto(in0, in1, out1, out0, scratchConvex4);
+            let quadPoly: PolygonGeometry | undefined;
+            const getQuadPoly = () => (quadPoly ??= makeClosedQuad(in0, in1, out1, out0));
+            const prevSwCount = emittedSidewalkGrid.querySurfaceBoundsInto(
+              scratchBounds.minX,
+              scratchBounds.minZ,
+              scratchBounds.maxX,
+              scratchBounds.maxZ,
+              swScratch,
+              0,
+            );
+            for (let pi = 0; pi < prevSwCount; pi += 1) {
+              const prevSw = swScratch[pi]!;
               if (
-                sidewalksVerticallyConflict(
+                !sidewalksVerticallyConflict(
                   road.elevationLayer,
                   roadRenderY,
                   runSubY,
@@ -3712,61 +4023,111 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
                   prevSw.renderY,
                   prevSw.minY,
                   prevSw.topY,
-                ) &&
-                boundsOverlap2d(quadBounds, prevSw.bounds) &&
-                polygonsHaveAreaOverlap(quadPoly, prevSw.polygon)
+                ) ||
+                !boundsOverlap2d(scratchBounds, prevSw.bounds)
               ) {
+                continue;
+              }
+              if (quadConvex && prevSw.convexFace) {
+                const area = convexQuadSeparatedFromConvex(quadConvex, prevSw.convexFace)
+                  ? 0
+                  : quadConvexArea(quadConvex, prevSw.convexFace);
+                if (area > 1e-4 + 1e-8) return false;
+                if (area < 1e-4 - 1e-8) continue;
+              }
+              if (polygonsHaveAreaOverlap(getQuadPoly(), prevSw.polygon)) {
                 return false;
               }
             }
             let quadTopTriangles: PolygonGeometry[] | undefined;
-            for (const other of roadQuadGrid.querySurfaceBounds(
-              quadBounds.minX,
-              quadBounds.minZ,
-              quadBounds.maxX,
-              quadBounds.maxZ,
-            )) {
+            let curbInsideChecked = false;
+            let curbInside = false;
+            const isRunCurbInside = () => {
+              if (!curbInsideChecked) {
+                curbInsideChecked = true;
+                if (quadConvex !== null) {
+                  curbInside =
+                    pointOnClosedSegment2d(p0.curb, in0, out0) &&
+                    pointOnClosedSegment2d(p1.curb, in1, out1);
+                }
+              }
+              return curbInside;
+            };
+            const roadCount = roadQuadGrid.querySurfaceBoundsInto(
+              scratchBounds.minX,
+              scratchBounds.minZ,
+              scratchBounds.maxX,
+              scratchBounds.maxZ,
+              roadScratch,
+              0,
+            );
+            for (let ri = 0; ri < roadCount; ri += 1) {
+              const other = roadScratch[ri]!;
               if (
-                decksVerticallyConflict(
+                !decksVerticallyConflict(
                   road.elevationLayer,
                   roadRenderY,
                   other.elevationLayer,
                   other.renderY,
                   runSubY,
                   quadMaxTopY,
-                ) &&
-                boundsOverlap2d(quadBounds, other.bounds) &&
-                (polygonsHaveAreaOverlap(quadPoly, other.polygon) ||
-                  (quadTopTriangles ??= [
-                    nonDegenerateTriangle(p0.inner, p1.inner, p1.curb),
-                    nonDegenerateTriangle(p0.inner, p1.curb, p0.curb),
-                    nonDegenerateTriangle(p0.curb, p1.curb, p1.outer),
-                    nonDegenerateTriangle(p0.curb, p1.outer, p0.outer),
-                  ].filter((tri): tri is PolygonGeometry => tri !== null)).some((tri) =>
-                    polygonsHaveAreaOverlap(tri, other.polygon),
-                  ))
+                ) ||
+                !boundsOverlap2d(scratchBounds, other.bounds)
+              ) {
+                continue;
+              }
+              if (quadConvex && other.convexFace) {
+                const area = convexQuadSeparatedFromConvex(quadConvex, other.convexFace)
+                  ? 0
+                  : quadConvexArea(quadConvex, other.convexFace);
+                if (area > 1e-4 + 1e-8) return false;
+                if (area < 1e-4 - 1e-8 && isRunCurbInside()) continue;
+              }
+              if (
+                polygonsHaveAreaOverlap(getQuadPoly(), other.polygon) ||
+                (quadTopTriangles ??= [
+                  nonDegenerateTriangle(in0, in1, p1.curb),
+                  nonDegenerateTriangle(in0, p1.curb, p0.curb),
+                  nonDegenerateTriangle(p0.curb, p1.curb, out1),
+                  nonDegenerateTriangle(p0.curb, out1, out0),
+                ].filter((tri): tri is PolygonGeometry => tri !== null)).some((tri) =>
+                  polygonsHaveAreaOverlap(tri, other.polygon),
+                )
               ) {
                 return false;
               }
             }
-            for (const hull of hullGrid.querySurfaceBounds(
-              quadBounds.minX,
-              quadBounds.minZ,
-              quadBounds.maxX,
-              quadBounds.maxZ,
-            )) {
+            const hullCount = hullGrid.querySurfaceBoundsInto(
+              scratchBounds.minX,
+              scratchBounds.minZ,
+              scratchBounds.maxX,
+              scratchBounds.maxZ,
+              hullScratch,
+              0,
+            );
+            for (let hi = 0; hi < hullCount; hi += 1) {
+              const hull = hullScratch[hi]!;
               if (
-                decksVerticallyConflict(
+                !decksVerticallyConflict(
                   road.elevationLayer,
                   roadRenderY,
                   hull.dominantRoad.elevationLayer,
                   hull.renderY,
                   runSubY,
                   quadMaxTopY,
-                ) &&
-                boundsOverlap2d(quadBounds, hull.bounds) &&
-                polygonsHaveAreaOverlap(quadPoly, hull.polygon)
+                ) ||
+                !boundsOverlap2d(scratchBounds, hull.bounds)
               ) {
+                continue;
+              }
+              if (quadConvex && hull.hull.length <= 16) {
+                const area = convexQuadSeparatedFromConvex(quadConvex, hull.hull)
+                  ? 0
+                  : quadConvexArea(quadConvex, hull.hull);
+                if (area > 1e-4 + 1e-8) return false;
+                if (area < 1e-4 - 1e-8) continue;
+              }
+              if (polygonsHaveAreaOverlap(getQuadPoly(), hull.polygon)) {
                 return false;
               }
             }
@@ -3846,6 +4207,7 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
           points: runPoints,
           bounds: { minX, minZ, maxX, maxZ },
         });
+        const hasCurbStrip = curbFrac > 1e-6 && curbFrac < 1 - 1e-6;
         for (let i = 0; i < runPoints.length - 1; i += 1) {
           const rp0 = runPoints[i]!;
           const rp1 = runPoints[i + 1]!;
@@ -3853,26 +4215,64 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
           const quadBounds = quadBoundsOf(rp0.inner, rp1.inner, rp1.outer, rp0.outer);
           const quadRing = quadPoly.coordinates[0]!;
           const triangles: IndexedSeamTriangle[] = [];
-          for (const strip of raisedSidewalkSegmentStrips(rp0, rp1, curbFrac)) {
-            if (isNonDegenerateTriangle(strip.a0, strip.a1, strip.b1)) {
-              triangles.push({
-                a: strip.a0,
-                ya: strip.yA0,
-                b: strip.a1,
-                yb: strip.yA1,
-                c: strip.b1,
-                yc: strip.yB1,
-              });
+          if (!rp0.seamProfile?.length && !rp1.seamProfile?.length) {
+            const y0 = rp0.topY;
+            const y1 = rp1.topY;
+            const pushQuadTris = (
+              a0: readonly [number, number],
+              a1: readonly [number, number],
+              b1: readonly [number, number],
+              b0: readonly [number, number],
+            ) => {
+              if (isNonDegenerateTriangle(a0, a1, b1)) {
+                triangles.push({
+                  a: a0 as Position2,
+                  ya: y0,
+                  b: a1 as Position2,
+                  yb: y1,
+                  c: b1 as Position2,
+                  yc: y1,
+                });
+              }
+              if (isNonDegenerateTriangle(a0, b1, b0)) {
+                triangles.push({
+                  a: a0 as Position2,
+                  ya: y0,
+                  b: b1 as Position2,
+                  yb: y1,
+                  c: b0 as Position2,
+                  yc: y0,
+                });
+              }
+            };
+            if (hasCurbStrip) {
+              pushQuadTris(rp0.inner, rp1.inner, rp1.curb, rp0.curb);
+              pushQuadTris(rp0.curb, rp1.curb, rp1.outer, rp0.outer);
+            } else {
+              pushQuadTris(rp0.inner, rp1.inner, rp1.outer, rp0.outer);
             }
-            if (isNonDegenerateTriangle(strip.a0, strip.b1, strip.b0)) {
-              triangles.push({
-                a: strip.a0,
-                ya: strip.yA0,
-                b: strip.b1,
-                yb: strip.yB1,
-                c: strip.b0,
-                yc: strip.yB0,
-              });
+          } else {
+            for (const strip of raisedSidewalkSegmentStrips(rp0, rp1, curbFrac)) {
+              if (isNonDegenerateTriangle(strip.a0, strip.a1, strip.b1)) {
+                triangles.push({
+                  a: strip.a0,
+                  ya: strip.yA0,
+                  b: strip.a1,
+                  yb: strip.yA1,
+                  c: strip.b1,
+                  yc: strip.yB1,
+                });
+              }
+              if (isNonDegenerateTriangle(strip.a0, strip.b1, strip.b0)) {
+                triangles.push({
+                  a: strip.a0,
+                  ya: strip.yA0,
+                  b: strip.b1,
+                  yb: strip.yB1,
+                  c: strip.b0,
+                  yc: strip.yB0,
+                });
+              }
             }
           }
           emittedSidewalkGrid.insert(
@@ -3914,7 +4314,21 @@ export function planRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
 
 interface SidewalkFace {
   poly: PolygonGeometry;
-  edges: { start: Position2; dx: number; dz: number; tolerance: number }[];
+  e0x: number;
+  e0z: number;
+  e0dx: number;
+  e0dz: number;
+  e0tol: number;
+  e1x: number;
+  e1z: number;
+  e1dx: number;
+  e1dz: number;
+  e1tol: number;
+  e2x: number;
+  e2z: number;
+  e2dx: number;
+  e2dz: number;
+  e2tol: number;
   bounds: ReturnType<typeof surfaceBounds>;
   a: Position2;
   y: number;
@@ -3927,6 +4341,12 @@ interface SidewalkFace {
 
 interface IndexedSidewalkQuad {
   faces: SidewalkFace[];
+  minX: number;
+  minZ: number;
+  maxX: number;
+  maxZ: number;
+  maxTopY: number;
+  sloped: boolean;
   origin: "source" | "estimated_procedural";
   elevationLayer: number;
   roadRenderY: number;
@@ -3977,26 +4397,6 @@ function sidewalkFace(
   const dz1 = winding * (p2[1] - p1[1]);
   const dx2 = winding * (p0[0] - p2[0]);
   const dz2 = winding * (p0[1] - p2[1]);
-  const edges = [
-    {
-      start: p0,
-      dx: dx0,
-      dz: dz0,
-      tolerance: SUPPORT_POINT_BOUNDARY_METRES * Math.hypot(dx0, dz0),
-    },
-    {
-      start: p1,
-      dx: dx1,
-      dz: dz1,
-      tolerance: SUPPORT_POINT_BOUNDARY_METRES * Math.hypot(dx1, dz1),
-    },
-    {
-      start: p2,
-      dx: dx2,
-      dz: dz2,
-      tolerance: SUPPORT_POINT_BOUNDARY_METRES * Math.hypot(dx2, dz2),
-    },
-  ];
   const slopeX = ((by - y) * vz - (cy - y) * uz) / det;
   const slopeZ = (ux * (cy - y) - vx * (by - y)) / det;
   const y0 = y + slopeX * (p0[0] - a[0]) + slopeZ * (p0[1] - a[1]);
@@ -4004,7 +4404,21 @@ function sidewalkFace(
   const y2 = y + slopeX * (p2[0] - a[0]) + slopeZ * (p2[1] - a[1]);
   return [
     {
-      edges,
+      e0x: p0[0],
+      e0z: p0[1],
+      e0dx: dx0,
+      e0dz: dz0,
+      e0tol: SUPPORT_POINT_BOUNDARY_METRES * Math.hypot(dx0, dz0),
+      e1x: p1[0],
+      e1z: p1[1],
+      e1dx: dx1,
+      e1dz: dz1,
+      e1tol: SUPPORT_POINT_BOUNDARY_METRES * Math.hypot(dx1, dz1),
+      e2x: p2[0],
+      e2z: p2[1],
+      e2dx: dx2,
+      e2dz: dz2,
+      e2tol: SUPPORT_POINT_BOUNDARY_METRES * Math.hypot(dx2, dz2),
       poly,
       bounds: {
         minX: Math.min(p0[0], p1[0], p2[0]),
@@ -4033,6 +4447,10 @@ interface DeckBoundsBox {
   layer: number;
   minY: number;
   maxY: number;
+  minCrossY: number;
+  maxCrossY: number;
+  minSupportY: number;
+  maxSupportY: number;
   minX: number;
   minZ: number;
   maxX: number;
@@ -4045,18 +4463,31 @@ function recordDeckBox(
   buckets: Map<string, DeckBoundsBox>,
   layer: number,
   roadRenderY: number,
+  minCrossY: number,
+  maxCrossY: number,
+  minSupportY: number,
+  maxSupportY: number,
   minX: number,
   minZ: number,
   maxX: number,
   maxZ: number,
   isEstimated: boolean,
+  groupId?: string,
 ) {
-  const key = `${layer}:${Math.floor(roadRenderY / SAME_ELEVATION_TOLERANCE_METRES)}`;
+  const bucketY = Math.floor(roadRenderY / SAME_ELEVATION_TOLERANCE_METRES);
+  const key =
+    groupId && (layer !== 0 || isRaisedRoadDeck(layer, roadRenderY))
+      ? `${layer}:${bucketY}:${groupId}`
+      : `${layer}:${bucketY}`;
   const pad = 0.02;
   const existing = buckets.get(key);
   if (existing) {
     if (roadRenderY < existing.minY) existing.minY = roadRenderY;
     if (roadRenderY > existing.maxY) existing.maxY = roadRenderY;
+    if (minCrossY < existing.minCrossY) existing.minCrossY = minCrossY;
+    if (maxCrossY > existing.maxCrossY) existing.maxCrossY = maxCrossY;
+    if (minSupportY < existing.minSupportY) existing.minSupportY = minSupportY;
+    if (maxSupportY > existing.maxSupportY) existing.maxSupportY = maxSupportY;
     if (minX - pad < existing.minX) existing.minX = minX - pad;
     if (minZ - pad < existing.minZ) existing.minZ = minZ - pad;
     if (maxX + pad > existing.maxX) existing.maxX = maxX + pad;
@@ -4068,6 +4499,10 @@ function recordDeckBox(
       layer,
       minY: roadRenderY,
       maxY: roadRenderY,
+      minCrossY,
+      maxCrossY,
+      minSupportY,
+      maxSupportY,
       minX: minX - pad,
       minZ: minZ - pad,
       maxX: maxX + pad,
@@ -4075,6 +4510,32 @@ function recordDeckBox(
       hasSource: !isEstimated,
       hasEstimated: isEstimated,
     });
+  }
+}
+
+function accumulateSupportFootBand(
+  boxes: readonly DeckBoundsBox[] | undefined,
+  y: number,
+  layer: number,
+  includeEstimated: boolean,
+  band: { minFootY: number; maxFootY: number },
+) {
+  if (!boxes) {
+    band.minFootY = -Infinity;
+    band.maxFootY = Infinity;
+    return;
+  }
+  for (let i = 0; i < boxes.length; i += 1) {
+    const b = boxes[i]!;
+    if (!includeEstimated && !b.hasSource) continue;
+    if (
+      b.layer === layer &&
+      b.maxY >= y - SAME_ELEVATION_TOLERANCE_METRES &&
+      b.minY <= y + SAME_ELEVATION_TOLERANCE_METRES
+    ) {
+      if (b.minSupportY < band.minFootY) band.minFootY = b.minSupportY;
+      if (b.maxSupportY > band.maxFootY) band.maxFootY = b.maxSupportY;
+    }
   }
 }
 
@@ -4089,8 +4550,11 @@ function deckBoxesHaveCrossing(
   y1: number,
   layer1: number,
   includeEstimated: boolean,
+  minFootY = -Infinity,
+  maxFootY = Infinity,
 ): boolean {
   if (!boxes) return true;
+  const maxHeadY = maxFootY + SIDEWALK_PEDESTRIAN_HEADROOM_METRES;
   for (let i = 0; i < boxes.length; i += 1) {
     const b = boxes[i]!;
     if (!includeEstimated && !b.hasSource) continue;
@@ -4104,6 +4568,7 @@ function deckBoxesHaveCrossing(
     ) {
       continue;
     }
+    if (b.maxCrossY <= minFootY || b.minCrossY >= maxHeadY) continue;
     if (b.maxX >= minX && b.minX <= maxX && b.maxZ >= minZ && b.minZ <= maxZ) {
       return true;
     }
@@ -4218,8 +4683,8 @@ function sidewalkContactFaces(cap: SidewalkEdge, edge: SidewalkEdge, dx: number,
 export function createRaisedSidewalkElevationIndex(
   plan: RaisedSidewalkPlan,
 ): RaisedSidewalkElevationIndex {
-  const grid = new SpatialGrid<IndexedSidewalkQuad>(SIDEWALK_STEP_METRES);
-  const edges = new SpatialGrid<SidewalkEdge>(4);
+  const grid = new SpatialGrid<IndexedSidewalkQuad>(SIDEWALK_STEP_METRES, true);
+  const edges = new SpatialGrid<SidewalkEdge>(4, true);
   const deckBuckets = new Map<string, DeckBoundsBox>();
   const caps: Array<{ edge: SidewalkEdge; dx: number; dz: number }> = [];
   const addFaces = (faces: SidewalkFace[], run: RaisedSidewalkRun, origin = run.origin) => {
@@ -4227,16 +4692,27 @@ export function createRaisedSidewalkElevationIndex(
     let minX = Infinity,
       minZ = Infinity,
       maxX = -Infinity,
-      maxZ = -Infinity;
+      maxZ = -Infinity,
+      minFaceY = Infinity,
+      maxFaceY = -Infinity;
     for (let i = 0; i < faces.length; i += 1) {
-      const fb = faces[i]!.bounds;
+      const f = faces[i]!;
+      const fb = f.bounds;
       if (fb.minX < minX) minX = fb.minX;
       if (fb.minZ < minZ) minZ = fb.minZ;
       if (fb.maxX > maxX) maxX = fb.maxX;
       if (fb.maxZ > maxZ) maxZ = fb.maxZ;
+      if (f.minY < minFaceY) minFaceY = f.minY;
+      if (f.maxY > maxFaceY) maxFaceY = f.maxY;
     }
     grid.insert(minX - EPSILON, minZ - EPSILON, maxX + EPSILON, maxZ + EPSILON, {
       faces,
+      minX: minX - EPSILON,
+      minZ: minZ - EPSILON,
+      maxX: maxX + EPSILON,
+      maxZ: maxZ + EPSILON,
+      maxTopY: maxFaceY,
+      sloped: maxFaceY - minFaceY > 1e-9,
       origin,
       elevationLayer: run.elevationLayer,
       roadRenderY: run.roadRenderY,
@@ -4245,11 +4721,16 @@ export function createRaisedSidewalkElevationIndex(
       deckBuckets,
       run.elevationLayer,
       run.roadRenderY,
+      minFaceY,
+      maxFaceY,
+      minFaceY,
+      maxFaceY,
       minX - EPSILON,
       minZ - EPSILON,
       maxX + EPSILON,
       maxZ + EPSILON,
       origin === "estimated_procedural",
+      run.roadId,
     );
   };
   const addEdge = (
@@ -4274,21 +4755,109 @@ export function createRaisedSidewalkElevationIndex(
       if (len > EPSILON) caps.push({ edge, dx: dx / len, dz: dz / len });
     }
   };
+  const addStrip = (
+    run: RaisedSidewalkRun,
+    a0: Position2,
+    yA0: number,
+    a1: Position2,
+    yA1: number,
+    b1: Position2,
+    yB1: number,
+    b0: Position2,
+    yB0: number,
+    isFirstStrip: boolean,
+    isLastStrip: boolean,
+    isFirstSeg: boolean,
+    isLastSeg: boolean,
+  ) => {
+    const f1 = sidewalkFace(run.roadRenderY, a0, yA0, a1, yA1, b1, yB1);
+    const f2 = sidewalkFace(run.roadRenderY, a0, yA0, b1, yB1, b0, yB0);
+    if (f1.length && f2.length) addFaces([f1[0]!, f2[0]!], run);
+    else if (f1.length) addFaces(f1, run);
+    else if (f2.length) addFaces(f2, run);
+    if (isFirstStrip) addEdge(a0, yA0, a1, yA1, b1, run);
+    if (isLastStrip) addEdge(b0, yB0, b1, yB1, a1, run);
+    if (isFirstSeg) addEdge(a0, yA0, b0, yB0, a1, run, true);
+    if (isLastSeg) addEdge(a1, yA1, b1, yB1, a0, run, true);
+  };
   for (const run of plan.runs) {
     const curbFrac = run.width > 1e-6 ? run.curbWidth / run.width : 0;
-    for (let i = 0; i < run.points.length - 1; i++) {
-      const strips = raisedSidewalkSegmentStrips(run.points[i]!, run.points[i + 1]!, curbFrac);
-      for (let j = 0; j < strips.length; j++) {
-        const s = strips[j]!;
-        const f1 = sidewalkFace(run.roadRenderY, s.a0, s.yA0, s.a1, s.yA1, s.b1, s.yB1);
-        const f2 = sidewalkFace(run.roadRenderY, s.a0, s.yA0, s.b1, s.yB1, s.b0, s.yB0);
-        if (f1.length && f2.length) addFaces([f1[0]!, f2[0]!], run);
-        else if (f1.length) addFaces(f1, run);
-        else if (f2.length) addFaces(f2, run);
-        if (j === 0) addEdge(s.a0, s.yA0, s.a1, s.yA1, s.b1, run);
-        if (j === strips.length - 1) addEdge(s.b0, s.yB0, s.b1, s.yB1, s.a1, run);
-        if (i === 0) addEdge(s.a0, s.yA0, s.b0, s.yB0, s.a1, run, true);
-        if (i === run.points.length - 2) addEdge(s.a1, s.yA1, s.b1, s.yB1, s.a0, run, true);
+    const hasCurb = curbFrac > 1e-6 && curbFrac < 1 - 1e-6;
+    const lastSeg = run.points.length - 2;
+    for (let i = 0; i <= lastSeg; i++) {
+      const p0 = run.points[i]!;
+      const p1 = run.points[i + 1]!;
+      const isFirstSeg = i === 0;
+      const isLastSeg = i === lastSeg;
+      if (!p0.seamProfile?.length && !p1.seamProfile?.length) {
+        if (hasCurb) {
+          addStrip(
+            run,
+            p0.inner as Position2,
+            p0.topY,
+            p1.inner as Position2,
+            p1.topY,
+            p1.curb as Position2,
+            p1.topY,
+            p0.curb as Position2,
+            p0.topY,
+            true,
+            false,
+            isFirstSeg,
+            isLastSeg,
+          );
+          addStrip(
+            run,
+            p0.curb as Position2,
+            p0.topY,
+            p1.curb as Position2,
+            p1.topY,
+            p1.outer as Position2,
+            p1.topY,
+            p0.outer as Position2,
+            p0.topY,
+            false,
+            true,
+            isFirstSeg,
+            isLastSeg,
+          );
+        } else {
+          addStrip(
+            run,
+            p0.inner as Position2,
+            p0.topY,
+            p1.inner as Position2,
+            p1.topY,
+            p1.outer as Position2,
+            p1.topY,
+            p0.outer as Position2,
+            p0.topY,
+            true,
+            true,
+            isFirstSeg,
+            isLastSeg,
+          );
+        }
+      } else {
+        const strips = raisedSidewalkSegmentStrips(p0, p1, curbFrac);
+        for (let j = 0; j < strips.length; j++) {
+          const s = strips[j]!;
+          addStrip(
+            run,
+            s.a0,
+            s.yA0,
+            s.a1,
+            s.yA1,
+            s.b1,
+            s.yB1,
+            s.b0,
+            s.yB0,
+            j === 0,
+            j === strips.length - 1,
+            isFirstSeg,
+            isLastSeg,
+          );
+        }
       }
     }
   }
@@ -4330,33 +4899,66 @@ function sampleRaisedSidewalkFace(
   const grid = raisedSidewalkIndexGrids.get(index);
   if (!grid) return null;
   const quads = grid.queryXZ(x, z);
+  const qLen = quads.length;
+  if (qLen === 0) return null;
   let closest = Infinity;
+  let maxMatchedDy = -1;
   let best: SidewalkFace | null = null;
   let bestY = -Infinity;
-  // Fix the nearest deck before ranking tied faces, so the tie band cannot drift.
-  for (let pass = 0; pass < 2; pass++) {
-    for (const q of quads) {
-      if (!includeEstimated && q.origin === "estimated_procedural") continue;
-      if (expectedLayer !== undefined && q.elevationLayer !== expectedLayer) continue;
-      const dy = expectedRoadY === undefined ? 0 : Math.abs(q.roadRenderY - expectedRoadY);
-      if (dy > SAME_ELEVATION_TOLERANCE_METRES || dy > closest + ELEVATION_TIE_EPSILON_METRES)
-        continue;
-      if (pass === 0 && dy >= closest) continue;
-      for (const face of q.faces) {
-        if (!supportPointInFace(x, z, face)) continue;
-        if (pass === 0) {
-          closest = dy;
-          break;
-        }
-        const height = faceHeight(face, x, z);
-        if (height > bestY || (height === bestY && best && face.roadRenderY > best.roadRenderY)) {
-          best = face;
-          bestY = height;
-        }
-      }
-      if (pass === 0 && closest === 0) break;
+  // Single pass handles every non-overlapping or tied deck; fall back to pass 1 only if a tighter deck appears after a wider match.
+  for (let qi = 0; qi < qLen; qi += 1) {
+    const q = quads[qi]!;
+    if (x < q.minX || x > q.maxX || z < q.minZ || z > q.maxZ) continue;
+    if (!includeEstimated && q.origin === "estimated_procedural") continue;
+    if (expectedLayer !== undefined && q.elevationLayer !== expectedLayer) continue;
+    const dy = expectedRoadY === undefined ? 0 : Math.abs(q.roadRenderY - expectedRoadY);
+    if (dy > SAME_ELEVATION_TOLERANCE_METRES || dy > closest + ELEVATION_TIE_EPSILON_METRES)
+      continue;
+    if (
+      best !== null &&
+      closest === 0 &&
+      (q.sloped
+        ? q.maxTopY + 1e-4 < bestY
+        : q.maxTopY < bestY || (q.maxTopY === bestY && q.roadRenderY <= best.roadRenderY))
+    ) {
+      continue;
     }
-    if (closest === Infinity) return null;
+    const faces = q.faces;
+    for (let fi = 0; fi < faces.length; fi += 1) {
+      const face = faces[fi]!;
+      if (!supportPointInFace(x, z, face)) continue;
+      if (dy < closest) closest = dy;
+      if (dy > maxMatchedDy) maxMatchedDy = dy;
+      const height = faceHeight(face, x, z);
+      if (height > bestY || (height === bestY && best && face.roadRenderY > best.roadRenderY)) {
+        best = face;
+        bestY = height;
+      }
+    }
+  }
+  if (closest === Infinity || maxMatchedDy <= closest + ELEVATION_TIE_EPSILON_METRES) {
+    return best;
+  }
+  best = null;
+  bestY = -Infinity;
+  const maxAllowedDy = closest + ELEVATION_TIE_EPSILON_METRES;
+  for (let qi = 0; qi < qLen; qi += 1) {
+    const q = quads[qi]!;
+    if (x < q.minX || x > q.maxX || z < q.minZ || z > q.maxZ) continue;
+    if (!includeEstimated && q.origin === "estimated_procedural") continue;
+    if (expectedLayer !== undefined && q.elevationLayer !== expectedLayer) continue;
+    const dy = expectedRoadY === undefined ? 0 : Math.abs(q.roadRenderY - expectedRoadY);
+    if (dy > maxAllowedDy) continue;
+    const faces = q.faces;
+    for (let fi = 0; fi < faces.length; fi += 1) {
+      const face = faces[fi]!;
+      if (!supportPointInFace(x, z, face)) continue;
+      const height = faceHeight(face, x, z);
+      if (height > bestY || (height === bestY && best && face.roadRenderY > best.roadRenderY)) {
+        best = face;
+        bestY = height;
+      }
+    }
   }
   return best;
 }
@@ -4534,9 +5136,89 @@ interface SignalHullPiece {
   covers: readonly IndexedRoadSurface[];
 }
 
+interface ConvexPolyEdges {
+  readonly count: 3 | 4;
+  readonly e0x: number;
+  readonly e0z: number;
+  readonly e0dx: number;
+  readonly e0dz: number;
+  readonly e0tol: number;
+  readonly e1x: number;
+  readonly e1z: number;
+  readonly e1dx: number;
+  readonly e1dz: number;
+  readonly e1tol: number;
+  readonly e2x: number;
+  readonly e2z: number;
+  readonly e2dx: number;
+  readonly e2dz: number;
+  readonly e2tol: number;
+  readonly e3x: number;
+  readonly e3z: number;
+  readonly e3dx: number;
+  readonly e3dz: number;
+  readonly e3tol: number;
+}
+
+function buildConvexPolyEdges(poly: PolygonGeometry): ConvexPolyEdges | undefined {
+  if (poly.coordinates.length !== 1) return undefined;
+  const ring = poly.coordinates[0];
+  if (!ring || ring.length < 4 || ring.length > 5) return undefined;
+  const closed = samePos2(ring[0]!, ring[ring.length - 1]!);
+  const n = closed ? ring.length - 1 : ring.length;
+  if (n !== 3 && n !== 4) return undefined;
+  let orientation = 0;
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i]!;
+    const b = ring[(i + 1) % n]!;
+    const c = ring[(i + 2) % n]!;
+    const turn = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if (!Number.isFinite(turn) || Math.abs(turn) <= EPSILON || turn * orientation < 0)
+      return undefined;
+    orientation = turn;
+  }
+  const w = orientation > 0 ? 1 : -1;
+  const p0 = ring[0]!;
+  const p1 = ring[1]!;
+  const p2 = ring[2]!;
+  const p3 = n === 4 ? ring[3]! : p0;
+  const dx0 = w * (p1[0] - p0[0]);
+  const dz0 = w * (p1[1] - p0[1]);
+  const dx1 = w * (p2[0] - p1[0]);
+  const dz1 = w * (p2[1] - p1[1]);
+  const dx2 = w * (p3[0] - p2[0]);
+  const dz2 = w * (p3[1] - p2[1]);
+  const dx3 = n === 4 ? w * (p0[0] - p3[0]) : 0;
+  const dz3 = n === 4 ? w * (p0[1] - p3[1]) : 0;
+  return {
+    count: n,
+    e0x: p0[0],
+    e0z: p0[1],
+    e0dx: dx0,
+    e0dz: dz0,
+    e0tol: SUPPORT_POINT_BOUNDARY_METRES * Math.hypot(dx0, dz0),
+    e1x: p1[0],
+    e1z: p1[1],
+    e1dx: dx1,
+    e1dz: dz1,
+    e1tol: SUPPORT_POINT_BOUNDARY_METRES * Math.hypot(dx1, dz1),
+    e2x: p2[0],
+    e2z: p2[1],
+    e2dx: dx2,
+    e2dz: dz2,
+    e2tol: SUPPORT_POINT_BOUNDARY_METRES * Math.hypot(dx2, dz2),
+    e3x: p3[0],
+    e3z: p3[1],
+    e3dx: dx3,
+    e3dz: dz3,
+    e3tol: n === 4 ? SUPPORT_POINT_BOUNDARY_METRES * Math.hypot(dx3, dz3) : 0,
+  };
+}
+
 interface IndexedRoadSurface {
   signalPieces?: Position2[][];
   hullPieces?: SignalHullPiece[];
+  convexEdges?: ConvexPolyEdges;
   roadId?: string;
   segAx?: number;
   segAz?: number;
@@ -4650,11 +5332,13 @@ function insertPolylineStripSurface(
       edgeB[i]!,
     )) {
       const bounds = surfaceBounds(poly);
+      const convexEdges = buildConvexPolyEdges(poly);
       grid.insert(bounds.minX - 0.01, bounds.minZ - 0.01, bounds.maxX + 0.01, bounds.maxZ + 0.01, {
         roadId,
         ...(isCarriageway
           ? { signalPieces: convexSurfacePieces(poly).map(cleanConvexPolygon) }
           : {}),
+        ...(convexEdges ? { convexEdges } : {}),
         segAx: segA[0],
         segAz: segA[1],
         segBx: segB[0],
@@ -4672,18 +5356,23 @@ function insertPolylineStripSurface(
         deckBuckets,
         elevationLayer,
         roadRenderY,
+        renderY,
+        renderY,
+        renderY + ROAD_AGENT_LIFT_METRES,
+        renderY + ROAD_AGENT_LIFT_METRES,
         bounds.minX - 0.01,
         bounds.minZ - 0.01,
         bounds.maxX + 0.01,
         bounds.maxZ + 0.01,
         !isCarriageway && sidewalkOrigin === "estimated_procedural",
+        roadId,
       );
     }
   }
 }
 
 export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
-  const grid = new SpatialGrid<IndexedRoadSurface>(SIDEWALK_STEP_METRES);
+  const grid = new SpatialGrid<IndexedRoadSurface>(SIDEWALK_STEP_METRES, true);
   const deckBuckets = new Map<string, DeckBoundsBox>();
   let surfaceCapacity = 0;
   let maxSignalVertices = 4;
@@ -4712,6 +5401,7 @@ export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
   }
   for (const piece of getCachedStructureSidewalks(world)) {
     surfaceCapacity++;
+    const convexEdges = buildConvexPolyEdges(piece.polygon);
     grid.insert(
       piece.bounds.minX - 0.01,
       piece.bounds.minZ - 0.01,
@@ -4719,6 +5409,7 @@ export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
       piece.bounds.maxZ + 0.01,
       {
         roadId: piece.roadId,
+        ...(convexEdges ? { convexEdges } : {}),
         segAx: piece.segAx,
         segAz: piece.segAz,
         segBx: piece.segBx,
@@ -4737,11 +5428,16 @@ export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
       deckBuckets,
       piece.elevationLayer,
       piece.roadRenderY,
+      piece.renderY,
+      piece.renderY,
+      piece.renderY + ROAD_AGENT_LIFT_METRES,
+      piece.renderY + ROAD_AGENT_LIFT_METRES,
       piece.bounds.minX - 0.01,
       piece.bounds.minZ - 0.01,
       piece.bounds.maxX + 0.01,
       piece.bounds.maxZ + 0.01,
       piece.origin === "estimated_procedural",
+      piece.roadId,
     );
   }
   for (const hull of computeRoadJunctionHulls(world.roads)) {
@@ -4805,6 +5501,7 @@ export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
       maxSignalVertices = Math.max(maxSignalVertices, part.vertices.length);
     }
     surfaceCapacity++;
+    const hullConvexEdges = buildConvexPolyEdges(hull.polygon);
     grid.insert(
       hull.bounds.minX - 0.01,
       hull.bounds.minZ - 0.01,
@@ -4813,6 +5510,7 @@ export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
       {
         hullEndpoints,
         hullPieces: pieces,
+        ...(hullConvexEdges ? { convexEdges: hullConvexEdges } : {}),
         poly: hull.polygon,
         bounds: hull.bounds,
         elevationLayer: hull.dominantRoad.elevationLayer,
@@ -4826,11 +5524,16 @@ export function createRoadSurfaceIndex(world: WorldData): RoadSurfaceIndex {
       deckBuckets,
       hull.dominantRoad.elevationLayer,
       hull.renderY,
+      hull.renderY,
+      hull.renderY,
+      hull.renderY + ROAD_AGENT_LIFT_METRES,
+      hull.renderY + ROAD_AGENT_LIFT_METRES,
       hull.bounds.minX - 0.01,
       hull.bounds.minZ - 0.01,
       hull.bounds.maxX + 0.01,
       hull.bounds.maxZ + 0.01,
       false,
+      hull.dominantRoad.localId,
     );
   }
   const index: RoadSurfaceIndex = Object.freeze({});
@@ -4891,21 +5594,42 @@ export function matchesRoadDeck(
 const SUPPORT_POINT_BOUNDARY_METRES = 1e-11;
 
 function supportPointInFace(x: number, z: number, f: SidewalkFace): boolean {
+  const b = f.bounds;
+  if (x < b.minX - EPSILON || x > b.maxX + EPSILON || z < b.minZ - EPSILON || z > b.maxZ + EPSILON)
+    return false;
+  const c0 = f.e0dx * (z - f.e0z) - f.e0dz * (x - f.e0x);
+  if (Math.abs(c0) <= f.e0tol) return supportPointInPolygon(x, z, f.poly, b);
+  const c1 = f.e1dx * (z - f.e1z) - f.e1dz * (x - f.e1x);
+  if (Math.abs(c1) <= f.e1tol) return supportPointInPolygon(x, z, f.poly, b);
+  const c2 = f.e2dx * (z - f.e2z) - f.e2dz * (x - f.e2x);
+  if (Math.abs(c2) <= f.e2tol) return supportPointInPolygon(x, z, f.poly, b);
+  return c0 >= 0 && c1 >= 0 && c2 >= 0;
+}
+
+function supportPointInConvexPoly(
+  x: number,
+  z: number,
+  ce: ConvexPolyEdges,
+  poly: PolygonGeometry,
+  bounds: ReturnType<typeof surfaceBounds>,
+): boolean {
   if (
-    x < f.bounds.minX - EPSILON ||
-    x > f.bounds.maxX + EPSILON ||
-    z < f.bounds.minZ - EPSILON ||
-    z > f.bounds.maxZ + EPSILON
+    x < bounds.minX - EPSILON ||
+    x > bounds.maxX + EPSILON ||
+    z < bounds.minZ - EPSILON ||
+    z > bounds.maxZ + EPSILON
   )
     return false;
-  let outside = false;
-  for (let i = 0; i < f.edges.length; i++) {
-    const e = f.edges[i]!;
-    const cross = e.dx * (z - e.start[1]) - e.dz * (x - e.start[0]);
-    if (Math.abs(cross) <= e.tolerance) return supportPointInPolygon(x, z, f.poly, f.bounds);
-    if (cross < 0) outside = true;
-  }
-  return !outside;
+  const c0 = ce.e0dx * (z - ce.e0z) - ce.e0dz * (x - ce.e0x);
+  if (Math.abs(c0) <= ce.e0tol) return supportPointInPolygon(x, z, poly, bounds);
+  const c1 = ce.e1dx * (z - ce.e1z) - ce.e1dz * (x - ce.e1x);
+  if (Math.abs(c1) <= ce.e1tol) return supportPointInPolygon(x, z, poly, bounds);
+  const c2 = ce.e2dx * (z - ce.e2z) - ce.e2dz * (x - ce.e2x);
+  if (Math.abs(c2) <= ce.e2tol) return supportPointInPolygon(x, z, poly, bounds);
+  if (ce.count === 3) return c0 >= 0 && c1 >= 0 && c2 >= 0;
+  const c3 = ce.e3dx * (z - ce.e3z) - ce.e3dz * (x - ce.e3x);
+  if (Math.abs(c3) <= ce.e3tol) return supportPointInPolygon(x, z, poly, bounds);
+  return c0 >= 0 && c1 >= 0 && c2 >= 0 && c3 >= 0;
 }
 
 function supportPointInPolygon(
@@ -4944,7 +5668,9 @@ function roadSurfaceMatchesEntry(
   ) {
     return false;
   }
-  return supportPointInPolygon(x, z, entry.poly, entry.bounds);
+  return entry.convexEdges
+    ? supportPointInConvexPoly(x, z, entry.convexEdges, entry.poly, entry.bounds)
+    : supportPointInPolygon(x, z, entry.poly, entry.bounds);
 }
 
 function accumulateCarriagewayMask(
@@ -5112,36 +5838,73 @@ function sampleRoadSurfaceByFilter(
   const grid = roadSurfaceIndexGrids.get(index);
   if (!grid) return null;
   const entries = grid.queryXZ(x, z);
+  const eLen = entries.length;
+  if (eLen === 0) return null;
   let best: IndexedRoadSurface | null = null;
   let closest = Infinity;
-  for (let pass = 0; pass < 2; pass++) {
-    for (const entry of entries) {
-      const dy = expectedRoadY === undefined ? 0 : Math.abs(entry.roadRenderY - expectedRoadY);
-      if (pass === 0 ? dy >= closest : dy > closest + ELEVATION_TIE_EPSILON_METRES) continue;
-      if (
-        !roadSurfaceMatchesEntry(
-          entry,
-          x,
-          z,
-          expectedRoadY,
-          expectedLayer,
-          surfaceMode,
-          includeEstimatedSidewalks,
-        )
-      )
-        continue;
-      if (pass === 0) {
-        closest = dy;
-        if (dy === 0) break;
-      } else if (
-        best === null ||
-        entry.renderY > best.renderY ||
-        (entry.renderY === best.renderY && entry.isCarriageway && !best.isCarriageway)
-      ) {
-        best = entry;
-      }
+  let maxMatchedDy = -1;
+  for (let i = 0; i < eLen; i += 1) {
+    const entry = entries[i]!;
+    const dy = expectedRoadY === undefined ? 0 : Math.abs(entry.roadRenderY - expectedRoadY);
+    if (dy > closest + ELEVATION_TIE_EPSILON_METRES) continue;
+    if (
+      best !== null &&
+      closest === 0 &&
+      (entry.renderY < best.renderY ||
+        (entry.renderY === best.renderY && (!entry.isCarriageway || best.isCarriageway)))
+    ) {
+      continue;
     }
-    if (closest === Infinity) return null;
+    if (
+      !roadSurfaceMatchesEntry(
+        entry,
+        x,
+        z,
+        expectedRoadY,
+        expectedLayer,
+        surfaceMode,
+        includeEstimatedSidewalks,
+      )
+    )
+      continue;
+    if (dy < closest) closest = dy;
+    if (dy > maxMatchedDy) maxMatchedDy = dy;
+    if (
+      best === null ||
+      entry.renderY > best.renderY ||
+      (entry.renderY === best.renderY && entry.isCarriageway && !best.isCarriageway)
+    ) {
+      best = entry;
+    }
+  }
+  if (closest === Infinity || maxMatchedDy <= closest + ELEVATION_TIE_EPSILON_METRES) {
+    return best;
+  }
+  best = null;
+  const maxAllowedDy = closest + ELEVATION_TIE_EPSILON_METRES;
+  for (let i = 0; i < eLen; i += 1) {
+    const entry = entries[i]!;
+    const dy = expectedRoadY === undefined ? 0 : Math.abs(entry.roadRenderY - expectedRoadY);
+    if (dy > maxAllowedDy) continue;
+    if (
+      !roadSurfaceMatchesEntry(
+        entry,
+        x,
+        z,
+        expectedRoadY,
+        expectedLayer,
+        surfaceMode,
+        includeEstimatedSidewalks,
+      )
+    )
+      continue;
+    if (
+      best === null ||
+      entry.renderY > best.renderY ||
+      (entry.renderY === best.renderY && entry.isCarriageway && !best.isCarriageway)
+    ) {
+      best = entry;
+    }
   }
   return best;
 }
@@ -5887,10 +6650,28 @@ export function hasCrossingDeckInBounds(
   layer1: number,
   estimated: boolean,
 ): boolean {
+  const rsBoxes = rs ? roadSurfaceIndexDeckBoxes.get(rs) : undefined;
+  const swBoxes = sw ? raisedSidewalkIndexDeckBoxes.get(sw) : undefined;
+  let minFootY = -Infinity;
+  let maxFootY = Infinity;
+  if (rs && y0 === y1 && layer0 === layer1) {
+    const band = { minFootY: Infinity, maxFootY: -Infinity };
+    if (!isRaisedRoadDeck(layer0, y0)) {
+      const groundY = groundSurfaceElevation(rs) + ROAD_AGENT_LIFT_METRES;
+      band.minFootY = groundY;
+      band.maxFootY = groundY;
+    }
+    accumulateSupportFootBand(rsBoxes, y0, layer0, estimated, band);
+    if (sw) accumulateSupportFootBand(swBoxes, y0, layer0, estimated, band);
+    if (band.minFootY <= band.maxFootY) {
+      minFootY = band.minFootY;
+      maxFootY = band.maxFootY;
+    }
+  }
   if (
     rs &&
     deckBoxesHaveCrossing(
-      roadSurfaceIndexDeckBoxes.get(rs),
+      rsBoxes,
       minX,
       minZ,
       maxX,
@@ -5900,6 +6681,8 @@ export function hasCrossingDeckInBounds(
       y1,
       layer1,
       estimated,
+      minFootY,
+      maxFootY,
     )
   ) {
     return true;
@@ -5907,7 +6690,7 @@ export function hasCrossingDeckInBounds(
   if (
     sw &&
     deckBoxesHaveCrossing(
-      raisedSidewalkIndexDeckBoxes.get(sw),
+      swBoxes,
       minX,
       minZ,
       maxX,
@@ -5917,6 +6700,8 @@ export function hasCrossingDeckInBounds(
       y1,
       layer1,
       estimated,
+      minFootY,
+      maxFootY,
     )
   ) {
     return true;
@@ -5942,8 +6727,22 @@ export function isWalkerLaneStepClear(
   const minZ = Math.min(a.z, b.z) - pad;
   const maxX = Math.max(a.x, b.x) + pad;
   const maxZ = Math.max(a.z, b.z) + pad;
+  const rsBoxes = roadSurfaceIndexDeckBoxes.get(rs);
+  const swBoxes = sw !== null ? raisedSidewalkIndexDeckBoxes.get(sw) : undefined;
+  const band = { minFootY: Infinity, maxFootY: -Infinity };
+  if (!isRaisedRoadDeck(expectedLayer, expectedRoadY)) {
+    const groundY = groundSurfaceElevation(rs) + ROAD_AGENT_LIFT_METRES;
+    band.minFootY = groundY;
+    band.maxFootY = groundY;
+  }
+  accumulateSupportFootBand(rsBoxes, expectedRoadY, expectedLayer, estimated, band);
+  if (sw !== null) {
+    accumulateSupportFootBand(swBoxes, expectedRoadY, expectedLayer, estimated, band);
+  }
+  const minFootY = band.minFootY <= band.maxFootY ? band.minFootY : -Infinity;
+  const maxFootY = band.minFootY <= band.maxFootY ? band.maxFootY : Infinity;
   const rsHasCrossing = deckBoxesHaveCrossing(
-    roadSurfaceIndexDeckBoxes.get(rs),
+    rsBoxes,
     minX,
     minZ,
     maxX,
@@ -5953,11 +6752,13 @@ export function isWalkerLaneStepClear(
     expectedRoadY,
     expectedLayer,
     estimated,
+    minFootY,
+    maxFootY,
   );
   const swHasCrossing =
     sw !== null &&
     deckBoxesHaveCrossing(
-      raisedSidewalkIndexDeckBoxes.get(sw),
+      swBoxes,
       minX,
       minZ,
       maxX,
@@ -5967,6 +6768,8 @@ export function isWalkerLaneStepClear(
       expectedRoadY,
       expectedLayer,
       estimated,
+      minFootY,
+      maxFootY,
     );
   if (!rsHasCrossing && !swHasCrossing) return true;
   const crossings: (IndexedRoadSurface | SidewalkFace)[] = [];

@@ -49,6 +49,7 @@ export interface CurvePiece {
   readonly sEnd: number;
   readonly vCap: number;
   readonly arcSamples: Float32Array | null;
+  readonly angle?: number;
 }
 
 export interface LanePoseOut {
@@ -440,6 +441,7 @@ const linePiece = (x0: number, z0: number, x1: number, z1: number, sStart: numbe
     sEnd: sStart + len,
     vCap: Infinity,
     arcSamples: null,
+    angle: Math.atan2(tz, tx),
   };
 };
 
@@ -527,7 +529,7 @@ export const sampleCurvePiece = (piece: CurvePiece, localS: number, out: LanePos
     out.z = piece.p0z + (piece.p1z - piece.p0z) * u;
     out.tx = piece.t0x;
     out.tz = piece.t0z;
-    out.angle = Math.atan2(out.tz, out.tx);
+    out.angle = piece.angle ?? Math.atan2(out.tz, out.tx);
     out.vCap = piece.vCap;
     return;
   }
@@ -552,6 +554,30 @@ export const sampleCurvePiece = (piece: CurvePiece, localS: number, out: LanePos
   out.tz = duz / dLen;
   out.angle = Math.atan2(out.tz, out.tx);
   out.vCap = piece.vCap;
+};
+
+const sampleCurvePiecePosition = (piece: CurvePiece, localS: number, out: LanePoseOut): void => {
+  const s = localS <= 0 ? 0 : localS >= piece.len ? piece.len : localS;
+  if (piece.kind === 0) {
+    const u = s / piece.len;
+    out.x = piece.p0x + (piece.p1x - piece.p0x) * u;
+    out.z = piece.p0z + (piece.p1z - piece.p0z) * u;
+    return;
+  }
+  const lut = piece.arcSamples!;
+  let lo = 0;
+  let hi = ARC_STEPS;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (lut[mid]! <= s) lo = mid;
+    else hi = mid;
+  }
+  const span = lut[lo + 1]! - lut[lo]!;
+  const frac = span > 1e-7 ? (s - lut[lo]!) / span : 0;
+  const u = (lo + frac) / ARC_STEPS;
+  const omt = 1 - u;
+  out.x = omt * omt * piece.p0x + 2 * omt * u * piece.cx + u * u * piece.p1x;
+  out.z = omt * omt * piece.p0z + 2 * omt * u * piece.cz + u * u * piece.p1z;
 };
 
 export const samplePieceChain = (
@@ -957,7 +983,12 @@ export function buildRoutingNetwork(
     safeSamples: number[];
     safeSamplesComplete: boolean;
   }
+  interface CachedWalkerConnector {
+    pieces: CurvePiece[] | null;
+    safeSamples: number[];
+  }
   const walkerLaneCandidateCache = new Map<string, CachedWalkerLaneCandidate>();
+  const walkerConnectorCache = new Map<string, CachedWalkerConnector>();
   const multipleRoadDecks =
     world?.roads.some((road, _, roads) => {
       const first = roads[0]!;
@@ -1232,9 +1263,21 @@ export function buildRoutingNetwork(
         const uz = edz / eLen;
         const nx = -uz * dir;
         const nz = ux * dir;
+        const segMinX = (px < qx ? px : qx) - maxLat;
+        const segMaxX = (px > qx ? px : qx) + maxLat;
+        const segMinZ = (pz < qz ? pz : qz) - maxLat;
+        const segMaxZ = (pz > qz ? pz : qz) + maxLat;
         for (let i = 0; i < run.points.length - 1; i++) {
           const a = run.points[i]!.inner;
           const b = run.points[i + 1]!.inner;
+          if (
+            (a[0] > b[0] ? a[0] : b[0]) < segMinX ||
+            (a[0] < b[0] ? a[0] : b[0]) > segMaxX ||
+            (a[1] > b[1] ? a[1] : b[1]) < segMinZ ||
+            (a[1] < b[1] ? a[1] : b[1]) > segMaxZ
+          ) {
+            continue;
+          }
           const rdx = b[0] - a[0];
           const rdz = b[1] - a[1];
           const rLen = Math.hypot(rdx, rdz);
@@ -1243,11 +1286,31 @@ export function buildRoutingNetwork(
           const tB = (b[0] - px) * ux + (b[1] - pz) * uz;
           const latA = (a[0] - px) * nx + (a[1] - pz) * nz;
           const latB = (b[0] - px) * nx + (b[1] - pz) * nz;
-          const latRange = clipLinearInterval(0, 1, latA, latB, minLat, maxLat);
-          if (!latRange) continue;
-          const longRange = clipLinearInterval(latRange[0], latRange[1], tA, tB, 0, eLen);
-          if (!longRange) continue;
-          coveredLength += (longRange[1] - longRange[0]) * Math.abs(tB - tA);
+          let vLo = 0;
+          let vHi = 1;
+          const dLat = latB - latA;
+          if (Math.abs(dLat) <= 1e-9) {
+            if (latA < minLat || latA > maxLat) continue;
+          } else {
+            const u1 = (minLat - latA) / dLat;
+            const u2 = (maxLat - latA) / dLat;
+            vLo = Math.max(0, u1 < u2 ? u1 : u2);
+            vHi = Math.min(1, u1 > u2 ? u1 : u2);
+            if (vLo > vHi) continue;
+          }
+          const dT = tB - tA;
+          if (Math.abs(dT) <= 1e-9) {
+            if (tA < 0 || tA > eLen) continue;
+          } else {
+            const u1 = -tA / dT;
+            const u2 = (eLen - tA) / dT;
+            const nLo = u1 < u2 ? u1 : u2;
+            const nHi = u1 > u2 ? u1 : u2;
+            if (nLo > vLo) vLo = nLo;
+            if (nHi < vHi) vHi = nHi;
+            if (vLo > vHi) continue;
+          }
+          coveredLength += (vHi - vLo) * Math.abs(dT);
           if (coveredLength > minOverlap) break;
         }
       }
@@ -1380,7 +1443,7 @@ export function buildRoutingNetwork(
   const ensureWalkerIndexes = (): Float32Array => {
     if (walkerIndexesReady) return edgeConflictHalf!;
     walkerIndexesReady = true;
-    edgeSpatialGrid = new SpatialGrid<LifeEdge>(24);
+    edgeSpatialGrid = new SpatialGrid<LifeEdge>(24, true);
     for (let i = 0; i < graph.edges.length; i += 1) {
       const e = graph.edges[i]!;
       const eb = edgeBounds[e.id]!;
@@ -1470,59 +1533,39 @@ export function buildRoutingNetwork(
     const road = roadById.get(edge.roadId);
     const deckY = road && roadSurfaceRenderElevation(road);
     const totalLen = pieces[pieces.length - 1]!.sEnd;
-    const sampleDistances: number[] = [];
-    for (let s = 0; s < totalLen; s += 2.5) sampleDistances.push(s);
-    sampleDistances.push(0.5 * totalLen, totalLen);
+    const nPieces = pieces.length;
+    const fn = graph.nodes[edge.from]!;
+    const tn = graph.nodes[edge.to]!;
+    const fnWalkHalf = walkConflictHalf[edge.from]!;
+    const tnWalkHalf = walkConflictHalf[edge.to]!;
 
-    for (const ds of sampleDistances) {
-      samplePieceChain(pieces, ds, pose, discardChainMeta);
+    const checkAt = (ds: number, pIdx: number): boolean => {
+      const piece = pieces[pIdx]!;
+      sampleCurvePiecePosition(piece, ds - piece.sStart, pose);
       const sx = pose.x;
       const sz = pose.z;
       const nearbyEdges = edgeSpatialGrid ? edgeSpatialGrid.queryXZ(sx, sz) : graph.edges;
+      let resolvedAgentY = Number.NaN;
       for (let ei = 0; ei < nearbyEdges.length; ei += 1) {
         const other = nearbyEdges[ei]!;
         if (other.id === edge.id) continue;
         const b = edgeBounds[other.id]!;
         if (sx < b.minX || sx > b.maxX || sz < b.minZ || sz > b.maxZ) continue;
-        const crossing = roadById.get(other.roadId);
-        if (road && crossing && deckY !== undefined) {
-          const { agentY } = resolveWalkerSurfaceElevation(
-            sx,
-            sz,
-            deckY,
-            road.elevationLayer,
-            false,
-            sidewalkIndex,
-            roadSurfaceIndex,
-            cachedGroundSurfaceY,
-            includeEstimatedSidewalks,
-            walkerSurfaceOut,
-          );
-          const crossingY = roadSurfaceRenderElevation(crossing);
-          if (
-            Math.abs(agentY - crossingY) >= SIDEWALK_PEDESTRIAN_HEADROOM_METRES ||
-            (crossingY <= agentY &&
-              !matchesRoadDeck(crossingY, crossing.elevationLayer, deckY, road.elevationLayer))
-          ) {
-            continue;
-          }
-        }
         let skipCorner = false;
         const baseReach = Math.max(edge.width, other.width) * 0.5 + 2.5;
         if (other.from === edge.from || other.to === edge.from) {
-          const fn = graph.nodes[edge.from]!;
-          const reach = Math.max(walkConflictHalf[edge.from]!, baseReach);
+          const reach = Math.max(fnWalkHalf, baseReach);
           if ((sx - fn.x) ** 2 + (sz - fn.z) ** 2 <= reach * reach) skipCorner = true;
         }
         if (!skipCorner && (other.from === edge.to || other.to === edge.to)) {
-          const tn = graph.nodes[edge.to]!;
-          const reach = Math.max(walkConflictHalf[edge.to]!, baseReach);
+          const reach = Math.max(tnWalkHalf, baseReach);
           if ((sx - tn.x) ** 2 + (sz - tn.z) ** 2 <= reach * reach) skipCorner = true;
         }
         if (skipCorner) continue;
 
         const maxDistSq = (other.width * 0.45) ** 2;
         const nPts = other.points.length / 2;
+        let hitsRoad = false;
         for (let i = 0; i < nPts - 1; i++) {
           const dSq = pointSegDistSq(
             sx,
@@ -1532,11 +1575,53 @@ export function buildRoutingNetwork(
             other.points[(i + 1) * 2]!,
             other.points[(i + 1) * 2 + 1]!,
           );
-          if (dSq < maxDistSq) return true;
+          if (dSq < maxDistSq) {
+            hitsRoad = true;
+            break;
+          }
         }
+        if (!hitsRoad) continue;
+
+        const crossing = roadById.get(other.roadId);
+        if (road && crossing && deckY !== undefined) {
+          if (Number.isNaN(resolvedAgentY)) {
+            resolvedAgentY = resolveWalkerSurfaceElevation(
+              sx,
+              sz,
+              deckY,
+              road.elevationLayer,
+              false,
+              sidewalkIndex,
+              roadSurfaceIndex,
+              cachedGroundSurfaceY,
+              includeEstimatedSidewalks,
+              walkerSurfaceOut,
+            ).agentY;
+          }
+          const crossingY = roadSurfaceRenderElevation(crossing);
+          if (
+            Math.abs(resolvedAgentY - crossingY) >= SIDEWALK_PEDESTRIAN_HEADROOM_METRES ||
+            (crossingY <= resolvedAgentY &&
+              !matchesRoadDeck(crossingY, crossing.elevationLayer, deckY, road.elevationLayer))
+          ) {
+            continue;
+          }
+        }
+        return true;
       }
+      return false;
+    };
+
+    let pieceIdx = 0;
+    for (let s = 0; s < totalLen; s += 2.5) {
+      while (pieceIdx < nPieces - 1 && s > pieces[pieceIdx]!.sEnd) pieceIdx++;
+      if (checkAt(s, pieceIdx)) return true;
     }
-    return false;
+    const midS = 0.5 * totalLen;
+    let midIdx = 0;
+    while (midIdx < nPieces - 1 && midS > pieces[midIdx]!.sEnd) midIdx++;
+    if (checkAt(midS, midIdx)) return true;
+    return checkAt(totalLen, nPieces - 1);
   };
 
   const roadDeckY = (road: RoadSegment | undefined): number | undefined =>
@@ -1549,10 +1634,11 @@ export function buildRoutingNetwork(
     deckYEnd = deckYStart,
     roadStart?: RoadSegment,
     roadEnd = roadStart,
-    cachedWalkerLane?: CachedWalkerLaneCandidate,
+    cachedSamples?: number[],
   ): boolean => {
     if (pieces.length === 0) return false;
-    const totalLen = pieces[pieces.length - 1]!.sEnd;
+    const nPieces = pieces.length;
+    const totalLen = pieces[nPieces - 1]!.sEnd;
     const interpolateDeckY =
       deckYStart !== undefined && deckYEnd !== undefined && totalLen > 0 && deckYEnd !== deckYStart;
     const walkerWithWorld = isWalkerKind(kind) && world !== undefined && deckYStart !== undefined;
@@ -1564,26 +1650,34 @@ export function buildRoutingNetwork(
       (Math.abs(roadDisplayElevation(roadEnd) - roadDisplayElevation(roadStart)) > 1e-6 ||
         roadEnd.elevationLayer !== roadStart.elevationLayer),
     );
-    if (cachedWalkerLane && walkerWithWorld && !interpolateDeckY && deckYStart !== undefined) {
-      const samples = cachedWalkerLane.safeSamples;
-      const step = Math.min(1, totalLen);
+    const step = Math.min(1, totalLen);
+    if (
+      cachedSamples &&
+      walkerWithWorld &&
+      !interpolateDeckY &&
+      !unequalConn &&
+      deckYStart !== undefined
+    ) {
       let idx = 0;
+      let pieceIdx = 0;
       for (let s = 0; ; s += step) {
-        const ds = Math.min(s, totalLen);
+        const ds = s >= totalLen ? totalLen : s;
         const offset = idx * 5;
         let x: number;
         let z: number;
         let angle: number;
         let surfDeckY: number;
         let surfAgentY: number;
-        if (offset + 4 < samples.length) {
-          x = samples[offset]!;
-          z = samples[offset + 1]!;
-          angle = samples[offset + 2]!;
-          surfDeckY = samples[offset + 3]!;
-          surfAgentY = samples[offset + 4]!;
+        if (offset + 4 < cachedSamples.length) {
+          x = cachedSamples[offset]!;
+          z = cachedSamples[offset + 1]!;
+          angle = cachedSamples[offset + 2]!;
+          surfDeckY = cachedSamples[offset + 3]!;
+          surfAgentY = cachedSamples[offset + 4]!;
         } else {
-          samplePieceChain(pieces, ds, pose, discardChainMeta);
+          while (pieceIdx < nPieces - 1 && ds > pieces[pieceIdx]!.sEnd) pieceIdx++;
+          const piece = pieces[pieceIdx]!;
+          sampleCurvePiece(piece, ds - piece.sStart, pose);
           const surf = resolveWalkerSurfaceElevation(
             pose.x,
             pose.z,
@@ -1601,21 +1695,21 @@ export function buildRoutingNetwork(
           angle = pose.angle;
           surfDeckY = surf.deckY;
           surfAgentY = surf.agentY;
-          samples.push(x, z, angle, surfDeckY, surfAgentY);
+          cachedSamples.push(x, z, angle, surfDeckY, surfAgentY);
         }
         if (!safePose(x, z, angle, kind, surfDeckY, surfAgentY)) return false;
         idx += 1;
-        if (ds >= totalLen) {
-          cachedWalkerLane.safeSamplesComplete = true;
-          break;
-        }
+        if (ds >= totalLen) break;
       }
       return true;
     }
-    for (let s = 0; ; s += Math.min(1, totalLen)) {
-      const ds = Math.min(s, totalLen);
+    let pieceIdx = 0;
+    for (let s = 0; ; s += step) {
+      const ds = s >= totalLen ? totalLen : s;
       const frac = totalLen > 0 ? ds / totalLen : 0;
-      samplePieceChain(pieces, ds, pose, discardChainMeta);
+      while (pieceIdx < nPieces - 1 && ds > pieces[pieceIdx]!.sEnd) pieceIdx++;
+      const piece = pieces[pieceIdx]!;
+      sampleCurvePiece(piece, ds - piece.sStart, pose);
       const deckY =
         interpolateDeckY && frac !== 1 ? deckYStart + (deckYEnd - deckYStart) * frac : deckYEnd;
       if (walkerWithWorld && deckY !== undefined) {
@@ -2165,7 +2259,7 @@ export function buildRoutingNetwork(
               edgeDeckY,
               edgeRoad,
               edgeRoad,
-              cachedWalkerLane,
+              cachedWalkerLane?.safeSamples,
             );
           if (geoSafe && walker) {
             if (cachedWalkerLane) {
@@ -2535,8 +2629,16 @@ export function buildRoutingNetwork(
       ) {
         return;
       }
-      const supported = (path: CurvePiece[]) =>
-        pieceChainSafe(path, kind, roadDeckY(roadA), roadDeckY(roadB), roadA, roadB) &&
+      const supported = (path: CurvePiece[], cachedSamples?: number[]) =>
+        pieceChainSafe(
+          path,
+          kind,
+          roadDeckY(roadA),
+          roadDeckY(roadB),
+          roadA,
+          roadB,
+          cachedSamples,
+        ) &&
         elevatedChainSupported(
           path,
           roadA,
@@ -2547,8 +2649,21 @@ export function buildRoutingNetwork(
           roadB,
           dims.halfLength,
         );
-      let pieces = connectorPath(false);
-      if (!pieces || !supported(pieces)) {
+      let pieces: CurvePiece[] | null;
+      let primarySamples: number[] | undefined;
+      if (walker) {
+        const connKey = `${laneA.dId}:${laneB.dId}:${laneA.offset}:${laneB.offset}:${fromEndS}:${toStartS}:${turnaround ? 1 : 0}:${baseSpeed}`;
+        let cachedConn = walkerConnectorCache.get(connKey);
+        if (!cachedConn) {
+          cachedConn = { pieces: connectorPath(false), safeSamples: [] };
+          walkerConnectorCache.set(connKey, cachedConn);
+        }
+        pieces = cachedConn.pieces;
+        primarySamples = cachedConn.safeSamples;
+      } else {
+        pieces = connectorPath(false);
+      }
+      if (!pieces || !supported(pieces, primarySamples)) {
         if (!walker || turnaround || !hasGroundLayerGrades(roadSurfaceIndex)) return;
         const straight = p0.tx * p1.tx + p0.tz * p1.tz > 0.9998;
         pieces = straight ? buildCurbCrossing(laneA, laneB, p0, p1) : connectorPath(true);

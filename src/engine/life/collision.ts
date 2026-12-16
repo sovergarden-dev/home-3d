@@ -1,3 +1,4 @@
+import { isDeeplyImmutableWorld } from "@/engine/world/streetStyling";
 import { polygonsOf, signedRingArea } from "@/world/geometry";
 import type { LinearRing, WorldData, SurfaceGeometry } from "@/world/schema";
 
@@ -33,85 +34,132 @@ export interface CollisionBvh {
   segmentCount: number;
 }
 
-const boxFor = (a: CollisionPoint, b: CollisionPoint): CollisionBox => ({
-  minX: Math.min(a.x, b.x),
-  maxX: Math.max(a.x, b.x),
-  minZ: Math.min(a.z, b.z),
-  maxZ: Math.max(a.z, b.z),
-});
-function rings(geometry: SurfaceGeometry): number[][][] {
-  return geometry.type === "Polygon" ? geometry.coordinates : geometry.coordinates.flat();
-}
-function extendBox(a: CollisionBox, b: CollisionBox): CollisionBox {
-  return {
-    minX: Math.min(a.minX, b.minX),
-    maxX: Math.max(a.maxX, b.maxX),
-    minZ: Math.min(a.minZ, b.minZ),
-    maxZ: Math.max(a.maxZ, b.maxZ),
-  };
-}
 function makeNode(items: Segment[]): Node {
   const first = items[0];
   if (!first) throw new Error("Cannot build an empty collision node");
-  let box = first.box;
+  let minX = first.box.minX;
+  let maxX = first.box.maxX;
+  let minZ = first.box.minZ;
+  let maxZ = first.box.maxZ;
   for (let i = 1; i < items.length; i++) {
-    const item = items[i];
-    if (item) box = extendBox(box, item.box);
+    const b = items[i]!.box;
+    if (b.minX < minX) minX = b.minX;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.minZ < minZ) minZ = b.minZ;
+    if (b.maxZ > maxZ) maxZ = b.maxZ;
   }
+  const box: CollisionBox = { minX, maxX, minZ, maxZ };
   if (items.length <= 8) return { box, items };
-  const axis = box.maxX - box.minX >= box.maxZ - box.minZ ? "x" : "z";
-  items.sort(
-    (a, b) =>
-      a.box[`min${axis.toUpperCase()}` as "minX" | "minZ"] +
-      a.box[`max${axis.toUpperCase()}` as "maxX" | "maxZ"] -
-      (b.box[`min${axis.toUpperCase()}` as "minX" | "minZ"] +
-        b.box[`max${axis.toUpperCase()}` as "maxX" | "maxZ"]),
-  );
+  if (maxX - minX >= maxZ - minZ) {
+    items.sort((a, b) => a.box.minX + a.box.maxX - (b.box.minX + b.box.maxX));
+  } else {
+    items.sort((a, b) => a.box.minZ + a.box.maxZ - (b.box.minZ + b.box.maxZ));
+  }
   const mid = Math.floor(items.length / 2);
   return { box, left: makeNode(items.slice(0, mid)), right: makeNode(items.slice(mid)) };
 }
-function allPoints(world: WorldData): CollisionPoint[] {
-  const out: CollisionPoint[] = [];
-  const add = (geometry: SurfaceGeometry) =>
-    rings(geometry).forEach((ring) =>
-      ring.forEach(([x, z]) => {
-        if (Number.isFinite(x) && Number.isFinite(z)) out.push({ x: x as number, z: z as number });
-      }),
-    );
-  world.buildings
-    .filter((b) => !b.hidden)
-    .forEach((b) => {
-      add(b.geometry);
-      b.parts?.forEach((p) => add(p.geometry));
-    });
-  return out;
-}
+
+const frozenCollisionBvhCache = new WeakMap<WorldData, CollisionBvh>();
+
 export function buildCollisionBvh(world: WorldData, obstacles: CollisionBox[] = []): CollisionBvh {
+  const cacheable = obstacles.length === 0 && isDeeplyImmutableWorld(world);
+  if (cacheable) {
+    const cached = frozenCollisionBvhCache.get(world);
+    if (cached) return cached;
+  }
   const segments: Segment[] = [];
-  const addRing = (ring: LinearRing, hole: boolean) => {
+  let ptMinX = Infinity;
+  let ptMaxX = -Infinity;
+  let ptMinZ = Infinity;
+  let ptMaxZ = -Infinity;
+  let hasAnyPoint = false;
+
+  const chunks = world.manifest.chunks;
+  let chunkMinX = Infinity;
+  let chunkMinZ = Infinity;
+  let chunkMaxX = -Infinity;
+  let chunkMaxZ = -Infinity;
+  let hasValidChunk = false;
+  for (let i = 0; i < chunks.length; i++) {
+    const cb = chunks[i]!.bounds;
+    const c0 = cb[0]!;
+    const c1 = cb[1]!;
+    const c2 = cb[2]!;
+    const c3 = cb[3]!;
+    if (Number.isFinite(c0) && Number.isFinite(c1) && Number.isFinite(c2) && Number.isFinite(c3)) {
+      hasValidChunk = true;
+      if (c0 < chunkMinX) chunkMinX = c0;
+      if (c1 < chunkMinZ) chunkMinZ = c1;
+      if (c2 > chunkMaxX) chunkMaxX = c2;
+      if (c3 > chunkMaxZ) chunkMaxZ = c3;
+    }
+  }
+
+  const addRing = (ring: LinearRing, hole: boolean, trackPoints: boolean) => {
     // At exact contact the left normal must point into open space, including courtyards.
     const flip = signedRingArea(ring) > 0 !== hole;
-    for (let i = 0; i < ring.length; i++) {
+    const len = ring.length;
+    for (let i = 0; i < len; i++) {
       const start = ring[i]!;
-      const end = ring[(i + 1) % ring.length]!;
-      const [ax, az] = flip ? end : start;
-      const [bx, bz] = flip ? start : end;
-      if (![ax, az, bx, bz].every(Number.isFinite) || (ax === bx && az === bz)) continue;
-      segments.push({ ax, az, bx, bz, box: boxFor({ x: ax, z: az }, { x: bx, z: bz }) });
+      if (trackPoints) {
+        const px = start[0]!;
+        const pz = start[1]!;
+        if (Number.isFinite(px) && Number.isFinite(pz)) {
+          hasAnyPoint = true;
+          if (px < ptMinX) ptMinX = px;
+          if (px > ptMaxX) ptMaxX = px;
+          if (pz < ptMinZ) ptMinZ = pz;
+          if (pz > ptMaxZ) ptMaxZ = pz;
+        }
+      }
+      const end = ring[i + 1 === len ? 0 : i + 1]!;
+      const ax = flip ? end[0]! : start[0]!;
+      const az = flip ? end[1]! : start[1]!;
+      const bx = flip ? start[0]! : end[0]!;
+      const bz = flip ? start[1]! : end[1]!;
+      if (
+        !Number.isFinite(ax) ||
+        !Number.isFinite(az) ||
+        !Number.isFinite(bx) ||
+        !Number.isFinite(bz) ||
+        (ax === bx && az === bz)
+      ) {
+        continue;
+      }
+      segments.push({
+        ax,
+        az,
+        bx,
+        bz,
+        box: {
+          minX: ax < bx ? ax : bx,
+          maxX: ax > bx ? ax : bx,
+          minZ: az < bz ? az : bz,
+          maxZ: az > bz ? az : bz,
+        },
+      });
     }
   };
   const add = (geometry: SurfaceGeometry) => {
-    for (const polygon of polygonsOf(geometry)) {
-      polygon.coordinates.forEach((ring, index) => addRing(ring, index > 0));
+    const polys = polygonsOf(geometry);
+    for (let p = 0; p < polys.length; p++) {
+      const coords = polys[p]!.coordinates;
+      for (let r = 0; r < coords.length; r++) {
+        addRing(coords[r]!, r > 0, !hasValidChunk);
+      }
     }
   };
-  world.buildings
-    .filter((b) => !b.hidden)
-    .forEach((b) => {
-      add(b.geometry);
-      b.parts?.forEach((p) => add(p.geometry));
-    });
-  for (const o of obstacles) {
+  const buildings = world.buildings;
+  for (let i = 0; i < buildings.length; i++) {
+    const b = buildings[i]!;
+    if (b.hidden) continue;
+    add(b.geometry);
+    if (b.parts) {
+      for (let j = 0; j < b.parts.length; j++) add(b.parts[j]!.geometry);
+    }
+  }
+  for (let i = 0; i < obstacles.length; i++) {
+    const o = obstacles[i]!;
     addRing(
       [
         [o.minX, o.minZ],
@@ -120,43 +168,29 @@ export function buildCollisionBvh(world: WorldData, obstacles: CollisionBox[] = 
         [o.minX, o.maxZ],
       ],
       false,
+      false,
     );
+    if (!hasValidChunk) {
+      hasAnyPoint = true;
+      if (o.minX < ptMinX) ptMinX = o.minX;
+      if (o.maxX > ptMaxX) ptMaxX = o.maxX;
+      if (o.minZ < ptMinZ) ptMinZ = o.minZ;
+      if (o.maxZ > ptMaxZ) ptMaxZ = o.maxZ;
+    }
   }
-  const points = allPoints(world).concat(
-    obstacles.flatMap((o) => [
-      { x: o.minX, z: o.minZ },
-      { x: o.maxX, z: o.maxZ },
-    ]),
-  );
-  let bounds: CollisionBox = { minX: -50, maxX: 50, minZ: -50, maxZ: 50 };
-  if (points.length) {
-    bounds = points.reduce(
-      (b, p) => ({
-        minX: Math.min(b.minX, p.x),
-        maxX: Math.max(b.maxX, p.x),
-        minZ: Math.min(b.minZ, p.z),
-        maxZ: Math.max(b.maxZ, p.z),
-      }),
-      { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity },
-    );
-  }
-  const chunks = world.manifest.chunks.filter((c) => c.bounds.every(Number.isFinite));
-  if (chunks.length) {
-    bounds = { minX: Infinity, minZ: Infinity, maxX: -Infinity, maxZ: -Infinity };
-    for (const chunk of chunks)
-      bounds = extendBox(bounds, {
-        minX: chunk.bounds[0],
-        minZ: chunk.bounds[1],
-        maxX: chunk.bounds[2],
-        maxZ: chunk.bounds[3],
-      });
-  }
+  const bounds: CollisionBox = hasValidChunk
+    ? { minX: chunkMinX, minZ: chunkMinZ, maxX: chunkMaxX, maxZ: chunkMaxZ }
+    : hasAnyPoint
+      ? { minX: ptMinX, maxX: ptMaxX, minZ: ptMinZ, maxZ: ptMaxZ }
+      : { minX: -50, maxX: 50, minZ: -50, maxZ: 50 };
 
-  return {
+  const bvh: CollisionBvh = {
     root: segments.length ? makeNode(segments) : null,
     bounds,
     segmentCount: segments.length,
   };
+  if (cacheable) frozenCollisionBvhCache.set(world, bvh);
+  return bvh;
 }
 function near(a: number, b: number, c: number) {
   return Math.max(a, Math.min(b, c));

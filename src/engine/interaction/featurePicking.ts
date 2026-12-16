@@ -13,6 +13,10 @@ export interface PickableMesh extends THREE.Object3D {
 }
 
 function syncDetachedPickGroup(root: THREE.Object3D): THREE.Object3D | null {
+  const ensurePickGroup = root.userData["ensurePickGroup"];
+  if (typeof ensurePickGroup === "function") {
+    ensurePickGroup();
+  }
   const pickGroup = root.userData["pickGroup"];
   if (!(pickGroup instanceof THREE.Object3D)) return null;
   const mirrorPairs = pickGroup.userData["mirrorPairs"] as

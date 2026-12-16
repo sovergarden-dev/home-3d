@@ -151,11 +151,28 @@ function attributeSignature(geometry: THREE.BufferGeometry) {
   return `${geometry.index ? "i" : "n"}:${Object.keys(geometry.attributes).sort().join(",")}`;
 }
 
-function bakeWorldGeometry(mesh: THREE.Mesh) {
+const IDENTITY_MATRIX = new THREE.Matrix4();
+
+function bakeWorldGeometry(mesh: THREE.Mesh, inPlace = false) {
   mesh.updateWorldMatrix(true, false);
+  const isIdentity = mesh.matrixWorld.equals(IDENTITY_MATRIX);
+  if (inPlace) {
+    if (!isIdentity) mesh.geometry.applyMatrix4(mesh.matrixWorld);
+    return mesh.geometry;
+  }
   const geometry = mesh.geometry.clone();
-  geometry.applyMatrix4(mesh.matrixWorld);
+  if (!isIdentity) geometry.applyMatrix4(mesh.matrixWorld);
   return geometry;
+}
+
+function mergeBucketKey(mesh: THREE.Mesh, material: THREE.Material) {
+  return [
+    material.uuid,
+    mesh.castShadow ? "c" : "",
+    mesh.receiveShadow ? "r" : "",
+    mesh.userData["coveredByMassing"] ? "m" : "",
+    attributeSignature(mesh.geometry),
+  ].join("|");
 }
 
 const OFF_SCENE_PICK_PROXY_THRESHOLD = 24;
@@ -167,40 +184,19 @@ interface DetachedPickBucket {
   detached: boolean;
 }
 
-function countPureProxyMeshes(root: THREE.Object3D, proxies: ReadonlySet<THREE.Mesh>): number {
-  let proxyCount = 0;
-  let hasNonProxyRenderable = false;
-  root.traverse((object) => {
-    if (object instanceof THREE.Mesh) {
-      if (proxies.has(object)) proxyCount += 1;
-      else hasNonProxyRenderable = true;
-    } else if (
-      object instanceof THREE.Line ||
-      object instanceof THREE.Points ||
-      object instanceof THREE.Sprite
-    ) {
-      hasNonProxyRenderable = true;
-    }
-  });
-  return hasNonProxyRenderable ? 0 : proxyCount;
+interface MergeStaticOptions {
+  discardMergedSources?: boolean;
+  sharedGeometries?: ReadonlySet<THREE.BufferGeometry>;
+  disposedGeometries?: Set<Disposable>;
+  discardedParentIds?: Set<string>;
 }
 
-function collectDetachedPickBucket(
-  sceneParent: THREE.Group,
-  pickParent: THREE.Group,
-  proxies: ReadonlySet<THREE.Mesh>,
-): DetachedPickBucket | null {
-  const subtrees: THREE.Object3D[] = [];
-  let proxyMeshCount = 0;
-  for (const child of sceneParent.children) {
-    if (child.userData["nonPickable"] || child.userData["mergedStatic"]) continue;
-    const count = countPureProxyMeshes(child, proxies);
-    if (count === 0) continue;
-    subtrees.push(child);
-    proxyMeshCount += count;
+function topLevelChildInLayer(layer: THREE.Group, object: THREE.Object3D): THREE.Object3D | null {
+  let current: THREE.Object3D | null = object;
+  while (current && current.parent !== layer) {
+    current = current.parent;
   }
-  if (proxyMeshCount < OFF_SCENE_PICK_PROXY_THRESHOLD) return null;
-  return { sceneParent, pickParent, subtrees, detached: false };
+  return current;
 }
 
 function setBucketDetached(
@@ -226,6 +222,7 @@ function mergeStaticLayer(
   disposables: Disposable[],
   pickProxies: Set<THREE.Mesh>,
   mergedMeshes: THREE.Mesh[],
+  options?: MergeStaticOptions,
 ) {
   const sources: THREE.Mesh[] = [];
   layer.traverse((object) => {
@@ -237,21 +234,44 @@ function mergeStaticLayer(
   const buckets = new Map<string, { material: THREE.Material; meshes: THREE.Mesh[] }>();
   for (const mesh of sources) {
     const material = mesh.material as THREE.Material;
-    const key = [
-      material.uuid,
-      mesh.castShadow ? "c" : "",
-      mesh.receiveShadow ? "r" : "",
-      mesh.userData["coveredByMassing"] ? "m" : "",
-      attributeSignature(mesh.geometry),
-    ].join("|");
+    const key = mergeBucketKey(mesh, material);
     const bucket = buckets.get(key);
     if (bucket) bucket.meshes.push(mesh);
     else buckets.set(key, { material, meshes: [mesh] });
   }
 
+  const discardMergedSources = Boolean(options?.discardMergedSources);
+  const sharedGeometries = options?.sharedGeometries;
+  const preservedParents = new Set<THREE.Object3D>();
+  if (discardMergedSources) {
+    for (const child of layer.children) {
+      if (child.userData["nonPickable"] || child.userData["mergedStatic"]) {
+        preservedParents.add(child);
+        continue;
+      }
+      child.traverse((object) => {
+        if (
+          object instanceof THREE.Line ||
+          object instanceof THREE.Points ||
+          object instanceof THREE.Sprite ||
+          object instanceof THREE.InstancedMesh
+        ) {
+          preservedParents.add(child);
+        }
+      });
+    }
+    for (const { meshes } of buckets.values()) {
+      if (meshes.length === 1) {
+        const top = topLevelChildInLayer(layer, meshes[0]!);
+        if (top) preservedParents.add(top);
+      }
+    }
+  }
+
   const mergedGroup = new THREE.Group();
   mergedGroup.name = "merged-static";
   mergedGroup.userData["nonPickable"] = true;
+  const touchedDiscardParents = new Set<THREE.Object3D>();
 
   for (const [key, { material, meshes }] of buckets) {
     if (meshes.length === 1) {
@@ -265,14 +285,32 @@ function mergeStaticLayer(
       continue;
     }
     if (meshes.length < 2) continue;
-    const baked = meshes.map(bakeWorldGeometry);
+
+    const canDiscard = meshes.map((mesh) => {
+      if (!discardMergedSources) return false;
+      const top = topLevelChildInLayer(layer, mesh);
+      return top !== null && !preservedParents.has(top);
+    });
+    const baked = meshes.map((mesh, idx) => {
+      const isShared = sharedGeometries?.has(mesh.geometry) ?? false;
+      return bakeWorldGeometry(mesh, Boolean(canDiscard[idx]) && !isShared);
+    });
     let mergedGeometry: THREE.BufferGeometry | null = null;
     try {
       mergedGeometry = mergeGeometries(baked, false);
     } catch {
       mergedGeometry = null;
     }
-    baked.forEach((geometry) => geometry.dispose());
+    for (let idx = 0; idx < baked.length; idx++) {
+      const bakedGeo = baked[idx]!;
+      const mesh = meshes[idx]!;
+      if (mergedGeometry || bakedGeo !== mesh.geometry) {
+        bakedGeo.dispose();
+        if (mergedGeometry && bakedGeo === mesh.geometry) {
+          options?.disposedGeometries?.add(mesh.geometry);
+        }
+      }
+    }
     if (!mergedGeometry) continue;
     mergedGeometry.computeBoundingBox();
     mergedGeometry.computeBoundingSphere();
@@ -290,12 +328,25 @@ function mergeStaticLayer(
     mergedGroup.add(merged);
     disposables.push(mergedGeometry);
     mergedMeshes.push(merged);
-    for (const mesh of meshes) {
-      mesh.layers.set(FEATURE_PICK_LAYER);
-      mesh.userData["staticPickProxy"] = true;
-      mesh.userData["mergeKey"] = key;
-      pickProxies.add(mesh);
+    for (let idx = 0; idx < meshes.length; idx++) {
+      const mesh = meshes[idx]!;
+      if (canDiscard[idx]) {
+        const top = topLevelChildInLayer(layer, mesh);
+        if (top) touchedDiscardParents.add(top);
+        mesh.removeFromParent();
+      } else {
+        mesh.layers.set(FEATURE_PICK_LAYER);
+        mesh.userData["staticPickProxy"] = true;
+        mesh.userData["mergeKey"] = key;
+        pickProxies.add(mesh);
+      }
     }
+  }
+
+  for (const parent of touchedDiscardParents) {
+    parent.removeFromParent();
+    const id = parent.userData["localId"];
+    if (typeof id === "string") options?.discardedParentIds?.add(id);
   }
 
   if (mergedGroup.children.length > 0) layer.add(mergedGroup);
@@ -327,7 +378,7 @@ function mergeNonPickableGroup(group: THREE.Group, disposables: Disposable[], me
       continue;
     }
     if (meshes.length < 2) continue;
-    const baked = meshes.map(bakeWorldGeometry);
+    const baked = meshes.map((mesh) => bakeWorldGeometry(mesh));
     let mergedGeometry: THREE.BufferGeometry | null = null;
     try {
       mergedGeometry = mergeGeometries(baked, false);
@@ -894,13 +945,22 @@ function pushOrientedTriangle(
   const cy = e1z * e2x - e1x * e2z;
   const cz = e1x * e2y - e1y * e2x;
   if (cx * cx + cy * cy + cz * cz <= 1e-12) return;
-  const vertices = cx * nx + cy * ny + cz * nz >= 0 ? [a, b, c] : [a, c, b];
-  for (const [x, y, z] of vertices) {
-    positions.push(x, y, z);
-    normals.push(nx, ny, nz);
-    colors.push(color.r, color.g, color.b);
-    uvs.push(x * 0.25, z * 0.25);
-  }
+  const second = cx * nx + cy * ny + cz * nz >= 0 ? b : c;
+  const third = second === b ? c : b;
+  const r = color.r;
+  const g = color.g;
+  const bl = color.b;
+  positions.push(a[0], a[1], a[2], second[0], second[1], second[2], third[0], third[1], third[2]);
+  normals.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+  colors.push(r, g, bl, r, g, bl, r, g, bl);
+  uvs.push(
+    a[0] * 0.25,
+    a[2] * 0.25,
+    second[0] * 0.25,
+    second[2] * 0.25,
+    third[0] * 0.25,
+    third[2] * 0.25,
+  );
 }
 
 function pushOrientedQuad(
@@ -982,22 +1042,15 @@ function internalSidewalkEnds(runs: readonly RaisedSidewalkRun[]) {
   const ends = new Map<string, { point: RaisedSidewalkPoint; side: number }>();
   for (const { points, substrateY } of runs) {
     if (points.length < 2) continue;
-    for (const [point, adjacent] of [
-      [points[0]!, points[1]!],
-      [points.at(-1)!, points.at(-2)!],
-    ] as const) {
+    for (let endIdx = 0; endIdx < 2; endIdx++) {
+      const point = endIdx === 0 ? points[0]! : points[points.length - 1]!;
+      const adjacent = endIdx === 0 ? points[1]! : points[points.length - 2]!;
       const side = Math.sign(
         (point.outer[0] - point.inner[0]) * (adjacent.curb[1] - point.curb[1]) -
           (point.outer[1] - point.inner[1]) * (adjacent.curb[0] - point.curb[0]),
       );
-      const key = JSON.stringify([
-        point.inner,
-        point.curb,
-        point.outer,
-        substrateY,
-        point.topY,
-        point.seamProfile,
-      ]);
+      const seamKey = point.seamProfile ? JSON.stringify(point.seamProfile) : "";
+      const key = `${point.inner[0]},${point.inner[1]}|${point.curb[0]},${point.curb[1]}|${point.outer[0]},${point.outer[1]}|${substrateY}|${point.topY}|${seamKey}`;
       const other = ends.get(key);
       if (side !== 0 && other?.side === -side) {
         internal.add(other.point);
@@ -1017,23 +1070,45 @@ function straightSidewalkSpan(points: readonly WalkPoint[], first: number, last:
   const a = points[first]!;
   const b = points[last]!;
   if (a.seamProfile || b.seamProfile || a.topY !== b.topY) return false;
-  for (const edge of ["inner", "curb", "outer"] as const) {
-    const [x, z] = a[edge];
-    const dx = b[edge][0] - x;
-    const dz = b[edge][1] - z;
-    const lengthSquared = dx * dx + dz * dz;
-    let previous = 0;
-    for (let i = first + 1; i < last; i++) {
-      const p = points[i]!;
-      if (p.seamProfile || p.topY !== a.topY) return false;
-      const px = p[edge][0] - x;
-      const pz = p[edge][1] - z;
-      const dot = dx * px + dz * pz;
-      const cross = dx * pz - dz * px;
-      if (!(dot > previous && dot < lengthSquared && cross * cross <= 1e-12 * lengthSquared))
-        return false;
-      previous = dot;
-    }
+  const ax0 = a.inner[0];
+  const az0 = a.inner[1];
+  const dx0 = b.inner[0] - ax0;
+  const dz0 = b.inner[1] - az0;
+  const lenSq0 = dx0 * dx0 + dz0 * dz0;
+  const ax1 = a.curb[0];
+  const az1 = a.curb[1];
+  const dx1 = b.curb[0] - ax1;
+  const dz1 = b.curb[1] - az1;
+  const lenSq1 = dx1 * dx1 + dz1 * dz1;
+  const ax2 = a.outer[0];
+  const az2 = a.outer[1];
+  const dx2 = b.outer[0] - ax2;
+  const dz2 = b.outer[1] - az2;
+  const lenSq2 = dx2 * dx2 + dz2 * dz2;
+  let prev0 = 0;
+  let prev1 = 0;
+  let prev2 = 0;
+  for (let i = first + 1; i < last; i++) {
+    const p = points[i]!;
+    if (p.seamProfile || p.topY !== a.topY) return false;
+    const p0x = p.inner[0] - ax0;
+    const p0z = p.inner[1] - az0;
+    const d0 = dx0 * p0x + dz0 * p0z;
+    const c0 = dx0 * p0z - dz0 * p0x;
+    if (!(d0 > prev0 && d0 < lenSq0 && c0 * c0 <= 1e-12 * lenSq0)) return false;
+    prev0 = d0;
+    const p1x = p.curb[0] - ax1;
+    const p1z = p.curb[1] - az1;
+    const d1 = dx1 * p1x + dz1 * p1z;
+    const c1 = dx1 * p1z - dz1 * p1x;
+    if (!(d1 > prev1 && d1 < lenSq1 && c1 * c1 <= 1e-12 * lenSq1)) return false;
+    prev1 = d1;
+    const p2x = p.outer[0] - ax2;
+    const p2z = p.outer[1] - az2;
+    const d2 = dx2 * p2x + dz2 * p2z;
+    const c2 = dx2 * p2z - dz2 * p2x;
+    if (!(d2 > prev2 && d2 < lenSq2 && c2 * c2 <= 1e-12 * lenSq2)) return false;
+    prev2 = d2;
   }
   return true;
 }
@@ -1042,7 +1117,85 @@ export function sidewalkMeshPoints(points: readonly WalkPoint[]): readonly WalkP
   if (points.length < 3) return points;
   const result = [points[0]!];
   let first = 0;
+  let fastReady = false;
+  let fastInitFor = -1;
+  let ux0 = 0;
+  let uz0 = 0;
+  let prevProj0 = 0;
+  let ux1 = 0;
+  let uz1 = 0;
+  let prevProj1 = 0;
+  let ux2 = 0;
+  let uz2 = 0;
+  let prevProj2 = 0;
+
   for (let last = 2; last < points.length; last++) {
+    const a = points[first]!;
+    const b = points[last]!;
+    if (a.seamProfile || b.seamProfile || a.topY !== b.topY) {
+      first = last - 1;
+      result.push(points[first]!);
+      continue;
+    }
+    if (fastInitFor !== first) {
+      fastInitFor = first;
+      const p1 = points[first + 1]!;
+      if (!p1.seamProfile && p1.topY === a.topY) {
+        const s0x = p1.inner[0] - a.inner[0];
+        const s0z = p1.inner[1] - a.inner[1];
+        const l0 = Math.hypot(s0x, s0z);
+        const s1x = p1.curb[0] - a.curb[0];
+        const s1z = p1.curb[1] - a.curb[1];
+        const l1 = Math.hypot(s1x, s1z);
+        const s2x = p1.outer[0] - a.outer[0];
+        const s2z = p1.outer[1] - a.outer[1];
+        const l2 = Math.hypot(s2x, s2z);
+        if (l0 > 1e-6 && l1 > 1e-6 && l2 > 1e-6) {
+          ux0 = s0x / l0;
+          uz0 = s0z / l0;
+          prevProj0 = l0;
+          ux1 = s1x / l1;
+          uz1 = s1z / l1;
+          prevProj1 = l1;
+          ux2 = s2x / l2;
+          uz2 = s2z / l2;
+          prevProj2 = l2;
+          fastReady = true;
+        } else {
+          fastReady = false;
+        }
+      } else {
+        fastReady = false;
+      }
+    }
+    if (fastReady) {
+      const dx0 = b.inner[0] - a.inner[0];
+      const dz0 = b.inner[1] - a.inner[1];
+      const proj0 = ux0 * dx0 + uz0 * dz0;
+      const perp0 = ux0 * dz0 - uz0 * dx0;
+      const dx1 = b.curb[0] - a.curb[0];
+      const dz1 = b.curb[1] - a.curb[1];
+      const proj1 = ux1 * dx1 + uz1 * dz1;
+      const perp1 = ux1 * dz1 - uz1 * dx1;
+      const dx2 = b.outer[0] - a.outer[0];
+      const dz2 = b.outer[1] - a.outer[1];
+      const proj2 = ux2 * dx2 + uz2 * dz2;
+      const perp2 = ux2 * dz2 - uz2 * dx2;
+      if (
+        proj0 > prevProj0 + 1e-6 &&
+        perp0 * perp0 <= 1e-18 * (dx0 * dx0 + dz0 * dz0) &&
+        proj1 > prevProj1 + 1e-6 &&
+        perp1 * perp1 <= 1e-18 * (dx1 * dx1 + dz1 * dz1) &&
+        proj2 > prevProj2 + 1e-6 &&
+        perp2 * perp2 <= 1e-18 * (dx2 * dx2 + dz2 * dz2)
+      ) {
+        prevProj0 = proj0;
+        prevProj1 = proj1;
+        prevProj2 = proj2;
+        continue;
+      }
+      fastReady = false;
+    }
     if (straightSidewalkSpan(points, first, last)) continue;
     first = last - 1;
     result.push(points[first]!);
@@ -2272,6 +2425,16 @@ export function buildWorldMeshes(
     estimated: true,
     nonPickable: true,
   };
+  const deferPickProxies =
+    world.buildings.length + world.roads.length >= OFF_SCENE_PICK_PROXY_THRESHOLD;
+  const disposedEarly = new Set<Disposable>();
+  const deferredRoadIds = new Set<string>();
+  const deferredBuildingIds = new Set<string>();
+  const deferredCoveredBuildings: Building[] = [];
+  const deferredMassingItemIds = new Set<string>();
+  const renderedMassingEntries: Array<{ item: PlannedMassingItem; baseElevation: number }> = [];
+
+  const roadTempDisposables: Disposable[] = deferPickProxies ? [] : disposables;
   world.roads.forEach((road) => {
     const mesh = addRoad(
       road,
@@ -2279,7 +2442,7 @@ export function buildWorldMeshes(
       roadSurfaceMaterial,
       materialFactory,
       getEstimatedStructureSidewalkMaterial,
-      disposables,
+      roadTempDisposables,
       estimatedStructureSidewalkGroup,
       structureSidewalksByRoad.get(road.localId),
     );
@@ -2297,17 +2460,23 @@ export function buildWorldMeshes(
       }
     }
   }
+  const buildingTempDisposables: Disposable[] =
+    deferPickProxies && massingCoveredIds.size === 0 ? [] : disposables;
   world.buildings.forEach((building) => {
+    if (deferPickProxies && massingCoveredIds.has(building.localId)) {
+      deferredCoveredBuildings.push(building);
+      return;
+    }
     addBuilding(
       building,
       layers.buildings,
       materialFactory,
-      disposables,
+      buildingTempDisposables,
       world.manifest.isSynthetic,
       roofMaterials,
     );
   });
-  if (massingCoveredIds.size > 0) {
+  if (massingCoveredIds.size > 0 && !deferPickProxies) {
     layers.buildings.children.forEach((child) => {
       const featureId = child.userData["featureId"];
       if (typeof featureId !== "string" || !massingCoveredIds.has(featureId)) return;
@@ -2317,8 +2486,43 @@ export function buildWorldMeshes(
     });
   }
   addHomeLotTreatment(world, layers.buildings, materialFactory, disposables);
-  mergeStaticLayer(layers.roads, disposables, pickProxies, mergedStaticMeshes);
-  mergeStaticLayer(layers.buildings, disposables, pickProxies, mergedStaticMeshes);
+  mergeStaticLayer(
+    layers.roads,
+    disposables,
+    pickProxies,
+    mergedStaticMeshes,
+    deferPickProxies
+      ? {
+          discardMergedSources: true,
+          disposedGeometries: disposedEarly,
+          discardedParentIds: deferredRoadIds,
+        }
+      : undefined,
+  );
+  if (deferPickProxies) {
+    for (const d of roadTempDisposables) {
+      if (!disposedEarly.has(d)) disposables.push(d);
+    }
+    roadMeshes.clear();
+  }
+  mergeStaticLayer(
+    layers.buildings,
+    disposables,
+    pickProxies,
+    mergedStaticMeshes,
+    deferPickProxies && massingCoveredIds.size === 0
+      ? {
+          discardMergedSources: true,
+          disposedGeometries: disposedEarly,
+          discardedParentIds: deferredBuildingIds,
+        }
+      : undefined,
+  );
+  if (deferPickProxies && massingCoveredIds.size === 0) {
+    for (const d of buildingTempDisposables) {
+      if (!disposedEarly.has(d)) disposables.push(d);
+    }
+  }
   if (estimatedStructureSidewalkGroup.children.length > 0) {
     mergeNonPickableGroup(
       estimatedStructureSidewalkGroup,
@@ -2359,6 +2563,9 @@ export function buildWorldMeshes(
     raisedSidewalkRunCount: raisedSidewalkPlan.runs.length,
     raisedSidewalkCountsByOrigin: raisedSidewalkPlan.countsByOrigin,
   };
+  let massingFlatCapMaterial: THREE.MeshStandardMaterial | null = null;
+  let massingTumMaterial: THREE.MeshStandardMaterial | null = null;
+  let massingTumGeometry: THREE.BoxGeometry | null = null;
   if (massingPlan && massingPlan.items.length > 0) {
     const canonicalById = new Map(world.buildings.map((building) => [building.localId, building]));
     estimatedMassingGroup = new THREE.Group();
@@ -2369,25 +2576,28 @@ export function buildWorldMeshes(
       seed: massingPlan.seed,
       provenance: { origin: "estimated_procedural", estimated: true },
     };
-    const flatCapMaterial = materialFactory("#b5ada0", 0.88, 0.02);
-    const tumMaterial = materialFactory("#dfd5c3", 0.84, 0.02);
-    const tumGeometry = new THREE.BoxGeometry(2.2, 2.1, 2.2);
-    disposables.push(tumGeometry);
+    massingFlatCapMaterial = materialFactory("#b5ada0", 0.88, 0.02);
+    massingTumMaterial = materialFactory("#dfd5c3", 0.84, 0.02);
+    massingTumGeometry = new THREE.BoxGeometry(2.2, 2.1, 2.2);
+    disposables.push(massingTumGeometry);
+    const massingTempDisposables: Disposable[] = deferPickProxies ? [] : disposables;
     for (const item of massingPlan.items) {
       const sourceBuilding = canonicalById.get(item.sourceBuildingId);
       if (!sourceBuilding || sourceBuilding.hidden) continue;
       if (assessWallHeight(sourceBuilding, world.manifest.isSynthetic).status !== "unknown")
         continue;
+      const baseElevation = sourceBuilding.baseElevation ?? 0;
+      renderedMassingEntries.push({ item, baseElevation });
       addEstimatedMassingItem(
         item,
-        sourceBuilding.baseElevation ?? 0,
+        baseElevation,
         estimatedMassingGroup,
         materialFactory,
         roofMaterials,
-        flatCapMaterial,
-        tumMaterial,
-        tumGeometry,
-        disposables,
+        massingFlatCapMaterial,
+        massingTumMaterial,
+        massingTumGeometry,
+        massingTempDisposables,
       );
     }
     mergeStaticLayer(
@@ -2395,7 +2605,20 @@ export function buildWorldMeshes(
       disposables,
       estimatedPickProxies,
       estimatedMergedMeshes,
+      deferPickProxies
+        ? {
+            discardMergedSources: true,
+            sharedGeometries: new Set<THREE.BufferGeometry>([massingTumGeometry]),
+            disposedGeometries: disposedEarly,
+            discardedParentIds: deferredMassingItemIds,
+          }
+        : undefined,
     );
+    if (deferPickProxies) {
+      for (const d of massingTempDisposables) {
+        if (!disposedEarly.has(d)) disposables.push(d);
+      }
+    }
     for (const mergedMesh of estimatedMergedMeshes) {
       mergedMesh.userData["origin"] = "estimated_procedural";
       mergedMesh.userData["estimated"] = true;
@@ -2456,20 +2679,26 @@ export function buildWorldMeshes(
     layers.props.add(nightWindows.group);
   }
 
-  group.traverse((object) => {
-    if (
-      !(object instanceof THREE.Mesh) ||
-      object.userData["mergedStatic"] ||
-      object.userData["pickProxyOnly"]
-    ) {
-      return;
-    }
-    let owner: THREE.Object3D | null = object;
-    while (owner && owner !== group && !owner.userData["featureId"]) owner = owner.parent;
-    if (owner?.userData["featureId"]) confidenceOriginals.set(object, object.material);
-  });
+  function registerConfidenceOriginals(root: THREE.Object3D) {
+    root.traverse((object) => {
+      if (
+        !(object instanceof THREE.Mesh) ||
+        object.userData["mergedStatic"] ||
+        object.userData["pickProxyOnly"]
+      ) {
+        return;
+      }
+      let owner: THREE.Object3D | null = object;
+      while (owner && owner !== root && owner !== group && !owner.userData["featureId"]) {
+        owner = owner.parent;
+      }
+      if (owner?.userData["featureId"]) confidenceOriginals.set(object, object.material);
+    });
+  }
 
-  // WebGLRenderer.compile() traverses the entire scene regardless of layer or visibility; park large static proxy sets off-scene until selection or confidence inspection needs them.
+  registerConfidenceOriginals(group);
+
+  // Build large off-scene pick proxies and hidden coveredByMassing slabs lazily on first pick, selection, or confidence inspection.
   const pickGroup = new THREE.Group();
   pickGroup.name = "world-pick-proxies";
   pickGroup.matrixAutoUpdate = false;
@@ -2480,33 +2709,182 @@ export function buildWorldMeshes(
   const pickEstimatedMassing = estimatedMassingGroup ? new THREE.Group() : null;
   if (pickEstimatedMassing) pickEstimatedMassing.name = "estimated-massing";
 
-  const roadsPickBucket = collectDetachedPickBucket(layers.roads, pickRoads, pickProxies);
-  const buildingsPickBucket = collectDetachedPickBucket(
-    layers.buildings,
-    pickBuildings,
-    pickProxies,
-  );
-  const massingPickBucket =
-    estimatedMassingGroup && pickEstimatedMassing
-      ? collectDetachedPickBucket(estimatedMassingGroup, pickEstimatedMassing, estimatedPickProxies)
-      : null;
+  let roadsPickBucket: DetachedPickBucket | null = null;
+  let buildingsPickBucket: DetachedPickBucket | null = null;
+  let massingPickBucket: DetachedPickBucket | null = null;
+  const hasDeferredPickProxies =
+    deferPickProxies &&
+    (deferredRoadIds.size > 0 ||
+      deferredBuildingIds.size > 0 ||
+      deferredCoveredBuildings.length > 0 ||
+      deferredMassingItemIds.size > 0);
+  let pickProxiesMaterialized = !hasDeferredPickProxies;
 
-  const pickMirrorPairs: Array<readonly [THREE.Object3D, THREE.Object3D]> = [];
-  if (roadsPickBucket) {
-    pickGroup.add(pickRoads);
-    pickMirrorPairs.push([pickRoads, layers.roads]);
+  function registerLazySubtreeProxies(
+    subtree: THREE.Object3D,
+    targetSet: Set<THREE.Mesh>,
+    coveredByMassing: boolean,
+  ) {
+    subtree.traverse((object) => {
+      if (!(object instanceof THREE.Mesh) || object instanceof THREE.InstancedMesh) return;
+      if (Array.isArray(object.material)) return;
+      if (coveredByMassing) object.userData["coveredByMassing"] = true;
+      object.layers.set(FEATURE_PICK_LAYER);
+      object.userData["staticPickProxy"] = true;
+      object.userData["mergeKey"] = mergeBucketKey(object, object.material);
+      targetSet.add(object);
+    });
+    registerConfidenceOriginals(subtree);
   }
-  if (buildingsPickBucket || massingPickBucket) {
-    pickGroup.add(pickBuildings);
-    pickMirrorPairs.push([pickBuildings, layers.buildings]);
+
+  function ensurePickGroup(): THREE.Group | null {
+    if (disposed) return null;
+    if (pickProxiesMaterialized) {
+      return group.userData["pickGroup"] instanceof THREE.Group
+        ? (group.userData["pickGroup"] as THREE.Group)
+        : null;
+    }
+    pickProxiesMaterialized = true;
+    const pickMirrorPairs: Array<readonly [THREE.Object3D, THREE.Object3D]> = [];
+
+    if (deferredRoadIds.size > 0) {
+      const lazyRoadMeshes = new Map<RoadSegment, THREE.Mesh>();
+      const unusedEstimatedStructGroup = new THREE.Group();
+      const deferredRoadList: RoadSegment[] = [];
+      for (const road of world.roads) {
+        if (!deferredRoadIds.has(road.localId)) continue;
+        deferredRoadList.push(road);
+        const sourcedSidewalks = structureSidewalksByRoad
+          .get(road.localId)
+          ?.filter((piece) => piece.origin === "source");
+        const mesh = addRoad(
+          road,
+          pickRoads,
+          roadSurfaceMaterial,
+          materialFactory,
+          getEstimatedStructureSidewalkMaterial,
+          disposables,
+          unusedEstimatedStructGroup,
+          sourcedSidewalks?.length ? sourcedSidewalks : undefined,
+        );
+        if (mesh) lazyRoadMeshes.set(road, mesh);
+      }
+      addRoadJunctionCoverage(world.roads, lazyRoadMeshes);
+      const roadSubtrees = [...pickRoads.children];
+      for (const subtree of roadSubtrees) {
+        registerLazySubtreeProxies(subtree, pickProxies, false);
+      }
+      roadsPickBucket = {
+        sceneParent: layers.roads,
+        pickParent: pickRoads,
+        subtrees: roadSubtrees,
+        detached: true,
+      };
+      pickRoads.visible = layers.roads.visible;
+      pickGroup.add(pickRoads);
+      pickMirrorPairs.push([pickRoads, layers.roads]);
+    }
+
+    if (deferredBuildingIds.size > 0 || deferredCoveredBuildings.length > 0) {
+      const buildingSubtrees: THREE.Object3D[] = [];
+      for (const building of deferredCoveredBuildings) {
+        const beforeCount = pickBuildings.children.length;
+        addBuilding(
+          building,
+          pickBuildings,
+          materialFactory,
+          disposables,
+          world.manifest.isSynthetic,
+          roofMaterials,
+        );
+        for (let idx = beforeCount; idx < pickBuildings.children.length; idx++) {
+          const subtree = pickBuildings.children[idx]!;
+          registerLazySubtreeProxies(subtree, pickProxies, true);
+          buildingSubtrees.push(subtree);
+        }
+      }
+      if (deferredBuildingIds.size > 0) {
+        for (const building of world.buildings) {
+          if (!deferredBuildingIds.has(building.localId)) continue;
+          const beforeCount = pickBuildings.children.length;
+          addBuilding(
+            building,
+            pickBuildings,
+            materialFactory,
+            disposables,
+            world.manifest.isSynthetic,
+            roofMaterials,
+          );
+          for (let idx = beforeCount; idx < pickBuildings.children.length; idx++) {
+            const subtree = pickBuildings.children[idx]!;
+            registerLazySubtreeProxies(subtree, pickProxies, false);
+            buildingSubtrees.push(subtree);
+          }
+        }
+      }
+      buildingsPickBucket = {
+        sceneParent: layers.buildings,
+        pickParent: pickBuildings,
+        subtrees: buildingSubtrees,
+        detached: true,
+      };
+    }
+
+    if (
+      deferredMassingItemIds.size > 0 &&
+      estimatedMassingGroup &&
+      pickEstimatedMassing &&
+      massingFlatCapMaterial &&
+      massingTumMaterial &&
+      massingTumGeometry
+    ) {
+      for (const { item, baseElevation } of renderedMassingEntries) {
+        if (!deferredMassingItemIds.has(item.localId)) continue;
+        addEstimatedMassingItem(
+          item,
+          baseElevation,
+          pickEstimatedMassing,
+          materialFactory,
+          roofMaterials,
+          massingFlatCapMaterial,
+          massingTumMaterial,
+          massingTumGeometry,
+          disposables,
+        );
+      }
+      const massingSubtrees = [...pickEstimatedMassing.children];
+      for (const subtree of massingSubtrees) {
+        registerLazySubtreeProxies(subtree, estimatedPickProxies, false);
+      }
+      massingPickBucket = {
+        sceneParent: estimatedMassingGroup,
+        pickParent: pickEstimatedMassing,
+        subtrees: massingSubtrees,
+        detached: true,
+      };
+    }
+
+    if (buildingsPickBucket || massingPickBucket) {
+      pickBuildings.visible = layers.buildings.visible;
+      pickGroup.add(pickBuildings);
+      pickMirrorPairs.push([pickBuildings, layers.buildings]);
+    }
+    if (massingPickBucket && pickEstimatedMassing && estimatedMassingGroup) {
+      pickEstimatedMassing.visible = estimatedMassingGroup.visible;
+      pickBuildings.add(pickEstimatedMassing);
+      pickMirrorPairs.push([pickEstimatedMassing, estimatedMassingGroup]);
+    }
+    if (pickMirrorPairs.length > 0) {
+      pickGroup.userData["mirrorPairs"] = pickMirrorPairs;
+      pickGroup.matrixWorldNeedsUpdate = true;
+      group.userData["pickGroup"] = pickGroup;
+      return pickGroup;
+    }
+    return null;
   }
-  if (massingPickBucket && pickEstimatedMassing && estimatedMassingGroup) {
-    pickBuildings.add(pickEstimatedMassing);
-    pickMirrorPairs.push([pickEstimatedMassing, estimatedMassingGroup]);
-  }
-  if (pickMirrorPairs.length > 0) {
-    pickGroup.userData["mirrorPairs"] = pickMirrorPairs;
-    group.userData["pickGroup"] = pickGroup;
+
+  if (hasDeferredPickProxies) {
+    group.userData["ensurePickGroup"] = ensurePickGroup;
   }
 
   function syncDetachedPickBuckets(inspecting: boolean, inspectingSelection: boolean) {
@@ -2515,12 +2893,11 @@ export function buildWorldMeshes(
     setBucketDetached(massingPickBucket, !inspectingSelection, pickGroup);
   }
 
-  syncDetachedPickBuckets(false, false);
-
   let hasPresentationOverrides = false;
 
   function updatePresentation() {
     const inspecting = confidenceVisible || selectedFeatureId !== null;
+    if (inspecting) ensurePickGroup();
     const inspectingSelection =
       estimatedMassingGroup !== null && !confidenceVisible && selectedFeatureId !== null;
     syncDetachedPickBuckets(inspecting, inspectingSelection);
@@ -2635,6 +3012,10 @@ export function buildWorldMeshes(
     setRoadWet(wet) {
       const roughness = wet ? 0.32 : 0.92;
       const metalness = wet ? 0.14 : 0;
+      roadMaterials.forEach((material) => {
+        material.roughness = roughness;
+        material.metalness = metalness;
+      });
       roadMeshes.forEach((mesh) => {
         const original = confidenceOriginals.get(mesh) ?? mesh.material;
         if (original instanceof THREE.MeshStandardMaterial) {
@@ -2704,6 +3085,7 @@ export function buildWorldMeshes(
       pickGroup.clear();
       delete pickGroup.userData["mirrorPairs"];
       delete group.userData["pickGroup"];
+      delete group.userData["ensurePickGroup"];
       group.removeFromParent();
       group.clear();
     },

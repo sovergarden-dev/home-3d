@@ -538,6 +538,8 @@ describe("static mesh merge by material", () => {
       }
       return material;
     });
+    const ensurePickGroup = bundle.group.userData["ensurePickGroup"] as (() => void) | undefined;
+    ensurePickGroup?.();
     const { render, proxies, merged } = staticLayerMeshes(bundle);
     expect(HOME_NEIGHBORHOOD.buildings).toHaveLength(742);
     expect(HOME_NEIGHBORHOOD.roads).toHaveLength(138);
@@ -677,8 +679,8 @@ describe("static mesh merge by material", () => {
     const coveredUnknownMerged = merged.filter(
       (mesh) => mesh.userData["coveredByMassing"] === true,
     );
-    expect(coveredUnknownMerged.length).toBeGreaterThan(0);
     expect(coveredUnknownMerged.every((mesh) => mesh.visible === false)).toBe(true);
+    expect(render.some((mesh) => mesh.userData["coveredByMassing"] === true)).toBe(false);
     const estimatedMerged = merged.filter(
       (mesh) => mesh.userData["origin"] === "estimated_procedural",
     );
@@ -762,6 +764,25 @@ describe("static mesh merge by material", () => {
       const sceneMeshesDefault = countMeshes(bundle.group);
       expect(sceneMeshesDefault).toBeGreaterThan(20);
       expect(sceneMeshesDefault).toBeLessThan(100);
+      // Off-scene pickGroup stays deferred until first pickFeature / selection / confidence toggle.
+      expect(bundle.group.userData["pickGroup"]).toBeUndefined();
+      expect(typeof bundle.group.userData["ensurePickGroup"]).toBe("function");
+
+      // Picking a detached estimated building materializes pickGroup lazily and respects hiddenLayers / setLayerVisible.
+      const sample = massingPlan.items[0]!;
+      const bldgCam = new THREE.PerspectiveCamera(50, 1, 0.1, 200);
+      bldgCam.position.set(sample.position[0], sample.wallHeight + 25, sample.position[1]);
+      bldgCam.lookAt(sample.position[0], 0, sample.position[1]);
+      bldgCam.updateMatrixWorld();
+      expect(
+        pickFeature(new THREE.Raycaster(), new THREE.Vector2(0, 0), bldgCam, bundle.group),
+      ).toMatchObject({
+        featureId: sample.sourceBuildingId,
+        featureType: "building",
+        confidence: "unknown",
+        estimatedOrigin: "estimated_procedural",
+        estimatedLevels: sample.levels,
+      });
 
       const pickGroup = bundle.group.userData["pickGroup"] as THREE.Group | undefined;
       expect(pickGroup).toBeInstanceOf(THREE.Group);
@@ -779,21 +800,6 @@ describe("static mesh merge by material", () => {
       const detachedDisposeSpy = vi.fn();
       sampleDetachedGeometry!.addEventListener("dispose", detachedDisposeSpy);
 
-      // Picking a detached estimated building succeeds and respects hiddenLayers / setLayerVisible.
-      const sample = massingPlan.items[0]!;
-      const bldgCam = new THREE.PerspectiveCamera(50, 1, 0.1, 200);
-      bldgCam.position.set(sample.position[0], sample.wallHeight + 25, sample.position[1]);
-      bldgCam.lookAt(sample.position[0], 0, sample.position[1]);
-      bldgCam.updateMatrixWorld();
-      expect(
-        pickFeature(new THREE.Raycaster(), new THREE.Vector2(0, 0), bldgCam, bundle.group),
-      ).toMatchObject({
-        featureId: sample.sourceBuildingId,
-        featureType: "building",
-        confidence: "unknown",
-        estimatedOrigin: "estimated_procedural",
-        estimatedLevels: sample.levels,
-      });
       expect(
         pickFeature(
           new THREE.Raycaster(),
@@ -846,6 +852,7 @@ describe("static mesh merge by material", () => {
       bundle.dispose();
       expect(pickGroup!.children).toHaveLength(0);
       expect(bundle.group.userData["pickGroup"]).toBeUndefined();
+      expect(bundle.group.userData["ensurePickGroup"]).toBeUndefined();
       expect(pickGroup!.userData["mirrorPairs"]).toBeUndefined();
       expect(detachedDisposeSpy).toHaveBeenCalledTimes(1);
     } finally {
@@ -1245,6 +1252,8 @@ describe("static mesh merge by material", () => {
     const homeBundle = buildWorldMeshes(HOME_NEIGHBORHOOD, factory, "vi", homeMassingPlan);
     const massingRoot = homeBundle.layers.buildings.getObjectByName("estimated-massing");
     expect(massingRoot).toBeTruthy();
+    const ensureHomePick = homeBundle.group.userData["ensurePickGroup"] as (() => void) | undefined;
+    ensureHomePick?.();
     const homePickGroup = homeBundle.group.userData["pickGroup"] as THREE.Object3D | undefined;
     const courtyardMassingGroup =
       massingRoot!.getObjectByName(`estimated-building:massing-${canonicalCourtyard!.localId}`) ??
