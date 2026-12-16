@@ -1804,6 +1804,10 @@ export function createLifeSimulation(
   const nodeBestWaiterConn = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
   const exitLaneBestWaiter = new Int32Array(Math.max(1, dCount)).fill(-1);
   const exitLaneBestWaitTicks = new Uint16Array(Math.max(1, dCount));
+  const longWaiterIds = new Int32Array(caps.ultra);
+  const longWaiterLinkIdx = new Int32Array(caps.ultra);
+  const longWaiterCrosswalkClear = new Uint8Array(caps.ultra);
+  const longWaiterExitY = new Float32Array(caps.ultra);
   const readyWalkHead = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
   const readyWalkNext = new Int32Array(caps.ultra).fill(-1);
   const readyWalkConn = new Int32Array(caps.ultra).fill(-1);
@@ -3413,12 +3417,38 @@ export function createLifeSimulation(
     return false;
   };
 
+  const isExitLaneReservedByOther = (agent: LifeAgent, link: TransitionLink): boolean => {
+    if (isWalkerKind(agent.kind) || link.toDId < 0 || link.toDId >= dCount) return false;
+    const exitWaiterId = exitLaneBestWaiter[link.toDId]!;
+    return exitWaiterId >= 0 && exitWaiterId !== agent.id;
+  };
+
+  const tryClaimExitLaneReservation = (
+    id: number,
+    kind: LifeKind,
+    toDId: number,
+    waitTicks: number,
+  ): void => {
+    if (toDId < 0 || toDId >= dCount) return;
+    const targetLane = routing.forKind(kind).lanes[toDId]!;
+    if (!targetLane.isPerimeterExit && targetLane.length < LIFE_DIMENSIONS[kind].length + 0.5) {
+      return;
+    }
+    const prevExitBest = exitLaneBestWaiter[toDId]!;
+    const prevExitTicks = exitLaneBestWaitTicks[toDId]!;
+    if (
+      prevExitBest < 0 ||
+      waitTicks > prevExitTicks ||
+      (waitTicks === prevExitTicks && id < prevExitBest)
+    ) {
+      exitLaneBestWaiter[toDId] = id;
+      exitLaneBestWaitTicks[toDId] = waitTicks;
+    }
+  };
+
   const yieldsToNodeWaiter = (agent: LifeAgent, node: number, link: TransitionLink): boolean => {
-    if (!isWalkerKind(agent.kind) && link.toDId >= 0 && link.toDId < dCount) {
-      const exitWaiterId = exitLaneBestWaiter[link.toDId]!;
-      if (exitWaiterId >= 0 && exitWaiterId !== agent.id) {
-        return true;
-      }
+    if (isExitLaneReservedByOther(agent, link)) {
+      return true;
     }
     const wId = nodeBestWaiter[node]!;
     if (wId < 0 || wId === agent.id) return false;
@@ -4744,6 +4774,7 @@ export function createLifeSimulation(
       }
     }
 
+    let longWaiterCount = 0;
     for (const agent of agents) {
       const id = agent.id;
       if (!agent.active || slotMode[id] !== MODE_LANE || dCount === 0) continue;
@@ -4795,7 +4826,6 @@ export function createLifeSimulation(
       const commitS = Math.max(0.1, planned.fromS - halfLength - 0.25);
       if (curS < commitS - 3.0) continue;
 
-      const exitPad = walker ? 0.15 : 0.2;
       const plannedConn = routing.connectors[planned.connectorId]!;
       const plannedSurface = resolveAgentSurface(
         agent.kind,
@@ -4811,8 +4841,6 @@ export function createLifeSimulation(
       // Reserve a shared exit lane for the longest-waiting vehicle head so shorter vehicles on other branches cannot cut ahead as exit room opens.
       if (
         !walker &&
-        planned.toDId >= 0 &&
-        planned.toDId < dCount &&
         plannedCrosswalkClear &&
         isDownstreamSignalEntryClear(agent.kind, dId, planned) &&
         safeAt(
@@ -4823,25 +4851,36 @@ export function createLifeSimulation(
           plannedExitDeckY,
         )
       ) {
-        const targetLane = kr.lanes[planned.toDId]!;
-        if (
-          targetLane.isPerimeterExit ||
-          targetLane.length >= LIFE_DIMENSIONS[agent.kind].length + 0.5
-        ) {
-          const prevExitBest = exitLaneBestWaiter[planned.toDId]!;
-          const prevExitTicks = exitLaneBestWaitTicks[planned.toDId]!;
-          if (
-            prevExitBest < 0 ||
-            waitTicks > prevExitTicks ||
-            (waitTicks === prevExitTicks && id < prevExitBest)
-          ) {
-            exitLaneBestWaiter[planned.toDId] = id;
-            exitLaneBestWaitTicks[planned.toDId] = waitTicks;
-          }
-        }
+        tryClaimExitLaneReservation(id, agent.kind, planned.toDId, waitTicks);
       }
+      longWaiterIds[longWaiterCount] = id;
+      longWaiterLinkIdx[longWaiterCount] = linkIdx;
+      longWaiterCrosswalkClear[longWaiterCount] = plannedCrosswalkClear ? 1 : 0;
+      longWaiterExitY[longWaiterCount] = plannedExitY;
+      longWaiterCount++;
+    }
+
+    for (let wi = 0; wi < longWaiterCount; wi++) {
+      const id = longWaiterIds[wi]!;
+      const agent = agents[id]!;
+      const waitTicks = slotWaitTicks[id]!;
+      const dId = slotDId[id]!;
+      const kr = routing.forKind(agent.kind);
+      const lane = kr.lanes[dId]!;
+      const curS = slotS[id]!;
+      const walker = isWalkerKind(agent.kind);
+      const list = kr.transitions[dId]!;
+      const linkIdx = longWaiterLinkIdx[wi]!;
+      const planned = list[linkIdx]!;
+      const halfLength = LIFE_DIMENSIONS[agent.kind].halfLength;
+      const dryFallback = needsDryCrosswalkFallback(agent.kind, lane, list, walker, halfLength);
+      const exitPad = walker ? 0.15 : 0.2;
+      const plannedConn = routing.connectors[planned.connectorId]!;
+      const plannedExitY = longWaiterExitY[wi]!;
+      const plannedCrosswalkClear = longWaiterCrosswalkClear[wi] === 1;
       let waiterConnId = planned.connectorId;
       let feasible =
+        !isExitLaneReservedByOther(agent, planned) &&
         (!walker ||
           includeEstimatedSidewalks ||
           isWalkerTransitionSupported(agent.kind, planned)) &&
@@ -4861,6 +4900,9 @@ export function createLifeSimulation(
       if (!feasible && list.length > 1) {
         for (let alt = 1; alt < list.length; alt++) {
           const altLink = list[(linkIdx + alt) % list.length]!;
+          if (isExitLaneReservedByOther(agent, altLink)) {
+            continue;
+          }
           const altStopS = Math.max(
             0.1,
             Math.min(lane.stopLineS, altLink.fromS) - halfLength - 0.25,
@@ -5857,23 +5899,33 @@ export function createLifeSimulation(
       const initialInfeasibleCrosswalk =
         curS >= initialStopS - 3.0 &&
         isInfeasibleSignalCrosswalk(agent.kind, initialStopS, lane.toNode, initialLink, walker);
+      const initialControlled = initialLink !== null && isControlledNode(lane.toNode);
+      const holdsInitialExitReservation =
+        !walker &&
+        initialLink !== null &&
+        initialLink.toDId >= 0 &&
+        initialLink.toDId < dCount &&
+        exitLaneBestWaiter[initialLink.toDId] === id;
       if (
         !committed &&
         initialLink &&
         list.length > 1 &&
         (initialInfeasibleCrosswalk ||
-          (!isHeldBySignal(
-            agent.kind,
-            dId,
-            curS,
-            initialStopS,
-            lane.toNode,
-            initialLink,
-            walker,
-            agent.speed,
-            dryFallback,
-          ) &&
-            slotWaitTicks[id]! >= 30))
+          (slotWaitTicks[id]! >= 30 &&
+            !isHeldBySignal(
+              agent.kind,
+              dId,
+              curS,
+              initialStopS,
+              lane.toNode,
+              initialLink,
+              walker,
+              agent.speed,
+              dryFallback,
+            ) &&
+            (!holdsInitialExitReservation ||
+              !canEnterJunction(agent, lane.toNode, initialLink) ||
+              (initialControlled && yieldsToNodeWaiter(agent, lane.toNode, initialLink)))))
       ) {
         let switched = false;
         let fallbackFeasibleIdx = -1;
@@ -5916,9 +5968,38 @@ export function createLifeSimulation(
             diagnostics.altLinkSignalBlocks!++;
             continue;
           }
-          if (canEnterJunction(agent, lane.toNode, candLink)) {
+          if (
+            !isExitLaneReservedByOther(agent, candLink) &&
+            canEnterJunction(agent, lane.toNode, candLink) &&
+            (!holdsInitialExitReservation ||
+              !initialControlled ||
+              !yieldsToNodeWaiter(agent, lane.toNode, candLink))
+          ) {
             linkIdx = candIdx;
             setPlannedLink(agent, dId, candIdx);
+            if (nodeBestWaiter[lane.toNode] === id) {
+              nodeBestWaiterConn[lane.toNode] = candLink.connectorId;
+            }
+            if (!walker && initialLink.toDId !== candLink.toDId) {
+              if (
+                initialLink.toDId >= 0 &&
+                initialLink.toDId < dCount &&
+                exitLaneBestWaiter[initialLink.toDId] === id
+              ) {
+                exitLaneBestWaiter[initialLink.toDId] = -1;
+                exitLaneBestWaitTicks[initialLink.toDId] = 0;
+              }
+              const waitTicks = slotWaitTicks[id]!;
+              const candCommitS = Math.max(0.1, candLink.fromS - dims.halfLength - 0.25);
+              if (
+                waitTicks >= 75 &&
+                initialControlled &&
+                curS >= candCommitS - 3.0 &&
+                !hasSameBandLeader(id, agent.kind, dId, curS)
+              ) {
+                tryClaimExitLaneReservation(id, agent.kind, candLink.toDId, waitTicks);
+              }
+            }
             diagnostics.altLinkSwitches!++;
             switched = true;
             break;

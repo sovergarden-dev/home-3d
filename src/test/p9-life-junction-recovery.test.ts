@@ -1811,3 +1811,196 @@ it("prevents shorter vehicles from starving longer vehicles targeting the same s
   expect(eastEntries.size).toBeGreaterThan(0);
   expect(northEntries.size).toBeGreaterThan(0);
 });
+
+it("prevents reciprocal exit-lane reservation switches between long-waiting heads during junction rerouting", () => {
+  const scene = world([
+    {
+      ...road(
+        "nw-in",
+        [
+          [-80, -30],
+          [0, 0],
+        ],
+        5.5,
+      ),
+      roadClass: "primary",
+      direction: "forward",
+    },
+    {
+      ...road(
+        "sw-in",
+        [
+          [-80, 30],
+          [0, 0],
+        ],
+        5.5,
+      ),
+      roadClass: "primary",
+      direction: "forward",
+    },
+    {
+      ...road(
+        "ne-out",
+        [
+          [0, 0],
+          [20, -8],
+        ],
+        5.5,
+      ),
+      roadClass: "primary",
+      direction: "forward",
+    },
+    {
+      ...road(
+        "se-out",
+        [
+          [0, 0],
+          [20, 8],
+        ],
+        5.5,
+      ),
+      roadClass: "primary",
+      direction: "forward",
+    },
+    {
+      ...road(
+        "ne-ret",
+        [
+          [20, -8],
+          [80, -8],
+          [80, -60],
+          [-80, -60],
+          [-80, -30],
+        ],
+        5.5,
+      ),
+      roadClass: "primary",
+      direction: "forward",
+    },
+    {
+      ...road(
+        "se-ret",
+        [
+          [20, 8],
+          [80, 8],
+          [80, 60],
+          [-80, 60],
+          [-80, 30],
+        ],
+        5.5,
+      ),
+      roadClass: "primary",
+      direction: "forward",
+    },
+    {
+      ...road(
+        "ns-top",
+        [
+          [20, -120],
+          [20, -8],
+        ],
+        5.5,
+      ),
+      roadClass: "primary",
+      direction: "forward",
+    },
+    {
+      ...road(
+        "ns-mid",
+        [
+          [20, -8],
+          [20, 8],
+        ],
+        5.5,
+      ),
+      roadClass: "primary",
+      direction: "forward",
+    },
+    {
+      ...road(
+        "ns-bot",
+        [
+          [20, 8],
+          [20, 120],
+        ],
+        5.5,
+      ),
+      roadClass: "primary",
+      direction: "forward",
+    },
+  ]);
+  const graph = buildLifeGraph(scene);
+  const neOutEdgeId = graph.edges.find((e) => e.roadId === "ne-out")!.id;
+  const seOutEdgeId = graph.edges.find((e) => e.roadId === "se-out")!.id;
+
+  const sim = createLifeSimulation(scene, 8, {
+    motorbikeToCarRatio: 1,
+    pedestriansPer100m: 0,
+    coreFocusRadius: 200,
+    signalIntersection: { centerX: 20, centerZ: 0, innerRadius: 12 },
+  });
+  const anchor = new Map<number, { x: number; z: number; sinceStep: number }>();
+  const prevTargetEdge = new Map<number, number>();
+  const consecutiveWaitingFlips = new Map<number, number>();
+  const stalledIds = new Set<number>();
+  const neEntries = new Set<number>();
+  const seEntries = new Set<number>();
+  let prevSwitches = 0;
+  let consecutiveDoubleSwitchTicks = 0;
+  let maxConsecutiveDoubleSwitchTicks = 0;
+  let repeatedFlipsWhileWaiting = 0;
+
+  for (let step = 0; step < 2400; step += 1) {
+    sim.update(1 / 30, { tier: "high", hour: 15.5, weather: "sunny" });
+    const deltaSwitches = (sim.diagnostics.altLinkSwitches ?? 0) - prevSwitches;
+    prevSwitches = sim.diagnostics.altLinkSwitches ?? 0;
+    if (deltaSwitches >= 2) {
+      consecutiveDoubleSwitchTicks += 1;
+      if (consecutiveDoubleSwitchTicks > maxConsecutiveDoubleSwitchTicks) {
+        maxConsecutiveDoubleSwitchTicks = consecutiveDoubleSwitchTicks;
+      }
+    } else {
+      consecutiveDoubleSwitchTicks = 0;
+    }
+    for (const agent of sim.agents) {
+      if (!agent.active || agent.kind === "vendor") {
+        anchor.delete(agent.id);
+        prevTargetEdge.delete(agent.id);
+        consecutiveWaitingFlips.delete(agent.id);
+        continue;
+      }
+      if (agent.edge === neOutEdgeId) neEntries.add(agent.id);
+      if (agent.edge === seOutEdgeId) seEntries.add(agent.id);
+      const prev = anchor.get(agent.id);
+      if (!prev || Math.hypot(agent.x - prev.x, agent.z - prev.z) >= 0.1) {
+        anchor.set(agent.id, { x: agent.x, z: agent.z, sinceStep: step });
+      } else if (step - prev.sinceStep >= 900) {
+        stalledIds.add(agent.id);
+      }
+      if (agent.junction !== -1) {
+        prevTargetEdge.delete(agent.id);
+        consecutiveWaitingFlips.delete(agent.id);
+        continue;
+      }
+      const nextTarget = agent.plannedTargetEdge ?? -1;
+      const priorTarget = prevTargetEdge.get(agent.id);
+      if (priorTarget !== undefined && nextTarget !== -1 && priorTarget !== nextTarget) {
+        const flips = (consecutiveWaitingFlips.get(agent.id) ?? 0) + 1;
+        consecutiveWaitingFlips.set(agent.id, flips);
+        if (flips >= 2) repeatedFlipsWhileWaiting += 1;
+      } else if (agent.speed > 0.5) {
+        consecutiveWaitingFlips.set(agent.id, 0);
+      }
+      prevTargetEdge.set(agent.id, nextTarget);
+    }
+  }
+  const totalAltSwitches = sim.diagnostics.altLinkSwitches ?? 0;
+  sim.dispose();
+
+  expect([...stalledIds]).toEqual([]);
+  expect(neEntries.size).toBeGreaterThan(0);
+  expect(seEntries.size).toBeGreaterThan(0);
+  expect(repeatedFlipsWhileWaiting).toBe(0);
+  expect(maxConsecutiveDoubleSwitchTicks).toBeLessThanOrEqual(1);
+  expect(totalAltSwitches).toBeLessThan(25);
+});
