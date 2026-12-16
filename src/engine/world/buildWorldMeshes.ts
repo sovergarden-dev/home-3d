@@ -158,6 +158,69 @@ function bakeWorldGeometry(mesh: THREE.Mesh) {
   return geometry;
 }
 
+const OFF_SCENE_PICK_PROXY_THRESHOLD = 24;
+
+interface DetachedPickBucket {
+  readonly sceneParent: THREE.Group;
+  readonly pickParent: THREE.Group;
+  readonly subtrees: THREE.Object3D[];
+  detached: boolean;
+}
+
+function countPureProxyMeshes(root: THREE.Object3D, proxies: ReadonlySet<THREE.Mesh>): number {
+  let proxyCount = 0;
+  let hasNonProxyRenderable = false;
+  root.traverse((object) => {
+    if (object instanceof THREE.Mesh) {
+      if (proxies.has(object)) proxyCount += 1;
+      else hasNonProxyRenderable = true;
+    } else if (
+      object instanceof THREE.Line ||
+      object instanceof THREE.Points ||
+      object instanceof THREE.Sprite
+    ) {
+      hasNonProxyRenderable = true;
+    }
+  });
+  return hasNonProxyRenderable ? 0 : proxyCount;
+}
+
+function collectDetachedPickBucket(
+  sceneParent: THREE.Group,
+  pickParent: THREE.Group,
+  proxies: ReadonlySet<THREE.Mesh>,
+): DetachedPickBucket | null {
+  const subtrees: THREE.Object3D[] = [];
+  let proxyMeshCount = 0;
+  for (const child of sceneParent.children) {
+    if (child.userData["nonPickable"] || child.userData["mergedStatic"]) continue;
+    const count = countPureProxyMeshes(child, proxies);
+    if (count === 0) continue;
+    subtrees.push(child);
+    proxyMeshCount += count;
+  }
+  if (proxyMeshCount < OFF_SCENE_PICK_PROXY_THRESHOLD) return null;
+  return { sceneParent, pickParent, subtrees, detached: false };
+}
+
+function setBucketDetached(
+  bucket: DetachedPickBucket | null,
+  shouldDetach: boolean,
+  pickGroup: THREE.Group,
+) {
+  if (!bucket || bucket.detached === shouldDetach) return;
+  const target = shouldDetach ? bucket.pickParent : bucket.sceneParent;
+  for (const subtree of bucket.subtrees) {
+    target.add(subtree);
+  }
+  bucket.detached = shouldDetach;
+  if (shouldDetach) {
+    pickGroup.matrixWorldNeedsUpdate = true;
+  } else {
+    bucket.sceneParent.matrixWorldNeedsUpdate = true;
+  }
+}
+
 function mergeStaticLayer(
   layer: THREE.Group,
   disposables: Disposable[],
@@ -2406,8 +2469,61 @@ export function buildWorldMeshes(
     if (owner?.userData["featureId"]) confidenceOriginals.set(object, object.material);
   });
 
+  // WebGLRenderer.compile() traverses the entire scene regardless of layer or visibility; park large static proxy sets off-scene until selection or confidence inspection needs them.
+  const pickGroup = new THREE.Group();
+  pickGroup.name = "world-pick-proxies";
+  pickGroup.matrixAutoUpdate = false;
+  const pickRoads = new THREE.Group();
+  pickRoads.name = "layer:roads";
+  const pickBuildings = new THREE.Group();
+  pickBuildings.name = "layer:buildings";
+  const pickEstimatedMassing = estimatedMassingGroup ? new THREE.Group() : null;
+  if (pickEstimatedMassing) pickEstimatedMassing.name = "estimated-massing";
+
+  const roadsPickBucket = collectDetachedPickBucket(layers.roads, pickRoads, pickProxies);
+  const buildingsPickBucket = collectDetachedPickBucket(
+    layers.buildings,
+    pickBuildings,
+    pickProxies,
+  );
+  const massingPickBucket =
+    estimatedMassingGroup && pickEstimatedMassing
+      ? collectDetachedPickBucket(estimatedMassingGroup, pickEstimatedMassing, estimatedPickProxies)
+      : null;
+
+  const pickMirrorPairs: Array<readonly [THREE.Object3D, THREE.Object3D]> = [];
+  if (roadsPickBucket) {
+    pickGroup.add(pickRoads);
+    pickMirrorPairs.push([pickRoads, layers.roads]);
+  }
+  if (buildingsPickBucket || massingPickBucket) {
+    pickGroup.add(pickBuildings);
+    pickMirrorPairs.push([pickBuildings, layers.buildings]);
+  }
+  if (massingPickBucket && pickEstimatedMassing && estimatedMassingGroup) {
+    pickBuildings.add(pickEstimatedMassing);
+    pickMirrorPairs.push([pickEstimatedMassing, estimatedMassingGroup]);
+  }
+  if (pickMirrorPairs.length > 0) {
+    pickGroup.userData["mirrorPairs"] = pickMirrorPairs;
+    group.userData["pickGroup"] = pickGroup;
+  }
+
+  function syncDetachedPickBuckets(inspecting: boolean, inspectingSelection: boolean) {
+    setBucketDetached(roadsPickBucket, !inspecting, pickGroup);
+    setBucketDetached(buildingsPickBucket, !inspecting, pickGroup);
+    setBucketDetached(massingPickBucket, !inspectingSelection, pickGroup);
+  }
+
+  syncDetachedPickBuckets(false, false);
+
+  let hasPresentationOverrides = false;
+
   function updatePresentation() {
     const inspecting = confidenceVisible || selectedFeatureId !== null;
+    const inspectingSelection =
+      estimatedMassingGroup !== null && !confidenceVisible && selectedFeatureId !== null;
+    syncDetachedPickBuckets(inspecting, inspectingSelection);
     mergedStaticMeshes.forEach((mesh) => {
       const covered = Boolean(mesh.userData["coveredByMassing"]) && estimatedMassingGroup !== null;
       mesh.visible = !inspecting && !covered;
@@ -2450,8 +2566,8 @@ export function buildWorldMeshes(
     if (estimatedMassingGroup) {
       // Geometry confidence inspects canonical heights only; hide procedural massing while active.
       estimatedMassingGroup.visible = !confidenceVisible;
+      if (pickEstimatedMassing) pickEstimatedMassing.visible = estimatedMassingGroup.visible;
       nightWindows.setMassingVisible(estimatedMassingGroup.visible);
-      const inspectingSelection = !confidenceVisible && selectedFeatureId !== null;
       estimatedMergedMeshes.forEach((mesh) => {
         mesh.visible = !inspectingSelection;
       });
@@ -2459,11 +2575,13 @@ export function buildWorldMeshes(
         mesh.layers.set(inspectingSelection ? 0 : FEATURE_PICK_LAYER);
       });
     }
+    if (!inspecting && !hasPresentationOverrides) return;
+    hasPresentationOverrides = inspecting;
     confidenceOriginals.forEach((original, mesh) => {
       let owner: THREE.Object3D | null = mesh;
       let status: "known" | "inferred" | "synthetic" | "unknown" | undefined;
       let selected = false;
-      while (owner && owner !== group) {
+      while (owner && owner !== group && owner !== pickGroup) {
         status ??= owner.userData["confidence"] as typeof status;
         if (selectedFeatureId !== null && owner.userData["featureId"] === selectedFeatureId)
           selected = true;
@@ -2506,6 +2624,8 @@ export function buildWorldMeshes(
     layers,
     setLayerVisible(layer, visible) {
       layers[layer].visible = visible;
+      if (layer === "roads") pickRoads.visible = visible;
+      if (layer === "buildings") pickBuildings.visible = visible;
     },
     setLabelLanguage(language) {
       if (disposed || currentLabelLanguage === language) return;
@@ -2575,6 +2695,15 @@ export function buildWorldMeshes(
       clearLabels();
       confidenceVariants.forEach((material) => material.dispose());
       disposables.forEach((disposable) => disposable.dispose());
+      for (const bucket of [roadsPickBucket, buildingsPickBucket, massingPickBucket]) {
+        if (bucket) bucket.subtrees.length = 0;
+      }
+      pickEstimatedMassing?.clear();
+      pickBuildings.clear();
+      pickRoads.clear();
+      pickGroup.clear();
+      delete pickGroup.userData["mirrorPairs"];
+      delete group.userData["pickGroup"];
       group.removeFromParent();
       group.clear();
     },

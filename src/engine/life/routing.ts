@@ -5,6 +5,7 @@ import {
   getCachedRaisedSidewalks,
   getCachedRoadSurfaceIndex,
   getCachedStructureSidewalks,
+  hasCrossingDeckInBounds,
   hasGroundLayerGrades,
   isElevatedFootprintStepSupported,
   ROAD_AGENT_LIFT_METRES,
@@ -14,6 +15,7 @@ import {
   matchesRoadDeck,
   MAX_SUPPORT_SURFACE_STEP_METRES,
   SIDEWALK_PEDESTRIAN_HEADROOM_METRES,
+  SpatialGrid,
   resolveRoadStructure,
   resolveSidewalkWidths,
   roadDisplayElevation,
@@ -936,9 +938,26 @@ export function buildRoutingNetwork(
     string,
     { common: Array<[number, number]>; fallback: Array<[number, number]>; maxOuter: number }
   >();
+  const emittedDeckWidthCache = new Float64Array(graph.edges.length * 2).fill(Number.NaN);
   let walkerIndexesReady = false;
   let sidewalkIndex: ReturnType<typeof getCachedRaisedSidewalkElevationIndex> | null = null;
   let roadSurfaceIndex: ReturnType<typeof getCachedRoadSurfaceIndex> | null = null;
+  let cachedGroundSurfaceY = groundSurfaceElevation(null);
+  let edgeSpatialGrid: SpatialGrid<LifeEdge> | null = null;
+  const walkerSurfaceOut: WalkerSupportElevationOut = { deckY: 0, agentY: 0 };
+  interface CachedWalkerLaneCandidate {
+    pieces: CurvePiece[];
+    totalLen: number;
+    rF: number;
+    rT: number;
+    overlapsOtherRoad: boolean | null;
+    ringEntry: number | null | undefined;
+    ringExit: number | null | undefined;
+    // Flat stride-5 cache of [x, z, angle, deckY, agentY] for pieceChainSafe samples along this lane.
+    safeSamples: number[];
+    safeSamplesComplete: boolean;
+  }
+  const walkerLaneCandidateCache = new Map<string, CachedWalkerLaneCandidate>();
   const multipleRoadDecks =
     world?.roads.some((road, _, roads) => {
       const first = roads[0]!;
@@ -1161,6 +1180,9 @@ export function buildRoutingNetwork(
 
   const emittedSidewalkDeckWidth = (edge: LifeEdge, dir: 1 | -1): number | null => {
     if (!world) return null;
+    const dId = edge.id * 2 + (dir < 0 ? 1 : 0);
+    const cached = emittedDeckWidthCache[dId]!;
+    if (!Number.isNaN(cached)) return cached;
     const road = roadById.get(edge.roadId);
     if (road && resolveRoadStructure(road) !== "surface") {
       const spans = emittedStructureSidewalkSpans(edge, dir);
@@ -1170,10 +1192,14 @@ export function buildRoutingNetwork(
         const w = hi - lo;
         if (w > maxWidth) maxWidth = w;
       }
+      emittedDeckWidthCache[dId] = maxWidth;
       return maxWidth;
     }
     const runs = runsByRoadSide.get(`${edge.roadId}:${dir}`);
-    if (!runs || runs.length === 0) return 0;
+    if (!runs || runs.length === 0) {
+      emittedDeckWidthCache[dId] = 0;
+      return 0;
+    }
     const eb = edgeBounds[edge.id]!;
     const nPts = edge.points.length / 2;
     let minWidth = Infinity;
@@ -1229,7 +1255,9 @@ export function buildRoutingNetwork(
         minWidth = run.width;
       }
     }
-    return minWidth < Infinity ? minWidth : 0;
+    const widthOut = minWidth < Infinity ? minWidth : 0;
+    emittedDeckWidthCache[dId] = widthOut;
+    return widthOut;
   };
 
   const nNodes = graph.nodes.length;
@@ -1344,6 +1372,7 @@ export function buildRoutingNetwork(
   const ensureRoadSurfaceIndex = (): RoadSurfaceIndex | null => {
     if (!roadSurfaceIndex && world) {
       roadSurfaceIndex = getCachedRoadSurfaceIndex(world);
+      cachedGroundSurfaceY = groundSurfaceElevation(roadSurfaceIndex);
     }
     return roadSurfaceIndex;
   };
@@ -1351,6 +1380,12 @@ export function buildRoutingNetwork(
   const ensureWalkerIndexes = (): Float32Array => {
     if (walkerIndexesReady) return edgeConflictHalf!;
     walkerIndexesReady = true;
+    edgeSpatialGrid = new SpatialGrid<LifeEdge>(24);
+    for (let i = 0; i < graph.edges.length; i += 1) {
+      const e = graph.edges[i]!;
+      const eb = edgeBounds[e.id]!;
+      edgeSpatialGrid.insert(eb.minX, eb.minZ, eb.maxX, eb.maxZ, e);
+    }
     if (world) {
       sidewalkIndex = getCachedRaisedSidewalkElevationIndex(world);
       ensureRoadSurfaceIndex();
@@ -1443,7 +1478,9 @@ export function buildRoutingNetwork(
       samplePieceChain(pieces, ds, pose, discardChainMeta);
       const sx = pose.x;
       const sz = pose.z;
-      for (const other of graph.edges) {
+      const nearbyEdges = edgeSpatialGrid ? edgeSpatialGrid.queryXZ(sx, sz) : graph.edges;
+      for (let ei = 0; ei < nearbyEdges.length; ei += 1) {
+        const other = nearbyEdges[ei]!;
         if (other.id === edge.id) continue;
         const b = edgeBounds[other.id]!;
         if (sx < b.minX || sx > b.maxX || sz < b.minZ || sz > b.maxZ) continue;
@@ -1457,8 +1494,9 @@ export function buildRoutingNetwork(
             false,
             sidewalkIndex,
             roadSurfaceIndex,
-            undefined,
+            cachedGroundSurfaceY,
             includeEstimatedSidewalks,
+            walkerSurfaceOut,
           );
           const crossingY = roadSurfaceRenderElevation(crossing);
           if (
@@ -1511,6 +1549,7 @@ export function buildRoutingNetwork(
     deckYEnd = deckYStart,
     roadStart?: RoadSegment,
     roadEnd = roadStart,
+    cachedWalkerLane?: CachedWalkerLaneCandidate,
   ): boolean => {
     if (pieces.length === 0) return false;
     const totalLen = pieces[pieces.length - 1]!.sEnd;
@@ -1525,6 +1564,54 @@ export function buildRoutingNetwork(
       (Math.abs(roadDisplayElevation(roadEnd) - roadDisplayElevation(roadStart)) > 1e-6 ||
         roadEnd.elevationLayer !== roadStart.elevationLayer),
     );
+    if (cachedWalkerLane && walkerWithWorld && !interpolateDeckY && deckYStart !== undefined) {
+      const samples = cachedWalkerLane.safeSamples;
+      const step = Math.min(1, totalLen);
+      let idx = 0;
+      for (let s = 0; ; s += step) {
+        const ds = Math.min(s, totalLen);
+        const offset = idx * 5;
+        let x: number;
+        let z: number;
+        let angle: number;
+        let surfDeckY: number;
+        let surfAgentY: number;
+        if (offset + 4 < samples.length) {
+          x = samples[offset]!;
+          z = samples[offset + 1]!;
+          angle = samples[offset + 2]!;
+          surfDeckY = samples[offset + 3]!;
+          surfAgentY = samples[offset + 4]!;
+        } else {
+          samplePieceChain(pieces, ds, pose, discardChainMeta);
+          const surf = resolveWalkerSurfaceElevation(
+            pose.x,
+            pose.z,
+            deckYStart,
+            layerStart,
+            false,
+            sidewalkIndex,
+            roadSurfaceIndex,
+            cachedGroundSurfaceY,
+            includeEstimatedSidewalks,
+            walkerSurfaceOut,
+          );
+          x = pose.x;
+          z = pose.z;
+          angle = pose.angle;
+          surfDeckY = surf.deckY;
+          surfAgentY = surf.agentY;
+          samples.push(x, z, angle, surfDeckY, surfAgentY);
+        }
+        if (!safePose(x, z, angle, kind, surfDeckY, surfAgentY)) return false;
+        idx += 1;
+        if (ds >= totalLen) {
+          cachedWalkerLane.safeSamplesComplete = true;
+          break;
+        }
+      }
+      return true;
+    }
     for (let s = 0; ; s += Math.min(1, totalLen)) {
       const ds = Math.min(s, totalLen);
       const frac = totalLen > 0 ? ds / totalLen : 0;
@@ -1542,8 +1629,9 @@ export function buildRoutingNetwork(
           unequalConn,
           sidewalkIndex,
           roadSurfaceIndex,
-          undefined,
+          cachedGroundSurfaceY,
           includeEstimatedSidewalks,
+          walkerSurfaceOut,
         );
         if (!safePose(pose.x, pose.z, pose.angle, kind, surf.deckY, surf.agentY)) return false;
       } else if (!safePose(pose.x, pose.z, pose.angle, kind, deckY)) {
@@ -1638,6 +1726,53 @@ export function buildRoutingNetwork(
     const surfaceIdx = ensureRoadSurfaceIndex();
     const swIdx = support === "carriageway" ? null : sidewalkIndex;
     if (!surfaceIdx || (support !== "carriageway" && !swIdx)) return true;
+    const totalLen = pieces[pieces.length - 1]!.sEnd;
+    const lo = endS > startS ? startS : 0;
+    const hi = endS > startS ? endS : totalLen;
+    if (!needsSupport && checkHeadroom) {
+      let minX = Infinity;
+      let minZ = Infinity;
+      let maxX = -Infinity;
+      let maxZ = -Infinity;
+      for (let i = 0; i < pieces.length; i += 1) {
+        const p = pieces[i]!;
+        if (p.sEnd < lo - 1e-6 || p.sStart > hi + 1e-6) continue;
+        if (p.p0x < minX) minX = p.p0x;
+        if (p.p0x > maxX) maxX = p.p0x;
+        if (p.p0z < minZ) minZ = p.p0z;
+        if (p.p0z > maxZ) maxZ = p.p0z;
+        if (p.p1x < minX) minX = p.p1x;
+        if (p.p1x > maxX) maxX = p.p1x;
+        if (p.p1z < minZ) minZ = p.p1z;
+        if (p.p1z > maxZ) maxZ = p.p1z;
+        if (p.kind === 1) {
+          if (p.cx < minX) minX = p.cx;
+          if (p.cx > maxX) maxX = p.cx;
+          if (p.cz < minZ) minZ = p.cz;
+          if (p.cz > maxZ) maxZ = p.cz;
+        }
+      }
+      if (minX <= maxX) {
+        const pad = Math.hypot(halfLength, halfWidth) + 0.02;
+        if (
+          !hasCrossingDeckInBounds(
+            swIdx,
+            surfaceIdx,
+            minX - pad,
+            minZ - pad,
+            maxX + pad,
+            maxZ + pad,
+            y0,
+            layer0,
+            y1,
+            layer1,
+            includeEstimatedSidewalks,
+          )
+        ) {
+          return true;
+        }
+      }
+    }
     const segmentFootprintSupported = (
       a: Pick<LanePoseOut, "x" | "z" | "tx" | "tz">,
       b: LanePoseOut,
@@ -1680,9 +1815,6 @@ export function buildRoutingNetwork(
         )
       );
     };
-    const totalLen = pieces[pieces.length - 1]!.sEnd;
-    const lo = endS > startS ? startS : 0;
-    const hi = endS > startS ? endS : totalLen;
     const unequalConn =
       Math.abs(roadDisplayElevation(anchorEnd) - roadDisplayElevation(anchorStart)) > 1e-6 ||
       layer1 !== layer0;
@@ -1705,8 +1837,9 @@ export function buildRoutingNetwork(
                   unequalConn,
                   swIdx,
                   surfaceIdx,
-                  undefined,
+                  cachedGroundSurfaceY,
                   includeEstimatedSidewalks,
+                  walkerSurfaceOut,
                 ).agentY,
           )
         : null;
@@ -1825,6 +1958,7 @@ export function buildRoutingNetwork(
           candLen: number,
           rF: number,
           rT: number,
+          cachedWalkerLane?: CachedWalkerLaneCandidate,
         ) => {
           let perimEntry = false;
           let entryS = Math.min(candLen * 0.4, dims.halfLength + 0.25);
@@ -1835,7 +1969,13 @@ export function buildRoutingNetwork(
             const exitRing = coreRadius + 25;
             const rOriginFrom = Math.hypot(graph.nodes[fromNode]!.x, graph.nodes[fromNode]!.z);
             const rOriginTo = Math.hypot(graph.nodes[toNode]!.x, graph.nodes[toNode]!.z);
-            const ringEntry = distanceToRadius(candPieces, entryRing, true);
+            let ringEntry: number | null;
+            if (cachedWalkerLane && cachedWalkerLane.ringEntry !== undefined) {
+              ringEntry = cachedWalkerLane.ringEntry;
+            } else {
+              ringEntry = distanceToRadius(candPieces, entryRing, true);
+              if (cachedWalkerLane) cachedWalkerLane.ringEntry = ringEntry;
+            }
             if (ringEntry !== null) {
               perimEntry = true;
               entryS = ringEntry;
@@ -1843,7 +1983,13 @@ export function buildRoutingNetwork(
               perimEntry = true;
               entryS = Math.min(candLen * 0.4, dims.halfLength + 0.25);
             }
-            const ringExit = distanceToRadius(candPieces, exitRing, false);
+            let ringExit: number | null;
+            if (cachedWalkerLane && cachedWalkerLane.ringExit !== undefined) {
+              ringExit = cachedWalkerLane.ringExit;
+            } else {
+              ringExit = distanceToRadius(candPieces, exitRing, false);
+              if (cachedWalkerLane) cachedWalkerLane.ringExit = ringExit;
+            }
             if (ringExit !== null && (!perimEntry || ringExit > entryS + minPortalTravel)) {
               perimExit = true;
               candExitS = ringExit;
@@ -1965,18 +2111,74 @@ export function buildRoutingNetwork(
           : 0;
         const deckFits = !walker || deckW <= 0 || deckW + 1e-6 >= dims.halfWidth * 2;
         const laneAccessOk = accessOk && deckFits;
-        const evaluateCandidate = (candPieces: readonly CurvePiece[], offsetVal: number) => {
-          const candLen = candPieces[candPieces.length - 1]!.sEnd;
-          samplePieceChain(candPieces, 0, pose, discardChainMeta);
-          const rF = Math.hypot(pose.x - centerX, pose.z - centerZ);
-          samplePieceChain(candPieces, candLen, pose, discardChainMeta);
-          const rT = Math.hypot(pose.x - centerX, pose.z - centerZ);
-          const geoSafe =
+        const getWalkerLaneCandidate = (offsetVal: number): CachedWalkerLaneCandidate => {
+          const cacheKey = `${dId}:${offsetVal}:${baseSpeed}`;
+          let entry = walkerLaneCandidateCache.get(cacheKey);
+          if (!entry) {
+            const candPieces = buildDirectedLanePieces(edge, dir, offsetVal, aLat, baseSpeed);
+            const totalLen = candPieces[candPieces.length - 1]!.sEnd;
+            samplePieceChain(candPieces, 0, pose, discardChainMeta);
+            const rF = Math.hypot(pose.x - centerX, pose.z - centerZ);
+            samplePieceChain(candPieces, totalLen, pose, discardChainMeta);
+            const rT = Math.hypot(pose.x - centerX, pose.z - centerZ);
+            entry = {
+              pieces: candPieces,
+              totalLen,
+              rF,
+              rT,
+              overlapsOtherRoad: null,
+              ringEntry: undefined,
+              ringExit: undefined,
+              safeSamples: [],
+              safeSamplesComplete: false,
+            };
+            walkerLaneCandidateCache.set(cacheKey, entry);
+          }
+          return entry;
+        };
+
+        const evaluateCandidate = (
+          candPieces: readonly CurvePiece[],
+          offsetVal: number,
+          cachedWalkerLane?: CachedWalkerLaneCandidate,
+        ) => {
+          let candLen: number;
+          let rF: number;
+          let rT: number;
+          if (cachedWalkerLane) {
+            candLen = cachedWalkerLane.totalLen;
+            rF = cachedWalkerLane.rF;
+            rT = cachedWalkerLane.rT;
+          } else {
+            candLen = candPieces[candPieces.length - 1]!.sEnd;
+            samplePieceChain(candPieces, 0, pose, discardChainMeta);
+            rF = Math.hypot(pose.x - centerX, pose.z - centerZ);
+            samplePieceChain(candPieces, candLen, pose, discardChainMeta);
+            rT = Math.hypot(pose.x - centerX, pose.z - centerZ);
+          }
+          let geoSafe =
             laneAccessOk &&
-            pieceChainSafe(candPieces, kind, edgeDeckY, edgeDeckY, edgeRoad, edgeRoad) &&
-            !(walker && sidewalkOverlapsOtherRoad(candPieces, edge));
+            pieceChainSafe(
+              candPieces,
+              kind,
+              edgeDeckY,
+              edgeDeckY,
+              edgeRoad,
+              edgeRoad,
+              cachedWalkerLane,
+            );
+          if (geoSafe && walker) {
+            if (cachedWalkerLane) {
+              if (cachedWalkerLane.overlapsOtherRoad === null) {
+                cachedWalkerLane.overlapsOtherRoad = sidewalkOverlapsOtherRoad(candPieces, edge);
+              }
+              geoSafe = !cachedWalkerLane.overlapsOtherRoad;
+            } else {
+              geoSafe = !sidewalkOverlapsOtherRoad(candPieces, edge);
+            }
+          }
           const perim = geoSafe
-            ? resolvePerimeterEndpoints(candPieces, candLen, rF, rT)
+            ? resolvePerimeterEndpoints(candPieces, candLen, rF, rT, cachedWalkerLane)
             : {
                 isPerimeterEntry: false,
                 portalEntryS: Math.min(candLen * 0.4, dims.halfLength + 0.25),
@@ -2059,8 +2261,11 @@ export function buildRoutingNetwork(
               ? 0
               : Math.min(Math.max(0, edge.width * 0.48 - dims.halfWidth), edge.width / 4);
         }
-        let pieces = buildDirectedLanePieces(edge, dir, chosenOffset, aLat, baseSpeed);
-        let evaluated = evaluateCandidate(pieces, chosenOffset);
+        let walkerCand = walker ? getWalkerLaneCandidate(chosenOffset) : undefined;
+        let pieces = walkerCand
+          ? walkerCand.pieces
+          : buildDirectedLanePieces(edge, dir, chosenOffset, aLat, baseSpeed);
+        let evaluated = evaluateCandidate(pieces, chosenOffset, walkerCand);
 
         if (!evaluated.isSafe && laneAccessOk && walker && kind !== "vendor") {
           const clampDeck = (off: number) =>
@@ -2083,8 +2288,9 @@ export function buildRoutingNetwork(
                 : [Math.max(minOffDeck, fallbackSidewalkWidth / 2), minOffDeck];
           for (const kerbOffset of fallbackKerbOffsets) {
             chosenOffset = edge.width / 2 + kerbOffset;
-            pieces = buildDirectedLanePieces(edge, dir, chosenOffset, aLat, baseSpeed);
-            evaluated = evaluateCandidate(pieces, chosenOffset);
+            walkerCand = getWalkerLaneCandidate(chosenOffset);
+            pieces = walkerCand.pieces;
+            evaluated = evaluateCandidate(pieces, chosenOffset, walkerCand);
             if (evaluated.isSafe) break;
           }
         }
@@ -2116,8 +2322,9 @@ export function buildRoutingNetwork(
                 false,
                 sidewalkIndex,
                 roadSurfaceIndex,
-                undefined,
+                cachedGroundSurfaceY,
                 includeEstimatedSidewalks,
+                walkerSurfaceOut,
               );
               portalPoseSafe = safePose(pose.x, pose.z, pose.angle, kind, surf.deckY, surf.agentY);
             }

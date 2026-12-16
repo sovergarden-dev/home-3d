@@ -13,7 +13,6 @@ import { assessWallHeight } from "@/world/wallHeight";
 import { buildLifeGraph, type LifeEdge, type LifeGraph } from "./graph";
 import {
   LIFE_DIMENSIONS,
-  orientedBoxBounds,
   orientedBoxOverlapsPolygon,
   orientedBoxesSeparated,
   type LifeKind,
@@ -42,6 +41,7 @@ import {
   getCachedRaisedSidewalkElevationIndex,
   getCachedRoadSurfaceIndex,
   hasGroundLayerGrades,
+  isDeeplyImmutableWorld,
   isElevatedFootprintStepSupported,
   isInterpolatedFootprintSupported,
   MAX_SUPPORT_SURFACE_STEP_METRES,
@@ -57,6 +57,7 @@ import {
   WORLD_GROUND_SURFACE_Y,
   groundSurfaceElevation,
   type RoadSignalAxisResolver,
+  type RoadSurfaceIndex,
 } from "@/engine/world/streetStyling";
 
 type RoutingConnector = RoutingNetwork["connectors"][number];
@@ -543,8 +544,8 @@ export function createWorldSafePose(
     pushSolid(lot.geometry, WORLD_GROUND_SURFACE_Y - 0.5, lotMaxY);
   }
   if (solidBounds.length === 0) return () => true;
-  const gridCell = 24;
-  const solidGrid = new Map<string, SafePoseSolid[]>();
+  const gridCell = 10;
+  const solidGrid = new Map<number, Map<number, SafePoseSolid[]>>();
   const unboundedSolids: SafePoseSolid[] = [];
   for (const entry of solidBounds) {
     if (!entry.bounds) {
@@ -556,11 +557,15 @@ export function createWorldSafePose(
     const minGz = Math.floor(entry.bounds.minZ / gridCell);
     const maxGz = Math.floor(entry.bounds.maxZ / gridCell);
     for (let gx = minGx; gx <= maxGx; gx++) {
+      let col = solidGrid.get(gx);
+      if (!col) {
+        col = new Map<number, SafePoseSolid[]>();
+        solidGrid.set(gx, col);
+      }
       for (let gz = minGz; gz <= maxGz; gz++) {
-        const key = `${gx}:${gz}`;
-        const bucket = solidGrid.get(key);
+        const bucket = col.get(gz);
         if (bucket) bucket.push(entry);
-        else solidGrid.set(key, [entry]);
+        else col.set(gz, [entry]);
       }
     }
   }
@@ -572,7 +577,8 @@ export function createWorldSafePose(
     rotation: number,
     halfLength: number,
     halfWidth: number,
-    agentBounds: { minX: number; minZ: number; maxX: number; maxZ: number },
+    hx: number,
+    hz: number,
     agentMinY: number | undefined,
     agentMaxY: number | undefined,
   ) => {
@@ -583,7 +589,7 @@ export function createWorldSafePose(
     ) {
       return false;
     }
-    if (isBoxDisjoint(entry.bounds, x, z, agentBounds.maxX - x, agentBounds.maxZ - z)) {
+    if (isBoxDisjoint(entry.bounds, x, z, hx, hz)) {
       return false;
     }
     if (entry.roofPrism) {
@@ -628,17 +634,21 @@ export function createWorldSafePose(
       : hasDeckY
         ? deckY + (isWalkerKind(kind) ? SIDEWALK_RISE_METRES : 0) + dims.height
         : undefined;
-    const bounds = orientedBoxBounds(x, z, rotation, dims.halfLength, dims.halfWidth);
-    for (const entry of unboundedSolids) {
+    const absC = Math.abs(Math.cos(rotation));
+    const absS = Math.abs(Math.sin(rotation));
+    const hx = dims.halfLength * absC + dims.halfWidth * absS;
+    const hz = dims.halfLength * absS + dims.halfWidth * absC;
+    for (let i = 0; i < unboundedSolids.length; i += 1) {
       if (
         hitSolid(
-          entry,
+          unboundedSolids[i]!,
           x,
           z,
           rotation,
           dims.halfLength,
           dims.halfWidth,
-          bounds,
+          hx,
+          hz,
           agentMinY,
           agentMaxY,
         )
@@ -646,24 +656,27 @@ export function createWorldSafePose(
         return false;
       }
     }
-    const minGx = Math.floor(bounds.minX / gridCell);
-    const maxGx = Math.floor(bounds.maxX / gridCell);
-    const minGz = Math.floor(bounds.minZ / gridCell);
-    const maxGz = Math.floor(bounds.maxZ / gridCell);
+    const minGx = Math.floor((x - hx) / gridCell);
+    const maxGx = Math.floor((x + hx) / gridCell);
+    const minGz = Math.floor((z - hz) / gridCell);
+    const maxGz = Math.floor((z + hz) / gridCell);
     for (let gx = minGx; gx <= maxGx; gx++) {
+      const col = solidGrid.get(gx);
+      if (!col) continue;
       for (let gz = minGz; gz <= maxGz; gz++) {
-        const bucket = solidGrid.get(`${gx}:${gz}`);
+        const bucket = col.get(gz);
         if (!bucket) continue;
-        for (const entry of bucket) {
+        for (let i = 0; i < bucket.length; i += 1) {
           if (
             hitSolid(
-              entry,
+              bucket[i]!,
               x,
               z,
               rotation,
               dims.halfLength,
               dims.halfWidth,
-              bounds,
+              hx,
+              hz,
               agentMinY,
               agentMaxY,
             )
@@ -675,6 +688,587 @@ export function createWorldSafePose(
     }
     return true;
   };
+}
+
+const NULL_MASSING_CACHE_KEY = Object.freeze({});
+const cachedLifeGraphs = new WeakMap<WorldData, LifeGraph>();
+const cachedWorldSafePoses = new WeakMap<WorldData, WeakMap<object, SafePoseFn>>();
+
+interface CachedRoutingBundle {
+  readonly safeAt: SafePoseFn;
+  readonly routing: RoutingNetwork;
+  getCoreDirectedIds(kind: LifeKind): readonly number[] | undefined;
+}
+
+const cachedRoutingBundles = new WeakMap<
+  WorldData,
+  WeakMap<object, Map<string, CachedRoutingBundle>>
+>();
+
+function getCachedLifeGraph(world: WorldData): LifeGraph {
+  if (!isDeeplyImmutableWorld(world)) return buildLifeGraph(world);
+  let graph = cachedLifeGraphs.get(world);
+  if (!graph) {
+    graph = buildLifeGraph(world);
+    cachedLifeGraphs.set(world, graph);
+  }
+  return graph;
+}
+
+function getCachedWorldSafePose(world: WorldData, massingPlan?: MassingPlan | null): SafePoseFn {
+  if (!isDeeplyImmutableWorld(world)) return createWorldSafePose(world, massingPlan);
+  let byMassing = cachedWorldSafePoses.get(world);
+  if (!byMassing) {
+    byMassing = new WeakMap<object, SafePoseFn>();
+    cachedWorldSafePoses.set(world, byMassing);
+  }
+  const key: object = massingPlan ?? NULL_MASSING_CACHE_KEY;
+  let safePose = byMassing.get(key);
+  if (!safePose) {
+    safePose = createWorldSafePose(world, massingPlan);
+    byMassing.set(key, safePose);
+  }
+  return safePose;
+}
+
+function signalIntersectionCacheKey(signalIntersection?: SignalIntersectionConfig): string {
+  if (!signalIntersection) return "none";
+  return `${signalIntersection.centerX},${signalIntersection.centerZ},${signalIntersection.innerRadius},${signalIntersection.elevationLayer ?? 0},${signalIntersection.structure ?? "surface"}`;
+}
+
+interface SignalEdgeAxisEntry {
+  readonly edge: LifeEdge;
+  readonly axis: 1 | 2;
+}
+
+const MIN_VIABLE_CROSSWALK_WINDOW_S = 1.25;
+const isUnprotectableTwoPhaseCrosswalk = (mask: number): boolean =>
+  (mask & 3) === 3 || (mask & 4) !== 0;
+
+const computeBriskCrossSpeed = (
+  minVCap: number,
+  walkerLaneCruise: number,
+  wet: boolean,
+  floodScale: number,
+): number => {
+  const crossCruise = Math.max(walkerLaneCruise, 1.75 * (wet ? 0.85 : 1) * floodScale);
+  const effVCap = Math.max(minVCap, Math.min(crossCruise, minVCap * 1.55));
+  return Math.min(crossCruise, effVCap);
+};
+
+const computeCrosswalkCutoffForSpeeds = (
+  clearDistance: number,
+  laneGap: number,
+  speed: number,
+  approachSpeed: number,
+  crossSpeed: number,
+): number => {
+  const effApproach = Math.max(0.2, approachSpeed);
+  const effCross = Math.max(0.2, crossSpeed);
+  const approachTime = laneGap / effApproach;
+  const dv = Math.max(0, effCross - speed);
+  const accelLoss = (0.5 * dv * dv) / (ACCEL_RATE * effCross);
+  const clearTime = approachTime + clearDistance / effCross + accelLoss + 0.5;
+  return Math.min(8.0, 12.0 - clearTime);
+};
+
+const computeCrosswalkAdmissionCutoff = (
+  clearDistance: number,
+  minVCap: number,
+  laneGap: number,
+  speed: number,
+  walkerLaneCruise: number,
+  wet: boolean,
+  floodScale: number,
+): number =>
+  computeCrosswalkCutoffForSpeeds(
+    clearDistance,
+    laneGap,
+    speed,
+    walkerLaneCruise,
+    computeBriskCrossSpeed(minVCap, walkerLaneCruise, wet, floodScale),
+  );
+
+interface WorldSignalNetworkContext {
+  readonly roadRenderYByEdge: Float64Array;
+  readonly roadDisplayYByEdge: Float64Array;
+  readonly roadLayerByEdge: Int32Array;
+  readonly graphPhysicalDeg: Int32Array;
+  readonly signalNode: Uint8Array;
+  readonly signalAxis: Uint8Array;
+  readonly resolveConnectorExpectedDeck: (
+    fromEdgeIdx: number,
+    toEdgeIdx: number,
+    frac: number,
+    out?: ExpectedDeckOut,
+  ) => ExpectedDeckOut;
+  readonly resolveSignalRoadAxis: (toNode: number) => RoadSignalAxisResolver;
+  readonly resolveOwnNodeSignalRoadAxis: (
+    node: number,
+    excludeEdgeId?: number,
+  ) => RoadSignalAxisResolver;
+  readonly sampleConnectorCrosswalkProfile: (
+    kind: LifeKind,
+    pieces: readonly CurvePiece[],
+    length: number,
+    fromEdgeIdx: number,
+    toEdgeIdx: number,
+    toNode: number,
+  ) => { mask: number; clearDistance: number; lastBoxHitS: number };
+  readonly evaluateWalkerConnectorLandingSignal: (
+    kind: LifeKind,
+    toNode: number,
+    pieces: readonly CurvePiece[],
+    length: number,
+    toEdgeId: number,
+    toLaneFromNode: number,
+    toLaneToNode: number,
+    toLanePieces: readonly CurvePiece[],
+    entryS: number,
+  ) => { toNodeLandingMask: number; unprotectableEndpoint: boolean };
+  readonly allowConnector: ConnectorFilterFn | undefined;
+  readonly resolveConnectorEntryS: ReturnType<typeof createSignalConnectorEntrySResolver>;
+}
+
+const cachedWorldSignalContexts = new WeakMap<WorldData, Map<string, WorldSignalNetworkContext>>();
+
+function buildWorldSignalNetworkContext(
+  world: WorldData,
+  graph: LifeGraph,
+  roadSurfaceIndex: RoadSurfaceIndex | null,
+  signalIntersection: SignalIntersectionConfig | undefined,
+): WorldSignalNetworkContext {
+  const roadById = new Map(world.roads.map((road) => [road.localId, road]));
+  const roadRenderYByEdge = Float64Array.from(graph.edges, (edge) => {
+    const road = roadById.get(edge.roadId);
+    return road ? roadSurfaceRenderElevation(road) : 0.02;
+  });
+  const roadDisplayYByEdge = Float64Array.from(graph.edges, (edge) => {
+    const road = roadById.get(edge.roadId);
+    return road ? roadDisplayElevation(road) : 0.02;
+  });
+  const roadLayerByEdge = Int32Array.from(graph.edges, (edge) => {
+    return roadById.get(edge.roadId)?.elevationLayer ?? 0;
+  });
+  const resolveConnectorExpectedDeck = (
+    fromEdgeIdx: number,
+    toEdgeIdx: number,
+    frac: number,
+    out?: ExpectedDeckOut,
+  ): ExpectedDeckOut => {
+    const target = out ?? { expectedRoadY: 0, expectedLayer: 0, unequalConn: false };
+    const y0 =
+      fromEdgeIdx >= 0 && fromEdgeIdx < roadRenderYByEdge.length
+        ? roadRenderYByEdge[fromEdgeIdx]!
+        : 0.02;
+    const physY0 =
+      fromEdgeIdx >= 0 && fromEdgeIdx < roadDisplayYByEdge.length
+        ? roadDisplayYByEdge[fromEdgeIdx]!
+        : y0;
+    const fromLayer =
+      fromEdgeIdx >= 0 && fromEdgeIdx < roadLayerByEdge.length ? roadLayerByEdge[fromEdgeIdx]! : 0;
+    if (toEdgeIdx < 0 || toEdgeIdx === fromEdgeIdx) {
+      target.expectedRoadY = y0;
+      target.expectedLayer = fromLayer;
+      target.unequalConn = false;
+      return target;
+    }
+    const y1 =
+      toEdgeIdx >= 0 && toEdgeIdx < roadRenderYByEdge.length ? roadRenderYByEdge[toEdgeIdx]! : y0;
+    const physY1 =
+      toEdgeIdx >= 0 && toEdgeIdx < roadDisplayYByEdge.length
+        ? roadDisplayYByEdge[toEdgeIdx]!
+        : physY0;
+    const toLayer =
+      toEdgeIdx >= 0 && toEdgeIdx < roadLayerByEdge.length
+        ? roadLayerByEdge[toEdgeIdx]!
+        : fromLayer;
+    const unequalConn = Math.abs(physY1 - physY0) > 1e-6 || toLayer !== fromLayer;
+    if (!unequalConn && y0 === y1) {
+      target.expectedRoadY = y0;
+      target.expectedLayer = fromLayer;
+      target.unequalConn = false;
+      return target;
+    }
+    const clampedFrac = Math.max(0, Math.min(1, frac));
+    target.expectedRoadY = clampedFrac === 1 ? y1 : y0 + (y1 - y0) * clampedFrac;
+    target.expectedLayer =
+      fromLayer === toLayer ? fromLayer : clampedFrac < 0.5 ? fromLayer : toLayer;
+    target.unequalConn = unequalConn;
+    return target;
+  };
+
+  const { graphPhysicalDeg, signalNode, signalAxis } = computeSignalApproachState(
+    graph,
+    signalIntersection,
+  );
+  const isSignalNodeWithDeg = (nodeId: number, deg: number): boolean => {
+    if (!signalIntersection || deg < 3) return false;
+    const node = graph.nodes[nodeId];
+    if (!node) return false;
+    return isNodeInSignalIntersection(node, signalIntersection);
+  };
+  const signalEdgesByNodeAndRoad = new Map<number, Map<string, SignalEdgeAxisEntry[]>>();
+  const signalEdgesByRoad = new Map<string, SignalEdgeAxisEntry[]>();
+  const recordSignalEdgeAxis = (nodeId: number, edge: LifeEdge, axis: 1 | 2) => {
+    let byRoad = signalEdgesByNodeAndRoad.get(nodeId);
+    if (!byRoad) {
+      byRoad = new Map<string, SignalEdgeAxisEntry[]>();
+      signalEdgesByNodeAndRoad.set(nodeId, byRoad);
+    }
+    const entry: SignalEdgeAxisEntry = { edge, axis };
+    const nodeBucket = byRoad.get(edge.roadId);
+    if (nodeBucket) nodeBucket.push(entry);
+    else byRoad.set(edge.roadId, [entry]);
+    const roadBucket = signalEdgesByRoad.get(edge.roadId);
+    if (roadBucket) roadBucket.push(entry);
+    else signalEdgesByRoad.set(edge.roadId, [entry]);
+  };
+  if (signalIntersection) {
+    for (const edge of graph.edges) {
+      if (signalNode[edge.to]) {
+        recordSignalEdgeAxis(edge.to, edge, terminalApproachAxis(graph, edge, 1));
+      }
+      if (signalNode[edge.from]) {
+        recordSignalEdgeAxis(edge.from, edge, terminalApproachAxis(graph, edge, -1));
+      }
+    }
+  }
+  const matchSignalEntriesForSegment = (
+    entries: readonly SignalEdgeAxisEntry[] | undefined,
+    ax?: number,
+    az?: number,
+    bx?: number,
+    bz?: number,
+    qx?: number,
+    qz?: number,
+    excludeEdgeId = -1,
+  ): 1 | 2 | 3 | null => {
+    if (!entries || entries.length === 0) return null;
+    if (ax === undefined || az === undefined || bx === undefined || bz === undefined) {
+      let mask = 0;
+      for (const entry of entries) {
+        if (excludeEdgeId >= 0 && entry.edge.id === excludeEdgeId) continue;
+        mask |= entry.axis;
+      }
+      return mask === 0 ? null : (mask as 1 | 2 | 3);
+    }
+    const sdx = bx - ax;
+    const sdz = bz - az;
+    const sLen = Math.hypot(sdx, sdz);
+    if (sLen <= 1e-6) return null;
+    const ux = sdx / sLen;
+    const uz = sdz / sLen;
+    const nx = -uz;
+    const nz = ux;
+    const qT = qx !== undefined && qz !== undefined ? (qx - ax) * ux + (qz - az) * uz : sLen * 0.5;
+    let bestDist = Infinity;
+    let bestMask = 0;
+    for (const entry of entries) {
+      if (excludeEdgeId >= 0 && entry.edge.id === excludeEdgeId) continue;
+      const pts = entry.edge.points;
+      const nPts = pts.length / 2;
+      let edgeMinDist = Infinity;
+      for (let i = 0; i < nPts - 1; i++) {
+        const px = pts[i * 2]!;
+        const pz = pts[i * 2 + 1]!;
+        const ex = pts[(i + 1) * 2]!;
+        const ez = pts[(i + 1) * 2 + 1]!;
+        const latP = Math.abs((px - ax) * nx + (pz - az) * nz);
+        const latE = Math.abs((ex - ax) * nx + (ez - az) * nz);
+        if (latP > 0.05 || latE > 0.05) continue;
+        const tP = (px - ax) * ux + (pz - az) * uz;
+        const tE = (ex - ax) * ux + (ez - az) * uz;
+        const ovStart = Math.max(0, Math.min(tP, tE));
+        const ovEnd = Math.min(sLen, Math.max(tP, tE));
+        if (ovEnd - ovStart <= 1e-3) continue;
+        const distAlong = qT < ovStart ? ovStart - qT : qT > ovEnd ? qT - ovEnd : 0;
+        if (distAlong < edgeMinDist) edgeMinDist = distAlong;
+      }
+      if (!Number.isFinite(edgeMinDist)) continue;
+      if (edgeMinDist < bestDist - 1e-4) {
+        bestDist = edgeMinDist;
+        bestMask = entry.axis;
+      } else if (Math.abs(edgeMinDist - bestDist) <= 1e-4) {
+        bestMask |= entry.axis;
+      }
+    }
+    return bestMask === 0 ? null : (bestMask as 1 | 2 | 3);
+  };
+  const resolveSignalRoadAxis =
+    (toNode: number): RoadSignalAxisResolver =>
+    (roadId, ax, az, bx, bz, qx, qz) =>
+      matchSignalEntriesForSegment(
+        signalEdgesByNodeAndRoad.get(toNode)?.get(roadId),
+        ax,
+        az,
+        bx,
+        bz,
+        qx,
+        qz,
+      ) ?? matchSignalEntriesForSegment(signalEdgesByRoad.get(roadId), ax, az, bx, bz, qx, qz);
+  const resolveOwnNodeSignalRoadAxis =
+    (node: number, excludeEdgeId = -1): RoadSignalAxisResolver =>
+    (roadId, ax, az, bx, bz, qx, qz) =>
+      matchSignalEntriesForSegment(
+        signalEdgesByNodeAndRoad.get(node)?.get(roadId),
+        ax,
+        az,
+        bx,
+        bz,
+        qx,
+        qz,
+        excludeEdgeId,
+      ) ?? 0;
+
+  const crossPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+  const crossDeckOut: ExpectedDeckOut = {
+    expectedRoadY: 0,
+    expectedLayer: 0,
+    unequalConn: false,
+  };
+  const crossDiscardMeta: PieceChainSampleMetaOut = {
+    pieceIndex: 0,
+    vCapUpcoming: Infinity,
+    distToNextCurve: Infinity,
+  };
+  const sampleConnectorCrosswalkProfile = (
+    kind: LifeKind,
+    pieces: readonly CurvePiece[],
+    length: number,
+    fromEdgeIdx: number,
+    toEdgeIdx: number,
+    toNode: number,
+  ): { mask: number; clearDistance: number; lastBoxHitS: number } => {
+    if (!roadSurfaceIndex || length <= 0.05) {
+      return { mask: 0, clearDistance: 0, lastBoxHitS: 0 };
+    }
+    const dims = LIFE_DIMENSIONS[kind];
+    const resolveAxis =
+      signalIntersection && toNode >= 0 ? resolveSignalRoadAxis(toNode) : undefined;
+    const steps = Math.max(4, Math.ceil(length / 0.25));
+    const stepLen = length / steps;
+    const sampleHalfLength = stepLen * 0.5 + dims.halfLength;
+    const sampleHalfWidth = dims.halfWidth;
+    let mask = 0;
+    let lastHitS = 0;
+    let lastBoxHitS = 0;
+    let endMask = 0;
+    for (let i = 0; i <= steps; i++) {
+      if (i < steps) {
+        const sMid = (i + 0.5) * stepLen;
+        samplePieceChain(pieces, sMid, crossPose, crossDiscardMeta);
+        const stepDeck = resolveConnectorExpectedDeck(
+          fromEdgeIdx,
+          toEdgeIdx,
+          sMid / length,
+          crossDeckOut,
+        );
+        const sampleMask = sampleRoadCarriagewayAxesForBox(
+          roadSurfaceIndex,
+          crossPose.x,
+          crossPose.z,
+          crossPose.angle,
+          sampleHalfLength,
+          sampleHalfWidth,
+          stepDeck.expectedRoadY,
+          stepDeck.expectedLayer,
+          resolveAxis,
+        );
+        if (sampleMask !== 0) {
+          mask |= sampleMask;
+          lastHitS = (i + 1) * stepLen;
+        }
+      }
+      const sExact = i === steps ? length : i * stepLen;
+      samplePieceChain(pieces, sExact, crossPose, crossDiscardMeta);
+      const exactDeck = resolveConnectorExpectedDeck(
+        fromEdgeIdx,
+        toEdgeIdx,
+        sExact / length,
+        crossDeckOut,
+      );
+      const exactMask = sampleRoadCarriagewayAxesForBox(
+        roadSurfaceIndex,
+        crossPose.x,
+        crossPose.z,
+        crossPose.angle,
+        dims.halfLength,
+        dims.halfWidth,
+        exactDeck.expectedRoadY,
+        exactDeck.expectedLayer,
+        resolveAxis,
+      );
+      if (exactMask !== 0) {
+        mask |= exactMask;
+        lastBoxHitS = sExact;
+        if (i === steps) {
+          endMask = exactMask;
+          lastHitS = length;
+        }
+      }
+    }
+    const clearDistance =
+      mask !== 0
+        ? endMask !== 0
+          ? length + dims.halfLength
+          : Math.min(length, lastHitS + dims.halfLength)
+        : 0;
+    return { mask, clearDistance, lastBoxHitS };
+  };
+  const evaluateWalkerConnectorLandingSignal = (
+    kind: LifeKind,
+    toNode: number,
+    pieces: readonly CurvePiece[],
+    length: number,
+    toEdgeId: number,
+    toLaneFromNode: number,
+    toLaneToNode: number,
+    toLanePieces: readonly CurvePiece[],
+    entryS: number,
+  ): { toNodeLandingMask: number; unprotectableEndpoint: boolean } => {
+    if (!roadSurfaceIndex || !signalIntersection || toLanePieces.length === 0) {
+      return { toNodeLandingMask: 0, unprotectableEndpoint: false };
+    }
+    const dims = LIFE_DIMENSIONS[kind];
+    const connEndPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+    samplePieceChain(pieces, length, connEndPose, crossDiscardMeta);
+    const landPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
+    samplePieceChain(toLanePieces, entryS, landPose, crossDiscardMeta);
+    const landDeck = resolveConnectorExpectedDeck(toEdgeId, -1, 0, crossDeckOut);
+    const stepAngle = stepHeading(connEndPose.angle, landPose.angle, true);
+    let toNodeLandingMask = 0;
+    if (toNode >= 0 && signalNode[toNode]) {
+      const resolveToNode = resolveSignalRoadAxis(toNode);
+      for (const ang of [landPose.angle, stepAngle]) {
+        toNodeLandingMask |= sampleRoadCarriagewayAxesForBox(
+          roadSurfaceIndex,
+          landPose.x,
+          landPose.z,
+          ang,
+          dims.halfLength,
+          dims.halfWidth,
+          landDeck.expectedRoadY,
+          landDeck.expectedLayer,
+          resolveToNode,
+        );
+      }
+    }
+    let unprotectableEndpoint = false;
+    for (const epNode of [toLaneFromNode, toLaneToNode]) {
+      if (epNode < 0 || epNode === toNode || !signalNode[epNode]) continue;
+      const epMask = sampleRoadCarriagewayAxesForBox(
+        roadSurfaceIndex,
+        landPose.x,
+        landPose.z,
+        landPose.angle,
+        dims.halfLength,
+        dims.halfWidth,
+        landDeck.expectedRoadY,
+        landDeck.expectedLayer,
+        resolveOwnNodeSignalRoadAxis(epNode),
+      );
+      if (isUnprotectableTwoPhaseCrosswalk(epMask)) {
+        unprotectableEndpoint = true;
+        break;
+      }
+    }
+    return { toNodeLandingMask, unprotectableEndpoint };
+  };
+  const allowConnector: ConnectorFilterFn | undefined = signalIntersection
+    ? ({
+        kind,
+        fromEdgeId,
+        toEdgeId,
+        toNode,
+        toNodeDeg,
+        pieces,
+        length,
+        minVCap,
+        toLaneFromNode,
+        toLaneToNode,
+        toLanePieces,
+        entryS,
+      }) => {
+        if (!isWalkerKind(kind)) return true;
+        const landingSignal = evaluateWalkerConnectorLandingSignal(
+          kind,
+          toNode,
+          pieces,
+          length,
+          toEdgeId,
+          toLaneFromNode,
+          toLaneToNode,
+          toLanePieces,
+          entryS,
+        );
+        if (landingSignal.unprotectableEndpoint) return false;
+        if (!isSignalNodeWithDeg(toNode, toNodeDeg)) return true;
+        const cw = sampleConnectorCrosswalkProfile(
+          kind,
+          pieces,
+          length,
+          fromEdgeId,
+          toEdgeId,
+          toNode,
+        );
+        const combinedMask = cw.mask | landingSignal.toNodeLandingMask;
+        if (combinedMask === 0) return true;
+        if (isUnprotectableTwoPhaseCrosswalk(combinedMask)) return false;
+        const stopLaneGap = LIFE_DIMENSIONS[kind].halfLength + 0.25;
+        const effectiveClear =
+          landingSignal.toNodeLandingMask !== 0
+            ? length + LIFE_DIMENSIONS[kind].halfLength
+            : cw.clearDistance;
+        return (
+          computeCrosswalkAdmissionCutoff(effectiveClear, minVCap, stopLaneGap, 0, 1.15, false, 1) >
+          MIN_VIABLE_CROSSWALK_WINDOW_S
+        );
+      }
+    : undefined;
+  const resolveConnectorEntryS = createSignalConnectorEntrySResolver(graph, signalIntersection, {
+    signalNode,
+    signalAxis,
+  });
+
+  return {
+    roadRenderYByEdge,
+    roadDisplayYByEdge,
+    roadLayerByEdge,
+    graphPhysicalDeg,
+    signalNode,
+    signalAxis,
+    resolveConnectorExpectedDeck,
+    resolveSignalRoadAxis,
+    resolveOwnNodeSignalRoadAxis,
+    sampleConnectorCrosswalkProfile,
+    evaluateWalkerConnectorLandingSignal,
+    allowConnector,
+    resolveConnectorEntryS,
+  };
+}
+
+function getCachedWorldSignalNetworkContext(
+  world: WorldData,
+  graph: LifeGraph,
+  roadSurfaceIndex: RoadSurfaceIndex | null,
+  signalIntersection: SignalIntersectionConfig | undefined,
+): WorldSignalNetworkContext {
+  if (!isDeeplyImmutableWorld(world)) {
+    return buildWorldSignalNetworkContext(world, graph, roadSurfaceIndex, signalIntersection);
+  }
+  const key = `${graph.enabled ? 1 : 0}|${signalIntersectionCacheKey(signalIntersection)}`;
+  let byKey = cachedWorldSignalContexts.get(world);
+  if (!byKey) {
+    byKey = new Map<string, WorldSignalNetworkContext>();
+    cachedWorldSignalContexts.set(world, byKey);
+  }
+  let ctx = byKey.get(key);
+  if (!ctx) {
+    ctx = buildWorldSignalNetworkContext(world, graph, roadSurfaceIndex, signalIntersection);
+    byKey.set(key, ctx);
+  }
+  return ctx;
 }
 
 export type ExpectedDeckOut = {
@@ -1013,21 +1607,10 @@ export function createLifeSimulation(
   seed = 1,
   profile?: LifeGenerationProfile | undefined,
   massingPlan?: MassingPlan | null | undefined,
+  initialTier: LifeTier = "mid",
 ): LifeSimulation {
   const { roster, hasPedestrians, pedestriansPer100m } = buildLifeRoster(profile);
-  const graph = buildLifeGraph(world);
-  const roadById = new Map(world.roads.map((road) => [road.localId, road]));
-  const roadRenderYByEdge = Float64Array.from(graph.edges, (edge) => {
-    const road = roadById.get(edge.roadId);
-    return road ? roadSurfaceRenderElevation(road) : 0.02;
-  });
-  const roadDisplayYByEdge = Float64Array.from(graph.edges, (edge) => {
-    const road = roadById.get(edge.roadId);
-    return road ? roadDisplayElevation(road) : 0.02;
-  });
-  const roadLayerByEdge = Int32Array.from(graph.edges, (edge) => {
-    return roadById.get(edge.roadId)?.elevationLayer ?? 0;
-  });
+  const graph = getCachedLifeGraph(world);
   const discardChainMeta: PieceChainSampleMetaOut = {
     pieceIndex: 0,
     vCapUpcoming: Infinity,
@@ -1061,54 +1644,8 @@ export function createLifeSimulation(
   const agentSurfaceOut: SurfaceElevationOut = { deckY: 0, agentY: 0 };
   const rerouteCurSurfaceOut: SurfaceElevationOut = { deckY: 0, agentY: 0 };
   const rerouteLandSurfaceOut: SurfaceElevationOut = { deckY: 0, agentY: 0 };
+  const crossPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
 
-  const resolveConnectorExpectedDeck = (
-    fromEdgeIdx: number,
-    toEdgeIdx: number,
-    frac: number,
-    out?: ExpectedDeckOut,
-  ): ExpectedDeckOut => {
-    const target = out ?? { expectedRoadY: 0, expectedLayer: 0, unequalConn: false };
-    const y0 =
-      fromEdgeIdx >= 0 && fromEdgeIdx < roadRenderYByEdge.length
-        ? roadRenderYByEdge[fromEdgeIdx]!
-        : 0.02;
-    const physY0 =
-      fromEdgeIdx >= 0 && fromEdgeIdx < roadDisplayYByEdge.length
-        ? roadDisplayYByEdge[fromEdgeIdx]!
-        : y0;
-    const fromLayer =
-      fromEdgeIdx >= 0 && fromEdgeIdx < roadLayerByEdge.length ? roadLayerByEdge[fromEdgeIdx]! : 0;
-    if (toEdgeIdx < 0 || toEdgeIdx === fromEdgeIdx) {
-      target.expectedRoadY = y0;
-      target.expectedLayer = fromLayer;
-      target.unequalConn = false;
-      return target;
-    }
-    const y1 =
-      toEdgeIdx >= 0 && toEdgeIdx < roadRenderYByEdge.length ? roadRenderYByEdge[toEdgeIdx]! : y0;
-    const physY1 =
-      toEdgeIdx >= 0 && toEdgeIdx < roadDisplayYByEdge.length
-        ? roadDisplayYByEdge[toEdgeIdx]!
-        : physY0;
-    const toLayer =
-      toEdgeIdx >= 0 && toEdgeIdx < roadLayerByEdge.length
-        ? roadLayerByEdge[toEdgeIdx]!
-        : fromLayer;
-    const unequalConn = Math.abs(physY1 - physY0) > 1e-6 || toLayer !== fromLayer;
-    if (!unequalConn && y0 === y1) {
-      target.expectedRoadY = y0;
-      target.expectedLayer = fromLayer;
-      target.unequalConn = false;
-      return target;
-    }
-    const clampedFrac = Math.max(0, Math.min(1, frac));
-    target.expectedRoadY = clampedFrac === 1 ? y1 : y0 + (y1 - y0) * clampedFrac;
-    target.expectedLayer =
-      fromLayer === toLayer ? fromLayer : clampedFrac < 0.5 ? fromLayer : toLayer;
-    target.unequalConn = unequalConn;
-    return target;
-  };
   const sidewalkIndex = graph.enabled ? getCachedRaisedSidewalkElevationIndex(world) : null;
   let includeEstimatedSidewalks = true;
   const roadSurfaceIndex = graph.enabled ? getCachedRoadSurfaceIndex(world) : null;
@@ -1124,383 +1661,32 @@ export function createLifeSimulation(
       : null;
 
   const signalIntersection = profile?.signalIntersection;
-  const { graphPhysicalDeg, signalNode, signalAxis } = computeSignalApproachState(
+  const signalContext = getCachedWorldSignalNetworkContext(
+    world,
     graph,
+    roadSurfaceIndex,
     signalIntersection,
   );
-  const isSignalNodeWithDeg = (nodeId: number, deg: number): boolean => {
-    if (!signalIntersection || deg < 3) return false;
-    const node = graph.nodes[nodeId];
-    if (!node) return false;
-    return isNodeInSignalIntersection(node, signalIntersection);
-  };
-  interface SignalEdgeAxisEntry {
-    readonly edge: LifeEdge;
-    readonly axis: 1 | 2;
-  }
-  const signalEdgesByNodeAndRoad = new Map<number, Map<string, SignalEdgeAxisEntry[]>>();
-  const signalEdgesByRoad = new Map<string, SignalEdgeAxisEntry[]>();
-  const recordSignalEdgeAxis = (nodeId: number, edge: LifeEdge, axis: 1 | 2) => {
-    let byRoad = signalEdgesByNodeAndRoad.get(nodeId);
-    if (!byRoad) {
-      byRoad = new Map<string, SignalEdgeAxisEntry[]>();
-      signalEdgesByNodeAndRoad.set(nodeId, byRoad);
-    }
-    const entry: SignalEdgeAxisEntry = { edge, axis };
-    const nodeBucket = byRoad.get(edge.roadId);
-    if (nodeBucket) nodeBucket.push(entry);
-    else byRoad.set(edge.roadId, [entry]);
-    const roadBucket = signalEdgesByRoad.get(edge.roadId);
-    if (roadBucket) roadBucket.push(entry);
-    else signalEdgesByRoad.set(edge.roadId, [entry]);
-  };
-  if (signalIntersection) {
-    for (const edge of graph.edges) {
-      if (signalNode[edge.to]) {
-        recordSignalEdgeAxis(edge.to, edge, terminalApproachAxis(graph, edge, 1));
-      }
-      if (signalNode[edge.from]) {
-        recordSignalEdgeAxis(edge.from, edge, terminalApproachAxis(graph, edge, -1));
-      }
-    }
-  }
-  const matchSignalEntriesForSegment = (
-    entries: readonly SignalEdgeAxisEntry[] | undefined,
-    ax?: number,
-    az?: number,
-    bx?: number,
-    bz?: number,
-    qx?: number,
-    qz?: number,
-    excludeEdgeId = -1,
-  ): 1 | 2 | 3 | null => {
-    if (!entries || entries.length === 0) return null;
-    if (ax === undefined || az === undefined || bx === undefined || bz === undefined) {
-      let mask = 0;
-      for (const entry of entries) {
-        if (excludeEdgeId >= 0 && entry.edge.id === excludeEdgeId) continue;
-        mask |= entry.axis;
-      }
-      return mask === 0 ? null : (mask as 1 | 2 | 3);
-    }
-    const sdx = bx - ax;
-    const sdz = bz - az;
-    const sLen = Math.hypot(sdx, sdz);
-    if (sLen <= 1e-6) return null;
-    const ux = sdx / sLen;
-    const uz = sdz / sLen;
-    const nx = -uz;
-    const nz = ux;
-    const qT = qx !== undefined && qz !== undefined ? (qx - ax) * ux + (qz - az) * uz : sLen * 0.5;
-    let bestDist = Infinity;
-    let bestMask = 0;
-    for (const entry of entries) {
-      if (excludeEdgeId >= 0 && entry.edge.id === excludeEdgeId) continue;
-      const pts = entry.edge.points;
-      const nPts = pts.length / 2;
-      let edgeMinDist = Infinity;
-      for (let i = 0; i < nPts - 1; i++) {
-        const px = pts[i * 2]!;
-        const pz = pts[i * 2 + 1]!;
-        const ex = pts[(i + 1) * 2]!;
-        const ez = pts[(i + 1) * 2 + 1]!;
-        const latP = Math.abs((px - ax) * nx + (pz - az) * nz);
-        const latE = Math.abs((ex - ax) * nx + (ez - az) * nz);
-        if (latP > 0.05 || latE > 0.05) continue;
-        const tP = (px - ax) * ux + (pz - az) * uz;
-        const tE = (ex - ax) * ux + (ez - az) * uz;
-        const ovStart = Math.max(0, Math.min(tP, tE));
-        const ovEnd = Math.min(sLen, Math.max(tP, tE));
-        if (ovEnd - ovStart <= 1e-3) continue;
-        const distAlong = qT < ovStart ? ovStart - qT : qT > ovEnd ? qT - ovEnd : 0;
-        if (distAlong < edgeMinDist) edgeMinDist = distAlong;
-      }
-      if (!Number.isFinite(edgeMinDist)) continue;
-      if (edgeMinDist < bestDist - 1e-4) {
-        bestDist = edgeMinDist;
-        bestMask = entry.axis;
-      } else if (Math.abs(edgeMinDist - bestDist) <= 1e-4) {
-        bestMask |= entry.axis;
-      }
-    }
-    return bestMask === 0 ? null : (bestMask as 1 | 2 | 3);
-  };
-  const resolveSignalRoadAxis =
-    (toNode: number): RoadSignalAxisResolver =>
-    (roadId, ax, az, bx, bz, qx, qz) =>
-      matchSignalEntriesForSegment(
-        signalEdgesByNodeAndRoad.get(toNode)?.get(roadId),
-        ax,
-        az,
-        bx,
-        bz,
-        qx,
-        qz,
-      ) ?? matchSignalEntriesForSegment(signalEdgesByRoad.get(roadId), ax, az, bx, bz, qx, qz);
-  const resolveOwnNodeSignalRoadAxis =
-    (node: number, excludeEdgeId = -1): RoadSignalAxisResolver =>
-    (roadId, ax, az, bx, bz, qx, qz) =>
-      matchSignalEntriesForSegment(
-        signalEdgesByNodeAndRoad.get(node)?.get(roadId),
-        ax,
-        az,
-        bx,
-        bz,
-        qx,
-        qz,
-        excludeEdgeId,
-      ) ?? 0;
-
-  const crossPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
-  const sampleConnectorCrosswalkProfile = (
-    kind: LifeKind,
-    pieces: readonly CurvePiece[],
-    length: number,
-    fromEdgeIdx: number,
-    toEdgeIdx: number,
-    toNode: number,
-  ): { mask: number; clearDistance: number; lastBoxHitS: number } => {
-    if (!roadSurfaceIndex || length <= 0.05) {
-      return { mask: 0, clearDistance: 0, lastBoxHitS: 0 };
-    }
-    const dims = LIFE_DIMENSIONS[kind];
-    const resolveAxis =
-      signalIntersection && toNode >= 0 ? resolveSignalRoadAxis(toNode) : undefined;
-    const steps = Math.max(4, Math.ceil(length / 0.25));
-    const stepLen = length / steps;
-    const sampleHalfLength = stepLen * 0.5 + dims.halfLength;
-    const sampleHalfWidth = dims.halfWidth;
-    let mask = 0;
-    let lastHitS = 0;
-    let lastBoxHitS = 0;
-    let endMask = 0;
-    for (let i = 0; i <= steps; i++) {
-      if (i < steps) {
-        const sMid = (i + 0.5) * stepLen;
-        samplePieceChain(pieces, sMid, crossPose, discardChainMeta);
-        const stepDeck = resolveConnectorExpectedDeck(
-          fromEdgeIdx,
-          toEdgeIdx,
-          sMid / length,
-          agentDeckOut,
-        );
-        const sampleMask = sampleRoadCarriagewayAxesForBox(
-          roadSurfaceIndex,
-          crossPose.x,
-          crossPose.z,
-          crossPose.angle,
-          sampleHalfLength,
-          sampleHalfWidth,
-          stepDeck.expectedRoadY,
-          stepDeck.expectedLayer,
-          resolveAxis,
-        );
-        if (sampleMask !== 0) {
-          mask |= sampleMask;
-          lastHitS = (i + 1) * stepLen;
-        }
-      }
-      const sExact = i === steps ? length : i * stepLen;
-      samplePieceChain(pieces, sExact, crossPose, discardChainMeta);
-      const exactDeck = resolveConnectorExpectedDeck(
-        fromEdgeIdx,
-        toEdgeIdx,
-        sExact / length,
-        agentDeckOut,
-      );
-      const exactMask = sampleRoadCarriagewayAxesForBox(
-        roadSurfaceIndex,
-        crossPose.x,
-        crossPose.z,
-        crossPose.angle,
-        dims.halfLength,
-        dims.halfWidth,
-        exactDeck.expectedRoadY,
-        exactDeck.expectedLayer,
-        resolveAxis,
-      );
-      if (exactMask !== 0) {
-        mask |= exactMask;
-        lastBoxHitS = sExact;
-        if (i === steps) {
-          endMask = exactMask;
-          lastHitS = length;
-        }
-      }
-    }
-    const clearDistance =
-      mask !== 0
-        ? endMask !== 0
-          ? length + dims.halfLength
-          : Math.min(length, lastHitS + dims.halfLength)
-        : 0;
-    return { mask, clearDistance, lastBoxHitS };
-  };
-  const isUnprotectableTwoPhaseCrosswalk = (mask: number): boolean =>
-    (mask & 3) === 3 || (mask & 4) !== 0;
-  const MIN_VIABLE_CROSSWALK_WINDOW_S = 1.25;
-  const computeBriskCrossSpeed = (
-    minVCap: number,
-    walkerLaneCruise: number,
-    wet: boolean,
-    floodScale: number,
-  ): number => {
-    const crossCruise = Math.max(walkerLaneCruise, 1.75 * (wet ? 0.85 : 1) * floodScale);
-    const effVCap = Math.max(minVCap, Math.min(crossCruise, minVCap * 1.55));
-    return Math.min(crossCruise, effVCap);
-  };
-  const computeCrosswalkCutoffForSpeeds = (
-    clearDistance: number,
-    laneGap: number,
-    speed: number,
-    approachSpeed: number,
-    crossSpeed: number,
-  ): number => {
-    const effApproach = Math.max(0.2, approachSpeed);
-    const effCross = Math.max(0.2, crossSpeed);
-    const approachTime = laneGap / effApproach;
-    const dv = Math.max(0, effCross - speed);
-    const accelLoss = (0.5 * dv * dv) / (ACCEL_RATE * effCross);
-    const clearTime = approachTime + clearDistance / effCross + accelLoss + 0.5;
-    return Math.min(8.0, 12.0 - clearTime);
-  };
-  const computeCrosswalkAdmissionCutoff = (
-    clearDistance: number,
-    minVCap: number,
-    laneGap: number,
-    speed: number,
-    walkerLaneCruise: number,
-    wet: boolean,
-    floodScale: number,
-  ): number =>
-    computeCrosswalkCutoffForSpeeds(
-      clearDistance,
-      laneGap,
-      speed,
-      walkerLaneCruise,
-      computeBriskCrossSpeed(minVCap, walkerLaneCruise, wet, floodScale),
-    );
-  const evaluateWalkerConnectorLandingSignal = (
-    kind: LifeKind,
-    toNode: number,
-    pieces: readonly CurvePiece[],
-    length: number,
-    toEdgeId: number,
-    toLaneFromNode: number,
-    toLaneToNode: number,
-    toLanePieces: readonly CurvePiece[],
-    entryS: number,
-  ): { toNodeLandingMask: number; unprotectableEndpoint: boolean } => {
-    if (!roadSurfaceIndex || !signalIntersection || toLanePieces.length === 0) {
-      return { toNodeLandingMask: 0, unprotectableEndpoint: false };
-    }
-    const dims = LIFE_DIMENSIONS[kind];
-    const connEndPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
-    samplePieceChain(pieces, length, connEndPose, discardChainMeta);
-    const landPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
-    samplePieceChain(toLanePieces, entryS, landPose, discardChainMeta);
-    const landDeck = resolveConnectorExpectedDeck(toEdgeId, -1, 0, agentDeckOut);
-    const stepAngle = stepHeading(connEndPose.angle, landPose.angle, true);
-    let toNodeLandingMask = 0;
-    if (toNode >= 0 && signalNode[toNode]) {
-      const resolveToNode = resolveSignalRoadAxis(toNode);
-      for (const ang of [landPose.angle, stepAngle]) {
-        toNodeLandingMask |= sampleRoadCarriagewayAxesForBox(
-          roadSurfaceIndex,
-          landPose.x,
-          landPose.z,
-          ang,
-          dims.halfLength,
-          dims.halfWidth,
-          landDeck.expectedRoadY,
-          landDeck.expectedLayer,
-          resolveToNode,
-        );
-      }
-    }
-    let unprotectableEndpoint = false;
-    for (const epNode of [toLaneFromNode, toLaneToNode]) {
-      if (epNode < 0 || epNode === toNode || !signalNode[epNode]) continue;
-      const epMask = sampleRoadCarriagewayAxesForBox(
-        roadSurfaceIndex,
-        landPose.x,
-        landPose.z,
-        landPose.angle,
-        dims.halfLength,
-        dims.halfWidth,
-        landDeck.expectedRoadY,
-        landDeck.expectedLayer,
-        resolveOwnNodeSignalRoadAxis(epNode),
-      );
-      if (isUnprotectableTwoPhaseCrosswalk(epMask)) {
-        unprotectableEndpoint = true;
-        break;
-      }
-    }
-    return { toNodeLandingMask, unprotectableEndpoint };
-  };
-  const allowConnector: ConnectorFilterFn | undefined = signalIntersection
-    ? ({
-        kind,
-        fromEdgeId,
-        toEdgeId,
-        toNode,
-        toNodeDeg,
-        pieces,
-        length,
-        minVCap,
-        toLaneFromNode,
-        toLaneToNode,
-        toLanePieces,
-        entryS,
-      }) => {
-        if (!isWalkerKind(kind)) return true;
-        const landingSignal = evaluateWalkerConnectorLandingSignal(
-          kind,
-          toNode,
-          pieces,
-          length,
-          toEdgeId,
-          toLaneFromNode,
-          toLaneToNode,
-          toLanePieces,
-          entryS,
-        );
-        if (landingSignal.unprotectableEndpoint) return false;
-        if (!isSignalNodeWithDeg(toNode, toNodeDeg)) return true;
-        const cw = sampleConnectorCrosswalkProfile(
-          kind,
-          pieces,
-          length,
-          fromEdgeId,
-          toEdgeId,
-          toNode,
-        );
-        const combinedMask = cw.mask | landingSignal.toNodeLandingMask;
-        if (combinedMask === 0) return true;
-        if (isUnprotectableTwoPhaseCrosswalk(combinedMask)) return false;
-        const stopLaneGap = LIFE_DIMENSIONS[kind].halfLength + 0.25;
-        const effectiveClear =
-          landingSignal.toNodeLandingMask !== 0
-            ? length + LIFE_DIMENSIONS[kind].halfLength
-            : cw.clearDistance;
-        return (
-          computeCrosswalkAdmissionCutoff(effectiveClear, minVCap, stopLaneGap, 0, 1.15, false, 1) >
-          MIN_VIABLE_CROSSWALK_WINDOW_S
-        );
-      }
-    : undefined;
-
-  const resolveConnectorEntryS = createSignalConnectorEntrySResolver(graph, signalIntersection, {
+  const {
+    roadRenderYByEdge,
+    roadLayerByEdge,
+    graphPhysicalDeg,
     signalNode,
     signalAxis,
-  });
+    resolveConnectorExpectedDeck,
+    resolveSignalRoadAxis,
+    resolveOwnNodeSignalRoadAxis,
+    sampleConnectorCrosswalkProfile,
+    evaluateWalkerConnectorLandingSignal,
+    allowConnector,
+    resolveConnectorEntryS,
+  } = signalContext;
 
-  const precomputedKinds = new Set<LifeKind>([
-    ...roster,
-    hasPedestrians ? "pedestrian" : "bicycle",
-  ]);
-  const buildRoutingBundle = (safePose: SafePoseFn, useEstimatedSidewalks = true) => {
+  const createRoutingBundle = (
+    bundleMassingPlan: MassingPlan | null | undefined,
+    useEstimatedSidewalks: boolean,
+  ): CachedRoutingBundle => {
+    const safePose = getCachedWorldSafePose(world, bundleMassingPlan);
     const builtRouting = buildRoutingNetwork(
       graph,
       safePose,
@@ -1510,12 +1696,13 @@ export function createLifeSimulation(
       resolveConnectorEntryS,
       useEstimatedSidewalks,
     );
-    for (const kind of precomputedKinds) builtRouting.forKind(kind);
     const builtCoreDirectedIds = new Map<LifeKind, number[]>();
-    if (coreRadius !== null) {
-      for (const kind of precomputedKinds) {
+    const getCoreDirectedIds = (kind: LifeKind): readonly number[] | undefined => {
+      if (coreRadius === null) return undefined;
+      let list = builtCoreDirectedIds.get(kind);
+      if (list === undefined) {
         const kr = builtRouting.forKind(kind);
-        const list: number[] = [];
+        list = [];
         for (const dId of kr.spawnableDIds) {
           const edge = graph.edges[kr.lanes[dId]!.edgeId]!;
           const fn = graph.nodes[edge.from]!;
@@ -1526,19 +1713,47 @@ export function createLifeSimulation(
         }
         builtCoreDirectedIds.set(kind, list);
       }
-    }
+      return list;
+    };
     return {
       safeAt: safePose,
       routing: builtRouting,
-      coreDirectedIds: builtCoreDirectedIds,
+      getCoreDirectedIds,
     };
   };
 
-  const normalBundle = buildRoutingBundle(createWorldSafePose(world, effectiveMassingPlan), true);
-  let confidenceBundle: ReturnType<typeof buildRoutingBundle> | null = null;
+  const getOrBuildRoutingBundle = (
+    bundleMassingPlan: MassingPlan | null | undefined,
+    useEstimatedSidewalks = true,
+  ): CachedRoutingBundle => {
+    if (!isDeeplyImmutableWorld(world)) {
+      return createRoutingBundle(bundleMassingPlan, useEstimatedSidewalks);
+    }
+    let byMassing = cachedRoutingBundles.get(world);
+    if (!byMassing) {
+      byMassing = new WeakMap<object, Map<string, CachedRoutingBundle>>();
+      cachedRoutingBundles.set(world, byMassing);
+    }
+    const massingKey: object = bundleMassingPlan ?? NULL_MASSING_CACHE_KEY;
+    let byConfig = byMassing.get(massingKey);
+    if (!byConfig) {
+      byConfig = new Map<string, CachedRoutingBundle>();
+      byMassing.set(massingKey, byConfig);
+    }
+    const configKey = `${useEstimatedSidewalks ? 1 : 0}|${coreRadius ?? "none"}|${signalIntersectionCacheKey(signalIntersection)}`;
+    let cached = byConfig.get(configKey);
+    if (!cached) {
+      cached = createRoutingBundle(bundleMassingPlan, useEstimatedSidewalks);
+      byConfig.set(configKey, cached);
+    }
+    return cached;
+  };
+
+  const normalBundle = getOrBuildRoutingBundle(effectiveMassingPlan, true);
+  let confidenceBundle: CachedRoutingBundle | null = null;
   let safeAt = normalBundle.safeAt;
   let routing = normalBundle.routing;
-  let coreDirectedIds = normalBundle.coreDirectedIds;
+  let getCoreDirectedIds = normalBundle.getCoreDirectedIds;
   const dCount = routing.dCount;
 
   const slotRosterRank = new Uint16Array(caps.ultra);
@@ -1616,7 +1831,7 @@ export function createLifeSimulation(
   let tickCount = 0;
   let disposed = false;
   let density = 1;
-  let requestedTier: LifeTier = "mid";
+  let requestedTier: LifeTier = initialTier;
   let populatedTier: LifeTier | null = null;
   let fps = 60;
 
@@ -1626,7 +1841,7 @@ export function createLifeSimulation(
     simulatedSeconds: 0,
     droppedCatchup: 0,
     graphEnabled: graph.enabled,
-    tier: "mid",
+    tier: initialTier,
     fps: 60,
     edgeTransitions: 0,
     altLinkSignalBlocks: 0,
@@ -2771,7 +2986,7 @@ export function createLifeSimulation(
     const kr = routing.forKind(agent.kind);
     const pool = kr.spawnableDIds;
     if (pool.length === 0) return false;
-    const corePool = coreDirectedIds.get(agent.kind) ?? pool;
+    const corePool = getCoreDirectedIds(agent.kind) ?? pool;
     const tries = Math.max(32, pool.length * 2);
     const coreBudget = Math.floor(tries * 0.85);
 
@@ -2958,7 +3173,7 @@ export function createLifeSimulation(
     }
   };
 
-  populate("mid");
+  populate(initialTier);
 
   const schedule = (agent: LifeAgent, hour: number) =>
     agent.kind === "vendor"
@@ -6709,12 +6924,12 @@ export function createLifeSimulation(
       includeEstimatedSidewalks = !settings.hideEstimatedSidewalks;
       const prevRouting = routing;
       const targetBundle = !includeEstimatedSidewalks
-        ? (confidenceBundle ??= buildRoutingBundle(createWorldSafePose(world, null), false))
+        ? (confidenceBundle ??= getOrBuildRoutingBundle(null, false))
         : normalBundle;
       const routingChanged = targetBundle.routing !== routing;
       if (routingChanged) {
         routing = targetBundle.routing;
-        coreDirectedIds = targetBundle.coreDirectedIds;
+        getCoreDirectedIds = targetBundle.getCoreDirectedIds;
         safeAt = targetBundle.safeAt;
         resetWalkerSupportCache();
       }

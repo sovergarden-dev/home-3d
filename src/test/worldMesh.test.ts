@@ -361,6 +361,14 @@ function staticLayerMeshes(bundle: ReturnType<typeof buildWorldMeshes>) {
       if (object.layers.isEnabled(0) && object.visible) render.push(object);
     });
   }
+  const pickGroup = bundle.group.userData["pickGroup"];
+  if (pickGroup instanceof THREE.Object3D) {
+    pickGroup.traverse((object) => {
+      if (object instanceof THREE.Mesh && object.userData["staticPickProxy"]) {
+        proxies.push(object);
+      }
+    });
+  }
   return { render, proxies, merged };
 }
 
@@ -717,6 +725,133 @@ describe("static mesh merge by material", () => {
 
     bundle.dispose();
     materials.forEach((material) => material.dispose());
+  });
+
+  it("keeps canonical pick proxies off-scene below 100 scene meshes while preserving picking, reparenting, and clean disposal", () => {
+    const materials = new Map<string, THREE.MeshStandardMaterial>();
+    const factory = (color: string, roughness = 0.82, metalness = 0) => {
+      const key = `${color}:${roughness}:${metalness}`;
+      let material = materials.get(key);
+      if (!material) {
+        material = new THREE.MeshStandardMaterial({ color, roughness, metalness });
+        materials.set(key, material);
+      }
+      return material;
+    };
+    const massingPlan = planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!);
+    const facadePlan = planMassingFacades(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!, massingPlan);
+    const infillPlan = planUrbanInfill(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!);
+    const bundle = buildWorldMeshes(
+      HOME_NEIGHBORHOOD,
+      factory,
+      "vi",
+      massingPlan,
+      facadePlan,
+      infillPlan,
+    );
+
+    const countMeshes = (root: THREE.Object3D): number => {
+      let count = 0;
+      root.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) count += 1;
+      });
+      return count;
+    };
+
+    try {
+      const sceneMeshesDefault = countMeshes(bundle.group);
+      expect(sceneMeshesDefault).toBeGreaterThan(20);
+      expect(sceneMeshesDefault).toBeLessThan(100);
+
+      const pickGroup = bundle.group.userData["pickGroup"] as THREE.Group | undefined;
+      expect(pickGroup).toBeInstanceOf(THREE.Group);
+      expect(pickGroup!.parent).toBeNull();
+      const detachedProxyCount = countMeshes(pickGroup!);
+      expect(detachedProxyCount).toBeGreaterThan(2000);
+
+      let sampleDetachedGeometry: THREE.BufferGeometry | null = null;
+      pickGroup!.traverse((obj) => {
+        if (!sampleDetachedGeometry && obj instanceof THREE.Mesh) {
+          sampleDetachedGeometry = obj.geometry;
+        }
+      });
+      expect(sampleDetachedGeometry).not.toBeNull();
+      const detachedDisposeSpy = vi.fn();
+      sampleDetachedGeometry!.addEventListener("dispose", detachedDisposeSpy);
+
+      // Picking a detached estimated building succeeds and respects hiddenLayers / setLayerVisible.
+      const sample = massingPlan.items[0]!;
+      const bldgCam = new THREE.PerspectiveCamera(50, 1, 0.1, 200);
+      bldgCam.position.set(sample.position[0], sample.wallHeight + 25, sample.position[1]);
+      bldgCam.lookAt(sample.position[0], 0, sample.position[1]);
+      bldgCam.updateMatrixWorld();
+      expect(
+        pickFeature(new THREE.Raycaster(), new THREE.Vector2(0, 0), bldgCam, bundle.group),
+      ).toMatchObject({
+        featureId: sample.sourceBuildingId,
+        featureType: "building",
+        confidence: "unknown",
+        estimatedOrigin: "estimated_procedural",
+        estimatedLevels: sample.levels,
+      });
+      expect(
+        pickFeature(
+          new THREE.Raycaster(),
+          new THREE.Vector2(0, 0),
+          bldgCam,
+          bundle.group,
+          new Set(["buildings"]),
+        ),
+      ).toBeNull();
+
+      bundle.setLayerVisible("buildings", false);
+      expect(
+        pickFeature(new THREE.Raycaster(), new THREE.Vector2(0, 0), bldgCam, bundle.group),
+      ).toBeNull();
+      bundle.setLayerVisible("buildings", true);
+
+      // Picking a detached canonical road succeeds and respects hiddenLayers.
+      const streetPlan = planProceduralStreetTrim(HOME_NEIGHBORHOOD);
+      const laneMark = streetPlan.quads.find((q) => q.kind === "lane_marking")!;
+      const roadX = (laneMark.aLeft[0] + laneMark.bRight[0]) / 2;
+      const roadZ = (laneMark.aLeft[1] + laneMark.bRight[1]) / 2;
+      const roadCam = new THREE.PerspectiveCamera(40, 1, 0.1, 200);
+      roadCam.position.set(roadX, 25, roadZ);
+      roadCam.lookAt(roadX, 0, roadZ);
+      roadCam.updateMatrixWorld();
+      expect(
+        pickFeature(new THREE.Raycaster(), new THREE.Vector2(0, 0), roadCam, bundle.group),
+      ).toMatchObject({ featureId: laneMark.roadId, featureType: "road" });
+      expect(
+        pickFeature(
+          new THREE.Raycaster(),
+          new THREE.Vector2(0, 0),
+          roadCam,
+          bundle.group,
+          new Set(["roads"]),
+        ),
+      ).toBeNull();
+
+      // Selection and confidence modes reparent proxies onto the scene, then return them cleanly on clear.
+      bundle.setSelectedFeature(sample.sourceBuildingId);
+      expect(countMeshes(bundle.group)).toBeGreaterThan(2000);
+      bundle.setSelectedFeature(null);
+      expect(countMeshes(bundle.group)).toBe(sceneMeshesDefault);
+
+      bundle.setConfidenceVisible(true);
+      expect(countMeshes(bundle.group)).toBeGreaterThan(700);
+      bundle.setConfidenceVisible(false);
+      expect(countMeshes(bundle.group)).toBe(sceneMeshesDefault);
+
+      bundle.dispose();
+      expect(pickGroup!.children).toHaveLength(0);
+      expect(bundle.group.userData["pickGroup"]).toBeUndefined();
+      expect(pickGroup!.userData["mirrorPairs"]).toBeUndefined();
+      expect(detachedDisposeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      bundle.dispose();
+      materials.forEach((material) => material.dispose());
+    }
   });
 
   it("plans deterministic, order-independent street styling without overlapping buildings or mutating canonical roads", () => {
@@ -1110,9 +1245,10 @@ describe("static mesh merge by material", () => {
     const homeBundle = buildWorldMeshes(HOME_NEIGHBORHOOD, factory, "vi", homeMassingPlan);
     const massingRoot = homeBundle.layers.buildings.getObjectByName("estimated-massing");
     expect(massingRoot).toBeTruthy();
-    const courtyardMassingGroup = massingRoot!.getObjectByName(
-      `estimated-building:massing-${canonicalCourtyard!.localId}`,
-    );
+    const homePickGroup = homeBundle.group.userData["pickGroup"] as THREE.Object3D | undefined;
+    const courtyardMassingGroup =
+      massingRoot!.getObjectByName(`estimated-building:massing-${canonicalCourtyard!.localId}`) ??
+      homePickGroup?.getObjectByName(`estimated-building:massing-${canonicalCourtyard!.localId}`);
     expect(courtyardMassingGroup).toBeTruthy();
 
     const courtyardBounds = surfaceBounds(canonicalCourtyard!.geometry);

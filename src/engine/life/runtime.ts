@@ -33,6 +33,7 @@ export function createLifeRuntime(options: {
     90421,
     options.profile,
     options.massingPlan,
+    options.tier,
   );
   const rendering = createLifeRenderer(simulation);
   let disposed = false;

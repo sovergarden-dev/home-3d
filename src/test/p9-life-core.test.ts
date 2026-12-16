@@ -320,4 +320,68 @@ describe("P9 life graph and simulation", () => {
     expect(resolveTrafficSignalPhase(0)).toEqual({ phaseIndex: 0, ns: "green", ew: "red" });
     expect(resolveTrafficSignalPhase(12)).toEqual({ phaseIndex: 2, ns: "red", ew: "green" });
   });
+
+  it("respects initialTier on mount, upgrades from low to mid with animals, and reuses immutable world graphs across remounts", () => {
+    const deepFreeze = <T>(value: T): T => {
+      if (value && typeof value === "object" && !Object.isFrozen(value)) {
+        Object.freeze(value);
+        if (Array.isArray(value)) {
+          for (const item of value) deepFreeze(item);
+        } else {
+          for (const item of Object.values(value as Record<string, unknown>)) deepFreeze(item);
+        }
+      }
+      return value;
+    };
+    const frozenNetwork = deepFreeze(
+      world([
+        road(
+          "avenue-a",
+          [
+            [-160, -30],
+            [160, -30],
+          ],
+          8,
+        ),
+        road(
+          "avenue-b",
+          [
+            [-160, 30],
+            [160, 30],
+          ],
+          8,
+        ),
+      ]),
+    );
+    const animals = new Set(["dog", "cat", "chicken"]);
+
+    const first = createLifeSimulation(frozenNetwork, 42, undefined, null, "low");
+    expect(first.diagnostics.tier).toBe("low");
+    expect(first.agents.length).toBeGreaterThan(0);
+    expect(first.agents.length).toBeLessThanOrEqual(60);
+    expect(first.agents.some((agent) => animals.has(agent.kind))).toBe(false);
+
+    first.update(1 / 30, { tier: "mid", speed: 1, visible: true });
+    expect(first.diagnostics.tier).toBe("mid");
+    expect(first.agents.some((agent) => animals.has(agent.kind))).toBe(true);
+    const firstGraph = first.graph;
+    first.dispose();
+
+    const remount = createLifeSimulation(frozenNetwork, 42, undefined, null, "low");
+    expect(remount.graph).toBe(firstGraph);
+    expect(remount.agents.some((agent) => animals.has(agent.kind))).toBe(false);
+    remount.dispose();
+
+    const mutableNetwork = world([
+      road("mutable-road", [
+        [-40, 0],
+        [40, 0],
+      ]),
+    ]);
+    const m1 = createLifeSimulation(mutableNetwork, 42, undefined, null, "low");
+    const m2 = createLifeSimulation(mutableNetwork, 42, undefined, null, "low");
+    expect(m2.graph).not.toBe(m1.graph);
+    m1.dispose();
+    m2.dispose();
+  });
 });
