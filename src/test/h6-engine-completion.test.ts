@@ -20,6 +20,18 @@ describe("H6 engine completion contracts", () => {
     camera.updateMatrixWorld();
     expect(projectMarkerAndCull(camera, new THREE.Vector3(0, 0, 0)).visible).toBe(true);
     expect(projectMarkerAndCull(camera, new THREE.Vector3(1000, 0, 0)).visible).toBe(false);
+    const visiblePoint = new THREE.Vector3(10, 0, -5);
+    const culledPoint = new THREE.Vector3(1000, 0, 0);
+    const reusableOut = { x: -99, y: -99, visible: false };
+    const visibleResult = projectMarkerAndCull(camera, visiblePoint, 0, reusableOut);
+    expect(visibleResult).toBe(reusableOut);
+    expect(visibleResult).toEqual(projectMarkerAndCull(camera, visiblePoint, 0));
+    expect(visiblePoint.toArray()).toEqual([10, 0, -5]);
+    const culledResult = projectMarkerAndCull(camera, culledPoint, -0.06, reusableOut);
+    expect(culledResult).toBe(reusableOut);
+    expect(culledResult).toEqual(projectMarkerAndCull(camera, culledPoint, -0.06));
+    expect(culledResult.visible).toBe(false);
+    expect(culledPoint.toArray()).toEqual([1000, 0, 0]);
   });
 
   it("picks mapped feature and ignores hidden layer; drag is not a tap", () => {

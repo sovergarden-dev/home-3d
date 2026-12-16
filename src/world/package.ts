@@ -101,16 +101,7 @@ function hasWorldProvenance(value: WorldData) {
   );
 }
 
-export function parseWorldPackage(text: string): WorldPackageParseResult {
-  if (!text.trim()) return { ok: false, errorCode: "WORLD_PACKAGE_EMPTY" };
-  if (new TextEncoder().encode(text).byteLength > MAX_WORLD_PACKAGE_BYTES)
-    return { ok: false, errorCode: "WORLD_PACKAGE_TOO_LARGE" };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return { ok: false, errorCode: "WORLD_PACKAGE_JSON_INVALID" };
-  }
+export function validateWorldPackageObject(parsed: unknown): WorldPackageParseResult {
   if (
     !isRecord(parsed) ||
     !hasManifestShape(parsed["manifest"]) ||
@@ -141,14 +132,31 @@ export function parseWorldPackage(text: string): WorldPackageParseResult {
   }
 
   try {
-    const applied = applyWorldOverrides(candidate.world, candidate.overrides);
-    if (applied.issues.length > 0)
-      return { ok: false, errorCode: "WORLD_PACKAGE_OVERRIDE_INVALID" };
-    const validation = validateWorld(applied.world);
+    let world = candidate.world;
+    if (candidate.overrides !== undefined) {
+      const applied = applyWorldOverrides(candidate.world, candidate.overrides);
+      if (applied.issues.length > 0)
+        return { ok: false, errorCode: "WORLD_PACKAGE_OVERRIDE_INVALID" };
+      world = applied.world;
+    }
+    const validation = validateWorld(world);
     if (!validation.valid) return { ok: false, errorCode: "WORLD_PACKAGE_VALIDATION_FAILED" };
 
-    return { ok: true, package: candidate, world: applied.world };
+    return { ok: true, package: candidate, world };
   } catch {
     return { ok: false, errorCode: "WORLD_PACKAGE_VALIDATION_FAILED" };
   }
+}
+
+export function parseWorldPackage(text: string): WorldPackageParseResult {
+  if (!text.trim()) return { ok: false, errorCode: "WORLD_PACKAGE_EMPTY" };
+  if (new TextEncoder().encode(text).byteLength > MAX_WORLD_PACKAGE_BYTES)
+    return { ok: false, errorCode: "WORLD_PACKAGE_TOO_LARGE" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, errorCode: "WORLD_PACKAGE_JSON_INVALID" };
+  }
+  return validateWorldPackageObject(parsed);
 }

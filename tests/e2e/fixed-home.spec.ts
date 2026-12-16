@@ -1,13 +1,13 @@
 import { expect, test, type Page } from "@playwright/test";
-import { createRequire } from "node:module";
-
-const require = createRequire(import.meta.url);
-
 async function openHome(page: Page, forceFallback = false) {
   if (forceFallback) {
     await page.addInitScript(() => {
       const original = HTMLCanvasElement.prototype.getContext;
-      HTMLCanvasElement.prototype.getContext = function (type: string, ...args: unknown[]) {
+      HTMLCanvasElement.prototype.getContext = function (
+        this: HTMLCanvasElement,
+        type: string,
+        ...args: unknown[]
+      ) {
         if (type === "webgl2") return null;
         return Reflect.apply(original, this, [type, ...args]);
       } as typeof original;
@@ -16,6 +16,23 @@ async function openHome(page: Page, forceFallback = false) {
   await page.goto("/");
   await expect(page.locator("#scene-root")).toHaveAttribute("data-scene-state", /ready|fallback/, {
     timeout: 60000,
+  });
+}
+
+async function cameraTargetsHome(page: Page): Promise<boolean> {
+  return page.evaluate(async () => {
+    const path = "/src/world/cameraPresets.ts";
+    const source = performance
+      .getEntriesByType("resource")
+      .find((entry) => new URL(entry.name).pathname === path);
+    const { readCurrentCameraPose }: typeof import("../../src/world/cameraPresets") = await import(
+      source?.name ?? path
+    );
+    const pose = readCurrentCameraPose();
+    if (!pose) throw new Error("Missing live camera pose");
+    const horizontalOffset = Math.hypot(pose.target[0], pose.target[2]);
+    if (!Number.isFinite(horizontalOffset)) throw new Error("Invalid camera target");
+    return horizontalOffset === 0;
   });
 }
 
@@ -90,9 +107,11 @@ test("time, weather, camera and language controls update the fixed-home view", a
     await soundToggle.click();
     await expect(soundToggle).toHaveAttribute("aria-pressed", "false");
 
-    await page.getByRole("button", { name: "Phố thật", exact: true }).click();
-    await expect(page.getByTestId("real-street-preview")).toContainText(/10\.752\d+/);
-    await page.getByRole("button", { name: "Hủy", exact: true }).click();
+    await page.getByRole("button", { name: "Về nhà mình", exact: true }).click();
+    await expect(page.getByTestId("demo-scene")).toHaveAttribute("data-camera-settled", "true", {
+      timeout: 30000,
+    });
+    expect(await cameraTargetsHome(page)).toBe(true);
   } else {
     await expect(page.getByRole("radio", { name: "Mặt bằng", exact: true })).toBeDisabled();
   }
@@ -273,11 +292,15 @@ test("Plan can pan, then home reset returns to the home-centred Diorama", async 
   await page.getByRole("radio", { name: "Mặt bằng", exact: true }).click();
   const canvas = page.locator("#scene-root canvas");
   await canvas.focus();
+  expect(await cameraTargetsHome(page)).toBe(true);
   await page.keyboard.press("ArrowRight");
   await expect(scene).toHaveAttribute("data-plan-pan-revision", /[1-9]/);
+  expect(await cameraTargetsHome(page)).toBe(false);
   await page.getByRole("button", { name: "Về nhà mình", exact: true }).click();
   await expect(page.locator("main")).toHaveAttribute("data-view-mode", "diorama");
   await expect(scene).toHaveAttribute("data-camera-type", "PerspectiveCamera");
+  await expect(scene).toHaveAttribute("data-camera-settled", "true", { timeout: 30000 });
+  expect(await cameraTargetsHome(page)).toBe(true);
 });
 
 test("owner-provided OSM neighborhood renders and survives a route remount", async ({ page }) => {
@@ -289,8 +312,12 @@ test("owner-provided OSM neighborhood renders and survives a route remount", asy
   const scene = page.getByTestId("demo-scene");
   await expect(page.locator("#scene-root canvas")).toHaveCount(1);
   await expect(scene).toHaveAttribute("data-world-mode", "home");
-  await expect(scene).toHaveAttribute("data-world-buildings", "339");
+  await expect(scene).toHaveAttribute("data-world-buildings", "742");
   await expect(scene).toHaveAttribute("data-world-roads", "138");
+  await expect(scene).toHaveAttribute("data-infill-meshes", "2");
+  await expect(scene).toHaveAttribute("data-infill-count", "148");
+  await expect(scene).toHaveAttribute("data-infill-origin", "estimated_infill");
+  await expect(scene).toHaveAttribute("data-raised-sidewalk-meshes", "1");
   await expect(scene).toHaveAttribute("data-verification-status", "REAL_WORLD_NOT_VERIFIED");
   await expect(scene).toHaveAttribute("data-active-worlds", "1");
   await expect(scene).toHaveAttribute("data-illustrative-details", "true");
@@ -306,6 +333,8 @@ test("owner-provided OSM neighborhood renders and survives a route remount", asy
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
   await expect(page.locator("main")).not.toContainText(/tiếng rao/i);
   await expect(page.locator("main")).toContainText(/Tết|Trung Thu/i);
+  await expect(page.locator("main")).toContainText(/300 m/);
+  await expect(page.locator("main")).toContainText(/estimated_infill/);
   await page.getByRole("link", { name: "Về phố", exact: true }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.locator("#scene-root")).toHaveAttribute("data-scene-state", "ready");

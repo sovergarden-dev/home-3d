@@ -402,7 +402,7 @@ export function createPovController(options: PovControllerOptions): PovControlle
       invalidate();
     }
   }
-  const collisionFrom = { x: 0, z: 0 };
+  const collisionFrom = { x: 0, z: 0, minY: 0, maxY: 0 };
   const collisionDelta = { x: 0, z: 0 };
   const collisionResult = { position: { x: 0, z: 0 }, collisions: 0 };
   function update(dt: number) {
@@ -417,6 +417,8 @@ export function createPovController(options: PovControllerOptions): PovControlle
     }
     poseDirty = false;
     const elapsed = clamp(Number.isFinite(dt) ? dt : 0, 0, 0.1);
+    collisionFrom.minY = camera.position.y - eyeHeightFor(mode);
+    collisionFrom.maxY = camera.position.y;
     if (mode === "ride") {
       if (rideEnded) {
         rideSpeed = Math.max(0, rideSpeed - 8 * elapsed);

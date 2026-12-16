@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  convexIntersectionArea,
+  subtractConvexPolygon,
+  segmentsIntersect,
+  polygonsHaveAreaOverlap,
+  surfacePairIntersectionUnionArea,
   surfaceArea,
   surfaceAreaIntersects,
   surfaceIntersectionArea,
@@ -250,6 +255,31 @@ describe("surface area boolean with holes and components", () => {
     [minX, minZ],
   ];
 
+  it.each([
+    { lengthMm: 99.998, overlaps: false },
+    { lengthMm: 100.004, overlaps: true },
+  ])("clips centered millimetre strips symmetrically at $lengthMm mm", ({ lengthMm, overlaps }) => {
+    const strip = (length: number): PolygonGeometry => {
+      const halfLength = length / 2000;
+      return {
+        type: "Polygon",
+        coordinates: [squareHole(-halfLength, -0.0005, halfLength, 0.0005)],
+      };
+    };
+    const wider = strip(100.016);
+    const narrower = strip(lengthMm);
+    const expected = lengthMm / 1_000_000;
+    for (const pair of [
+      [wider, narrower],
+      [narrower, wider],
+    ] as const) {
+      expect(surfacePairIntersectionUnionArea([pair])).toBeCloseTo(expected, 12);
+      expect(surfacePairIntersectionUnionArea([pair, pair])).toBeCloseTo(expected, 12);
+      expect(surfaceIntersectionArea(pair[0], pair[1])).toBeCloseTo(expected, 12);
+      expect(polygonsHaveAreaOverlap(pair[0], pair[1])).toBe(overlaps);
+    }
+  });
+
   it("uses inclusion-exclusion for identical and partially intersecting courtyard holes symmetrically", () => {
     const identical: PolygonGeometry = {
       type: "Polygon",
@@ -346,4 +376,148 @@ describe("surface area boolean with holes and components", () => {
     expect(surfaceIntersectionArea(left, right)).toBeCloseTo(0, 8);
     expect(surfaceAreaIntersects(left, right)).toBe(false);
   });
+});
+
+it("clips convex rings regardless of winding and explicit closure", () => {
+  const open: LinearRing = [
+    [0, 0],
+    [1, 0],
+    [1, 1],
+    [0, 1],
+  ];
+  const closed = [...open, open[0]!];
+  const variants = [open, closed, [...open].reverse(), [...closed].reverse()];
+  for (const subject of variants) {
+    for (const clipper of variants) {
+      expect(convexIntersectionArea(subject, clipper)).toBe(1);
+      expect(subtractConvexPolygon(subject, clipper)).toEqual([]);
+    }
+  }
+});
+
+it("convex overlap preserves winding, edge contacts, the area threshold and holes", () => {
+  const box = (x: number, width: number): LinearRing => [
+    [x, 0],
+    [x + width, 0],
+    [x + width, 1],
+    [x, 1],
+    [x, 0],
+  ];
+  const polygon = (...coordinates: LinearRing[]): PolygonGeometry => ({
+    type: "Polygon",
+    coordinates,
+  });
+  const square = polygon(box(0, 1));
+  for (const reversed of [false, true]) {
+    for (const [x, overlap] of [
+      [0.5, true],
+      [1, false],
+      [1.5, false],
+      [1 - 1 / 20000, false],
+      [1 - 1 / 5000, true],
+    ] as const) {
+      const ring = box(x, 1);
+      const other = polygon(reversed ? [...ring].reverse() : ring);
+      expect(polygonsHaveAreaOverlap(square, other)).toBe(overlap);
+      expect(polygonsHaveAreaOverlap(other, square)).toBe(overlap);
+    }
+  }
+  const hole: LinearRing = [
+    [0.2, 0.2],
+    [0.2, 0.8],
+    [0.8, 0.8],
+    [0.8, 0.2],
+    [0.2, 0.2],
+  ];
+  const inside = polygon([
+    [0.3, 0.3],
+    [0.6, 0.3],
+    [0.4, 0.5],
+    [0.3, 0.3],
+  ]);
+  expect(polygonsHaveAreaOverlap(polygon(box(0, 1), hole), inside)).toBe(false);
+  expect(polygonsHaveAreaOverlap(square, inside)).toBe(true);
+});
+
+it("counts narrow intersections once across vertically split volumes", () => {
+  const side = 1;
+  const square = (offset: number): PolygonGeometry => ({
+    type: "Polygon",
+    coordinates: [
+      [
+        [offset, 0],
+        [offset + side, 0],
+        [offset + side, side],
+        [offset, side],
+        [offset, 0],
+      ],
+    ],
+  });
+  const a = square(0);
+  for (const areaMm2 of [40, 60, 80, 99, 101, 120, 200]) {
+    const expected = areaMm2 / 1_000_000;
+    const b = square(side - expected / side);
+    for (const pair of [
+      [a, b],
+      [b, a],
+    ] as const) {
+      expect(surfacePairIntersectionUnionArea([pair])).toBeCloseTo(expected, 9);
+      expect(surfacePairIntersectionUnionArea([pair, pair])).toBeCloseTo(expected, 9);
+    }
+  }
+});
+
+it("leaves a concave notch empty when an ear diagonal crosses its tip", () => {
+  const notch: PolygonGeometry = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [0, 0],
+        [8, 0],
+        [8, 8],
+        [4, 4],
+        [0, 8],
+        [0, 0],
+      ],
+    ],
+  };
+  const gap: PolygonGeometry = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [3.5, 6.5],
+        [4.5, 6.5],
+        [4.5, 7.5],
+        [3.5, 7.5],
+        [3.5, 6.5],
+      ],
+    ],
+  };
+  expect(surfacePairIntersectionUnionArea([[notch, gap]])).toBe(0);
+  expect(surfacePairIntersectionUnionArea([[notch, notch]])).toBeCloseTo(48, 9);
+});
+
+it("keeps separated spans of a shallow slope disjoint in both directions", () => {
+  const delta = 2 ** -48;
+  expect(
+    segmentsIntersect(
+      [28 - delta, 21 - 2 * delta],
+      [24, 18 - delta],
+      [-28 + delta, -21 + 2 * delta],
+      [-24, -18 + delta],
+    ),
+  ).toBe(false);
+  const along = (distance: number): [number, number] => [distance, distance * 0.1];
+  const firstLength = 5;
+  const gap = 6;
+  const secondLength = 3;
+  const start = along(0);
+  const end = along(firstLength);
+  const next = along(firstLength + gap);
+  const last = along(firstLength + gap + secondLength);
+
+  expect(segmentsIntersect(start, end, next, last)).toBe(false);
+  expect(segmentsIntersect(last, next, end, start)).toBe(false);
+  expect(segmentsIntersect(start, end, end, last)).toBe(true);
+  expect(segmentsIntersect(start, next, end, last)).toBe(true);
 });

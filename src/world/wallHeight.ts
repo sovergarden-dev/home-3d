@@ -9,9 +9,36 @@ export interface WallHeightAssessment {
 
 type HeightFeature = {
   wallHeight: number;
-  levels?: number;
-  attributes?: Record<string, Provenance>;
+  levels?: number | undefined;
+  roofHeight?: number | undefined;
+  baseElevation?: number | undefined;
+  attributes?: Record<string, Provenance> | undefined;
 };
+
+function sameHeightSource(wall: Provenance, field: Provenance): boolean {
+  return (
+    wall.source === field.source &&
+    wall.sourceNamespace === field.sourceNamespace &&
+    wall.sourceRevision === field.sourceRevision &&
+    wall.observedAt === field.observedAt
+  );
+}
+
+function hasDerivedWallEvidence(feature: HeightFeature, wall: Provenance): boolean {
+  const total = feature.attributes?.["height"];
+  if (total !== undefined) {
+    return (
+      (total.quality === "source_only" || total.quality === "verified") &&
+      sameHeightSource(wall, total)
+    );
+  }
+
+  // Earlier imports split a measured height into an inferred roof and its remaining wall.
+  const roof = feature.attributes?.["roofHeight"];
+  return (
+    feature.roofHeight !== undefined && roof?.quality === "inferred" && sameHeightSource(wall, roof)
+  );
+}
 
 /**
  * A class-prior height without measured height or source levels is not evidence of a real wall.
@@ -32,7 +59,8 @@ export function assessWallHeight(
     evidence?.quality === "inferred" &&
     (feature.levels !== undefined ||
       evidence.source === "manual_override" ||
-      evidence.source === "open_buildings")
+      evidence.source === "open_buildings" ||
+      hasDerivedWallEvidence(feature, evidence))
   ) {
     return { status: "inferred", renderedHeight: feature.wallHeight };
   }

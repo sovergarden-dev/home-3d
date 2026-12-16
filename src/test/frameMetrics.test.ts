@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { isQaTelemetryHistoryEnabled } from "@/engine/demoScene";
 import { createFrameMetrics } from "@/engine/quality/frameMetrics";
 
 describe("frame metrics", () => {
@@ -12,6 +13,11 @@ describe("frame metrics", () => {
       p95Ms: 20,
       longestMs: 20,
     });
+    expect(metrics.renderedFrames()).toBe(6);
+    expect(metrics.renderedFrames("idle")).toBe(0);
+    metrics.record(70, "idle");
+    expect(metrics.renderedFrames("idle")).toBe(1);
+    expect(metrics.renderedFrames("hidden")).toBe(0);
   });
   it("discards stale frames beyond its fixed sample capacity", () => {
     const metrics = createFrameMetrics(3);
@@ -23,5 +29,16 @@ describe("frame metrics", () => {
       p95Ms: 40,
       longestMs: 40,
     });
+  });
+
+  it("gates QA telemetry history behind explicit flag or query opt-in", () => {
+    expect(isQaTelemetryHistoryEnabled(undefined)).toBe(false);
+    expect(isQaTelemetryHistoryEnabled({ location: { search: "" } })).toBe(false);
+    expect(isQaTelemetryHistoryEnabled({ location: { search: "?local-preview=1" } })).toBe(false);
+    expect(isQaTelemetryHistoryEnabled({ location: { search: "?qa-telemetry=0" } })).toBe(false);
+    expect(isQaTelemetryHistoryEnabled({ location: { search: "?qa-telemetry=1" } })).toBe(true);
+    expect(
+      isQaTelemetryHistoryEnabled({ location: { search: "" }, __HOME3D_QA_TELEMETRY__: true }),
+    ).toBe(true);
   });
 });

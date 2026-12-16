@@ -717,7 +717,7 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
    * work over short tasks. Returns the total number of variants.
    */
   const warm = (
-    renderer: THREE.WebGLRenderer,
+    renderer: Pick<THREE.WebGLRenderer, "compile">,
     camera: THREE.Camera,
     range: { start: number; end: number } = { start: 0, end: Number.POSITIVE_INFINITY },
   ) => {

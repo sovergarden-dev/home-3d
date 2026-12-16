@@ -9,6 +9,7 @@ import {
 import { parseEnrichmentLayer } from "@/world/enrichment/parse";
 import { minDistanceToPolygon, planMassing } from "@/world/enrichment/planMassing";
 import { planMassingFacades } from "@/world/enrichment/planMassingFacades";
+import { planUrbanInfill } from "@/world/enrichment/planUrbanInfill";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import type { Building, Lot, RoadSegment, WorldData } from "@/world/schema";
 import { assessWallHeight } from "@/world/wallHeight";
@@ -33,9 +34,9 @@ function canonicalJson(value: unknown): string {
 const sha = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 
 export const MASSING_GOLDEN_SHA256 =
-  "9edbebd6ec6913541cbd9a6f1c6a4e0fed864ec4e109af5c3c4e180cc6c76c79";
+  "0a3f26c4630a986fac6ab890be53a8901e0fb0b7cb3dae99847590fdaeb4e6ad";
 const MASSING_FACADES_GOLDEN_SHA256 =
-  "655755bb4bf2080a1c0a58feba8167d38f25db15c525a92601e85eaacf351b3e";
+  "26902ea95bab5efc536c9c78cb15bf9d1bc0432360a6e84b310cbdf125fdc4c2";
 
 function shuffled<T>(items: readonly T[], seed: number): T[] {
   const copy = [...items];
@@ -256,9 +257,9 @@ describe("planMassing", () => {
 
     expect(facadePlan).toEqual(reorderedFacades);
     expect(facadePlan.origin).toBe("estimated_procedural");
-    expect(facadePlan.balconyBuildingCount).toBe(58);
-    expect(facadePlan.shopBuildingCount).toBe(15);
-    expect(facadePlan.instances).toHaveLength(207);
+    expect(facadePlan.balconyBuildingCount).toBe(171);
+    expect(facadePlan.shopBuildingCount).toBe(20);
+    expect(facadePlan.instances).toHaveLength(600);
     expect(sha(facadePlan)).toBe(MASSING_FACADES_GOLDEN_SHA256);
 
     const shopInstances = facadePlan.instances.filter((inst) => inst.kind.startsWith("shop_"));
@@ -389,5 +390,22 @@ describe("planMassing", () => {
         .filter((inst) => inst.kind.startsWith("shop_"))
         .every((inst) => inst.sourceBuildingId === "b-primary-front"),
     ).toBe(true);
+  });
+
+  it("keeps estimated_infill separated from canonical buildings and sourced procedural massing", () => {
+    const layer = HOME_ENRICHMENT!;
+    const canonicalIds = new Set(HOME_NEIGHBORHOOD.buildings.map((b) => b.localId));
+    const massing = planMassing(HOME_NEIGHBORHOOD, layer);
+    const infill = planUrbanInfill(HOME_NEIGHBORHOOD, layer);
+
+    expect(infill.origin).toBe("estimated_infill");
+    expect(infill.items.length).toBe(148);
+    const massingIds = new Set(massing.items.map((item) => item.localId));
+    for (const item of infill.items) {
+      expect(item.origin).toBe("estimated_infill");
+      expect(canonicalIds.has(item.localId)).toBe(false);
+      expect(massingIds.has(item.localId)).toBe(false);
+    }
+    expect(HOME_NEIGHBORHOOD.buildings).toHaveLength(742);
   });
 });

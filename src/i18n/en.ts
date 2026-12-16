@@ -13,9 +13,9 @@ export const en: Dict = {
   unmeasuredBoundary: "Boundary not surveyed",
   homePinSubtitle: "Chau Van Liem · District 5",
   temporaryLotIllustration: "Empty lot · temporary illustration · boundary not surveyed",
-  sceneSummary: "OSM roads · surrounding buildings (Overture/Open Buildings) & focal block",
+  sceneSummary: "OSM roads · surrounding buildings (OSM/Overture/Open Buildings) & focal block",
   sceneControls:
-    "180 m neighborhood diorama around the Chau Van Liem & Tran Hung Dao intersection built from OpenStreetMap roads, Overture / Open Buildings massing (CC BY 4.0), and 15 focal-block buildings; heights and boundaries remain illustrative. Drag to orbit, pinch or scroll to zoom, R to reset to the house.",
+    "300 m neighborhood diorama centered on the house near the Chau Van Liem & Tran Hung Dao intersection, built from OpenStreetMap roads, OSM / Overture (ODbL 1.0) and Google Open Buildings (CC BY 4.0) massing, 15 focal-block buildings, and procedural background infill (estimated_infill, decorative scenery only, not parcel or shop listings); heights and boundaries remain illustrative. Drag to orbit, pinch or scroll to zoom, R to reset to the house.",
   sceneHint: "Drag to orbit · Pinch / scroll to zoom",
   fallbackTitle: "3D is not available on this device",
   fallbackBody:
@@ -176,12 +176,12 @@ export const en: Dict = {
     loaded: "Local package opened",
     error: "The local package could not be opened. Keep it on this device and try again.",
     heightUnknown: "Height unknown",
-    heightInferred: "inferred from levels",
     heightKnown: "from source",
     heightSynthetic: "synthetic data",
     heightUnknownNote:
       "The source has no height or level data; the footprint is kept flat without a raised mass.",
     heightEstimatedProcedural: "Estimated massing (estimated_procedural · not a measurement)",
+    estimatedInfill: "Estimated infill (estimated_infill)",
     collapse: "Collapse private panel",
     expand: "Expand private panel",
     partsParentNote:
@@ -344,8 +344,8 @@ export const en: Dict = {
   sheetHandle: "Drag to expand the control panel",
   aboutTitle: "About Phố Nhà Mình",
   aboutBody: [
-    "A 180 m 3D neighborhood diorama centered on the Chau Van Liem & Tran Hung Dao intersection — tap any building or street for details, switch to Walk or Motorbike passenger POV, toggle ambient Street sounds, preview Sunset 17:45 or Tet & Mid-Autumn lights, sync live Saigon time (UTC+7), or save a 2K postcard.",
-    "Roads come from OpenStreetMap and surrounding volumes blend Overture Maps / Google Open Buildings (CC BY 4.0) with 15 focal-block buildings; Real street opens external Google Street View or Satellite only after explicit confirmation.",
+    "A 300 m 3D neighborhood diorama centered on the house near the Chau Van Liem & Tran Hung Dao intersection. Tap any mapped building or street for details, switch to Walk or Motorbike passenger POV, toggle ambient Street sounds, preview Sunset 17:45 or Tet & Mid-Autumn lights, sync live Saigon time (UTC+7), or save a 2K postcard.",
+    "Roads come from OpenStreetMap and surrounding volumes blend OpenStreetMap, Overture Maps (ODbL 1.0), and Google Open Buildings (CC BY 4.0) with 15 focal-block buildings; estimated_infill blocks are non-selectable procedural background scenery only, not parcel surveys or business listings. Real street opens external Google Street View or Satellite only after explicit confirmation.",
   ],
   aboutShortcutsTitle: "Keyboard shortcuts",
   aboutShortcuts: [

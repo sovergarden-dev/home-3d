@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { createLightingPasses } from "./lightingPass";
 import { describe, expect, it } from "vitest";
 import { createAtmosphereLayer, solarPosition } from "@/engine/atmosphere";
 
@@ -32,6 +33,44 @@ const state = (
 });
 
 describe("P8 atmosphere rendering contract", () => {
+  it("warms the same lighting configuration used to render the scene", () => {
+    const { scene, moon, atmosphere } = layer();
+    const camera = new THREE.PerspectiveCamera();
+    const signatures: string[] = [];
+    const rendered: string[] = [];
+    const signature = () => `${scene.fog?.constructor.name}:${moon.visible}`;
+    const renderer = createLightingPasses(
+      {
+        compile: () => {
+          signatures.push(signature());
+          return new Set();
+        },
+        render: () => {
+          rendered.push(signature());
+        },
+      },
+      scene,
+      moon,
+    );
+
+    try {
+      atmosphere.update(state({}), true);
+      const compiled = atmosphere.warm(renderer, camera);
+      expect(compiled).toBeGreaterThan(1);
+      expect(signatures).toHaveLength(compiled);
+      expect(rendered).toHaveLength(0);
+      scene.fog = null;
+      moon.visible = false;
+      renderer.render(scene, camera);
+      expect(rendered).toEqual([signatures[0]]);
+      expect(new Set(signatures)).toEqual(new Set(["FogExp2:true"]));
+      expect(scene.fog).toBeNull();
+      expect(moon.visible).toBe(false);
+    } finally {
+      atmosphere.dispose();
+    }
+  });
+
   it("uses a deterministic art fallback with noon bright, midnight dark, and morning east", () => {
     expect(solarPosition({ timeOfDayMinutes: 720 }).elevationDeg).toBeGreaterThan(40);
     expect(solarPosition({ timeOfDayMinutes: 0 }).elevationDeg).toBeLessThan(0);

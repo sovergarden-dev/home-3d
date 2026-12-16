@@ -1,4 +1,5 @@
-import type { LinearRing, PolygonGeometry, Position2, SurfaceGeometry } from "./schema";
+import type { LinearRing, PolygonGeometry, Position2, Provenance, SurfaceGeometry } from "./schema";
+import { assessWallHeight } from "./wallHeight";
 
 // Shared tolerance for on-boundary tests; broadphase filters must pad by exactly this much.
 export const EPSILON = 1e-9;
@@ -13,28 +14,58 @@ export function ringWithoutClosure(ring: LinearRing) {
 }
 
 export function signedRingArea(ring: LinearRing) {
-  const points = ringWithoutClosure(ring);
+  return signedAreaPrefix(ring, ring.length);
+}
+
+function signedAreaPrefix(points: LinearRing, length: number): number {
+  const count = length > 1 && samePosition(points[0]!, points[length - 1]!) ? length - 1 : length;
   let twiceArea = 0;
-  for (let index = 0; index < points.length; index += 1) {
+  for (let index = 0; index < count; index += 1) {
     const current = points[index]!;
-    const next = points[(index + 1) % points.length]!;
+    const next = points[(index + 1) % count]!;
     twiceArea += current[0] * next[1] - next[0] * current[1];
   }
   return twiceArea / 2;
 }
 
-function orientation(a: Position2, b: Position2, c: Position2) {
-  return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+function orientationXZ(a: Position2, b: Position2, cx: number, cz: number) {
+  return (b[0] - a[0]) * (cz - a[1]) - (b[1] - a[1]) * (cx - a[0]);
 }
 
-function pointOnSegment(point: Position2, start: Position2, end: Position2) {
-  return (
-    Math.abs(orientation(start, end, point)) <= EPSILON &&
-    point[0] >= Math.min(start[0], end[0]) - EPSILON &&
-    point[0] <= Math.max(start[0], end[0]) + EPSILON &&
-    point[1] >= Math.min(start[1], end[1]) - EPSILON &&
-    point[1] <= Math.max(start[1], end[1]) + EPSILON
-  );
+function orientation(a: Position2, b: Position2, c: Position2) {
+  return orientationXZ(a, b, c[0], c[1]);
+}
+
+function pointOnSegmentXZ(
+  x: number,
+  z: number,
+  start: Position2,
+  end: Position2,
+  boundaryMetres?: number,
+) {
+  const pad = boundaryMetres ?? EPSILON;
+  if (
+    x < Math.min(start[0], end[0]) - pad ||
+    x > Math.max(start[0], end[0]) + pad ||
+    z < Math.min(start[1], end[1]) - pad ||
+    z > Math.max(start[1], end[1]) + pad
+  )
+    return false;
+  const cross = Math.abs(orientationXZ(start, end, x, z));
+  if (boundaryMetres === undefined) return cross <= EPSILON;
+  const dx = end[0] - start[0],
+    dz = end[1] - start[1];
+  if (cross > pad * (Math.abs(dx) + Math.abs(dz))) return false;
+  return cross <= pad * Math.hypot(dx, dz);
+}
+
+function pointOnSegment(
+  point: Position2,
+  start: Position2,
+  end: Position2,
+  boundaryMetres?: number,
+) {
+  return pointOnSegmentXZ(point[0], point[1], start, end, boundaryMetres);
 }
 
 export function segmentsCrossProper(
@@ -54,6 +85,13 @@ export function segmentsCrossProper(
 }
 
 export function segmentsIntersect(a: Position2, b: Position2, c: Position2, d: Position2) {
+  if (
+    Math.max(a[0], b[0]) + EPSILON < Math.min(c[0], d[0]) ||
+    Math.max(c[0], d[0]) + EPSILON < Math.min(a[0], b[0]) ||
+    Math.max(a[1], b[1]) + EPSILON < Math.min(c[1], d[1]) ||
+    Math.max(c[1], d[1]) + EPSILON < Math.min(a[1], b[1])
+  )
+    return false;
   const o1 = orientation(a, b, c);
   const o2 = orientation(a, b, d);
   const o3 = orientation(c, d, a);
@@ -64,7 +102,8 @@ export function segmentsIntersect(a: Position2, b: Position2, c: Position2, d: P
   if (Math.abs(o3) <= EPSILON && pointOnSegment(a, c, d)) return true;
   if (Math.abs(o4) <= EPSILON && pointOnSegment(b, c, d)) return true;
 
-  return o1 > 0 !== o2 > 0 && o3 > 0 !== o4 > 0;
+  // A zero orientation off the segment is a contact with the extended line only.
+  return ((o1 < 0 && o2 > 0) || (o1 > 0 && o2 < 0)) && ((o3 < 0 && o4 > 0) || (o3 > 0 && o4 < 0));
 }
 
 export function ringEdges(ring: LinearRing): [Position2, Position2][] {
@@ -96,17 +135,20 @@ export function isSimpleRing(ring: LinearRing) {
   return true;
 }
 
-export function pointInRing(point: Position2, ring: LinearRing) {
-  const points = ringWithoutClosure(ring);
+function pointInRingXZ(x: number, z: number, ring: LinearRing, boundaryMetres?: number) {
+  const count =
+    ring.length > 1 && samePosition(ring[0]!, ring[ring.length - 1]!)
+      ? ring.length - 1
+      : ring.length;
   let inside = false;
-  for (let index = 0, previous = points.length - 1; index < points.length; previous = index++) {
-    const currentPoint = points[index]!;
-    const previousPoint = points[previous]!;
-    if (pointOnSegment(point, previousPoint, currentPoint)) return true;
+  for (let index = 0, previous = count - 1; index < count; previous = index++) {
+    const currentPoint = ring[index]!;
+    const previousPoint = ring[previous]!;
+    if (pointOnSegmentXZ(x, z, previousPoint, currentPoint, boundaryMetres)) return true;
     const intersects =
-      currentPoint[1] > point[1] !== previousPoint[1] > point[1] &&
-      point[0] <
-        ((previousPoint[0] - currentPoint[0]) * (point[1] - currentPoint[1])) /
+      currentPoint[1] > z !== previousPoint[1] > z &&
+      x <
+        ((previousPoint[0] - currentPoint[0]) * (z - currentPoint[1])) /
           (previousPoint[1] - currentPoint[1]) +
           currentPoint[0];
     if (intersects) inside = !inside;
@@ -114,10 +156,29 @@ export function pointInRing(point: Position2, ring: LinearRing) {
   return inside;
 }
 
-export function pointInPolygon(point: Position2, polygon: PolygonGeometry) {
-  const [outer, ...holes] = polygon.coordinates;
-  if (!outer || !pointInRing(point, outer)) return false;
-  return !holes.some((hole) => pointInRing(point, hole));
+export function pointInRing(point: Position2, ring: LinearRing, boundaryMetres?: number) {
+  return pointInRingXZ(point[0], point[1], ring, boundaryMetres);
+}
+
+export function pointInPolygonXZ(
+  x: number,
+  z: number,
+  polygon: PolygonGeometry,
+  boundaryMetres?: number,
+) {
+  const rings = polygon.coordinates;
+  if (!rings[0] || !pointInRingXZ(x, z, rings[0], boundaryMetres)) return false;
+  for (let i = 1; i < rings.length; i++)
+    if (pointInRingXZ(x, z, rings[i]!, boundaryMetres)) return false;
+  return true;
+}
+
+export function pointInPolygon(
+  point: Position2,
+  polygon: PolygonGeometry,
+  boundaryMetres?: number,
+) {
+  return pointInPolygonXZ(point[0], point[1], polygon, boundaryMetres);
 }
 
 export function polygonsOf(geometry: SurfaceGeometry): PolygonGeometry[] {
@@ -174,38 +235,58 @@ function polygonsIntersect(a: PolygonGeometry, b: PolygonGeometry) {
   return Boolean((aProbe && pointInPolygon(aProbe, b)) || (bProbe && pointInPolygon(bProbe, a)));
 }
 
-// Clip a subject polygon against a directed line p1 -> p2 (keeps left side: orientation >= -EPSILON)
 function clipPolygonAgainstLine(poly: Position2[], p1: Position2, p2: Position2): Position2[] {
-  if (poly.length === 0) return [];
   const out: Position2[] = [];
+  clipPolygonAgainstLineInto(poly, poly.length, p1, p2, out, false);
+  return out;
+}
+
+function clipPolygonAgainstLineInto(
+  poly: Position2[],
+  count: number,
+  p1: Position2,
+  p2: Position2,
+  out: Position2[],
+  preallocated: boolean,
+): number {
   const dx = p2[0] - p1[0];
   const dy = p2[1] - p1[1];
-
-  const isLeft = (p: Position2) => dx * (p[1] - p1[1]) - dy * (p[0] - p1[0]) >= -1e-8;
-
-  const lineIntersect = (a: Position2, b: Position2): Position2 => {
-    const dpx = b[0] - a[0];
-    const dpy = b[1] - a[1];
-    const denom = dx * dpy - dy * dpx;
-    if (Math.abs(denom) < 1e-10) return a;
-    const t = ((a[0] - p1[0]) * dpy - (a[1] - p1[1]) * dpx) / denom;
-    return [p1[0] + t * dx, p1[1] + t * dy];
-  };
-
-  for (let i = 0; i < poly.length; i++) {
+  let written = 0;
+  for (let i = 0; i < count; i++) {
     const cur = poly[i]!;
-    const prev = poly[(i - 1 + poly.length) % poly.length]!;
-    const curInside = isLeft(cur);
-    const prevInside = isLeft(prev);
-
+    const prev = poly[(i - 1 + count) % count]!;
+    const sideA = orientation(p1, p2, prev);
+    const sideB = orientation(p1, p2, cur);
+    const prevInside = sideA >= 0;
+    const curInside = sideB >= 0;
+    if (prevInside !== curInside) {
+      const dpx = cur[0] - prev[0];
+      const dpy = cur[1] - prev[1];
+      const denom = dx * dpy - dy * dpx;
+      const hit: Position2 = preallocated ? out[written]! : [0, 0];
+      if (Math.abs(denom) < 1e-10) {
+        const u = sideA / (sideA - sideB);
+        hit[0] = prev[0] + u * dpx;
+        hit[1] = prev[1] + u * dpy;
+      } else {
+        const t = ((prev[0] - p1[0]) * dpy - (prev[1] - p1[1]) * dpx) / denom;
+        hit[0] = p1[0] + t * dx;
+        hit[1] = p1[1] + t * dy;
+      }
+      out[written++] = hit;
+    }
     if (curInside) {
-      if (!prevInside) out.push(lineIntersect(prev, cur));
-      out.push(cur);
-    } else if (prevInside) {
-      out.push(lineIntersect(prev, cur));
+      if (preallocated) {
+        const target = out[written]!;
+        target[0] = cur[0];
+        target[1] = cur[1];
+      } else {
+        out[written] = cur;
+      }
+      written++;
     }
   }
-  return out;
+  return written;
 }
 
 // Compute the exact convex intersection of two convex polygons
@@ -219,6 +300,52 @@ function convexPolygonIntersection(convexA: Position2[], convexB: Position2[]): 
     if (result.length < 3) return [];
   }
   return result;
+}
+
+export function convexIntersectionArea(subject: Position2[], clipper: Position2[]): number {
+  const boundary = cleanConvexPolygon(clipper);
+  if (boundary.length < 3) return 0;
+  const intersection = convexPolygonIntersection(subject, boundary);
+  return intersection.length < 3 ? 0 : Math.abs(signedRingArea(intersection));
+}
+
+// Each clipping half-plane can add at most one vertex to a convex subject.
+export function createConvexIntersectionAreaSampler(
+  maxSubjectVertices: number,
+  maxBoundaryVertices: number,
+) {
+  const capacity = maxSubjectVertices + maxBoundaryVertices;
+  const first = Array.from({ length: capacity }, (): Position2 => [0, 0]);
+  const second = Array.from({ length: capacity }, (): Position2 => [0, 0]);
+  return (subject: Position2[], cleanBoundary: readonly Position2[]): number => {
+    if (subject.length < 3 || cleanBoundary.length < 3) return 0;
+    let input = subject;
+    let count = subject.length;
+    for (let i = 0; i < cleanBoundary.length; i++) {
+      const output = input === first ? second : first;
+      count = clipPolygonAgainstLineInto(
+        input,
+        count,
+        cleanBoundary[i]!,
+        cleanBoundary[(i + 1) % cleanBoundary.length]!,
+        output,
+        true,
+      );
+      if (count < 3) return 0;
+      input = output;
+    }
+    return Math.abs(signedAreaPrefix(input, count));
+  };
+}
+
+export function convexSurfacePieces(polygon: PolygonGeometry): Position2[][] {
+  const ring = ringWithoutClosure(polygon.coordinates[0] ?? []);
+  if (polygon.coordinates.length !== 1 || ring.length < 3) return surfaceToConvexPieces(polygon);
+  const ccw = signedRingArea(ring) < 0 ? ring.reverse() : ring;
+  for (let i = 0; i < ccw.length; i++)
+    if (orientation(ccw[i]!, ccw[(i + 1) % ccw.length]!, ccw[(i + 2) % ccw.length]!) < 0)
+      return surfaceToConvexPieces(polygon);
+  return [ccw];
 }
 
 // Triangulate any simple polygon (ear clipping)
@@ -263,7 +390,7 @@ export function triangulateSimplePolygon(ring: LinearRing): Position2[][] {
         const c2 = (next[0] - cur[0]) * (pt[1] - cur[1]) - (next[1] - cur[1]) * (pt[0] - cur[0]);
         const c3 =
           (prev[0] - next[0]) * (pt[1] - next[1]) - (prev[1] - next[1]) * (pt[0] - next[0]);
-        if (c1 > 1e-8 && c2 > 1e-8 && c3 > 1e-8) {
+        if (c1 >= 0 && c2 >= 0 && c3 >= 0) {
           containsPoint = true;
           break;
         }
@@ -365,6 +492,288 @@ export function surfaceIntersectionArea(a: SurfaceGeometry, b: SurfaceGeometry):
   );
 }
 
+export function cleanConvexPolygon(poly: readonly Position2[]): Position2[] {
+  const out: Position2[] = [];
+  for (const pt of poly) {
+    const prev = out.at(-1);
+    if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 1e-8) {
+      out.push([pt[0], pt[1]]);
+    }
+  }
+  if (
+    out.length > 1 &&
+    Math.hypot(out[0]![0] - out.at(-1)![0], out[0]![1] - out.at(-1)![1]) <= 1e-8
+  ) {
+    out.pop();
+  }
+  if (out.length < 3 || Math.abs(signedRingArea(out)) <= 1e-9) return [];
+  return signedRingArea(out) < 0 ? [...out].reverse() : out;
+}
+
+// Split a convex footprint (or a segment) into cells with shared boundary vertices.
+export type PlanarCut = (point: Position2) => number;
+
+export function partitionConvexDomain(
+  domain: Position2[],
+  cuts: readonly PlanarCut[],
+): Position2[][] {
+  let cells = [domain];
+  for (const distance of cuts) {
+    // An affine cut missing the original convex hull cannot split any of its children.
+    if (!domain.some((p) => distance(p) < -1e-11) || !domain.some((p) => distance(p) > 1e-11))
+      continue;
+    const next: Position2[][] = [];
+    const crossings = new Map<Position2, Map<Position2, Position2>>();
+    for (const cell of cells) {
+      const values = cell.map(distance);
+      if (!values.some((d) => d < -1e-11) || !values.some((d) => d > 1e-11)) {
+        next.push(cell);
+        continue;
+      }
+      const negative: Position2[] = [],
+        positive: Position2[] = [];
+      for (let i = 0; i < cell.length; i++) {
+        const j = (i + 1) % cell.length;
+        const a = cell[i]!,
+          b = cell[j]!,
+          da = values[i]!,
+          db = values[j]!;
+        if (da <= 1e-11) negative.push(a);
+        if (da >= -1e-11) positive.push(a);
+        if (cell.length === 2 && i === 1) break;
+        if (!((da < -1e-11 && db > 1e-11) || (da > 1e-11 && db < -1e-11))) continue;
+        const lo = da < 0 ? a : b,
+          hi = da < 0 ? b : a;
+        let row = crossings.get(lo);
+        if (!row) crossings.set(lo, (row = new Map()));
+        let point = row.get(hi);
+        if (!point) {
+          const t = da / (da - db);
+          point = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+          row.set(hi, point);
+        }
+        negative.push(point);
+        positive.push(point);
+      }
+      next.push(negative, positive);
+    }
+    cells = next;
+  }
+  return cells;
+}
+
+function convexBounds(poly: readonly Position2[]) {
+  let minX = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxZ = -Infinity;
+  for (const [x, z] of poly) {
+    if (x < minX) minX = x;
+    if (z < minZ) minZ = z;
+    if (x > maxX) maxX = x;
+    if (z > maxZ) maxZ = z;
+  }
+  return { minX, minZ, maxX, maxZ };
+}
+
+function aabbOverlap(
+  a: { minX: number; minZ: number; maxX: number; maxZ: number },
+  b: { minX: number; minZ: number; maxX: number; maxZ: number },
+): boolean {
+  return (
+    a.maxX + EPSILON >= b.minX &&
+    b.maxX + EPSILON >= a.minX &&
+    a.maxZ + EPSILON >= b.minZ &&
+    b.maxZ + EPSILON >= a.minZ
+  );
+}
+
+export function subtractConvexPolygon(
+  subject: Position2[],
+  clip: readonly Position2[],
+  onIntersection?: (vertices: Position2[]) => void,
+): Position2[][] {
+  const outsidePieces: Position2[][] = [];
+  const clipper = cleanConvexPolygon(clip);
+  if (clipper.length < 3) return [subject];
+  let remaining = subject;
+  for (let i = 0; i < clipper.length; i += 1) {
+    const e0 = clipper[i]!;
+    const e1 = clipper[(i + 1) % clipper.length]!;
+    // A shared tolerance band would put narrow strips in both halves of the partition.
+    const outside = cleanConvexPolygon(clipPolygonAgainstLine(remaining, e1, e0));
+    if (outside.length >= 3) outsidePieces.push(outside);
+    remaining = cleanConvexPolygon(clipPolygonAgainstLine(remaining, e0, e1));
+    if (remaining.length < 3) break;
+  }
+  if (remaining.length >= 3) onIntersection?.(remaining);
+  return outsidePieces;
+}
+
+export function surfaceToConvexPieces(geometry: SurfaceGeometry): Position2[][] {
+  const pieces: Position2[][] = [];
+  for (const poly of polygonsOf(geometry)) {
+    const [outer, ...holes] = poly.coordinates;
+    if (!outer) continue;
+    let polyPieces = triangulateSimplePolygon(outer)
+      .map((tri) => cleanConvexPolygon(tri))
+      .filter((tri) => tri.length >= 3);
+    for (const hole of holes) {
+      const holeTris = triangulateSimplePolygon(hole)
+        .map((tri) => cleanConvexPolygon(tri))
+        .filter((tri) => tri.length >= 3);
+      for (const hTri of holeTris) {
+        const hBounds = convexBounds(hTri);
+        const nextPieces: Position2[][] = [];
+        for (const piece of polyPieces) {
+          if (!aabbOverlap(convexBounds(piece), hBounds)) {
+            nextPieces.push(piece);
+            continue;
+          }
+          nextPieces.push(...subtractConvexPolygon(piece, hTri));
+        }
+        polyPieces = nextPieces;
+        if (polyPieces.length === 0) break;
+      }
+    }
+    pieces.push(...polyPieces);
+  }
+  return pieces;
+}
+
+function disjointConvexUnion(pieces: ReadonlyArray<readonly Position2[]>): Position2[][] {
+  const disjoint: Array<{ pts: Position2[]; bounds: ReturnType<typeof convexBounds> }> = [];
+  for (const rawPiece of pieces) {
+    const cleaned = cleanConvexPolygon(rawPiece);
+    if (cleaned.length < 3) continue;
+    let remaining: Position2[][] = [cleaned];
+    const rawBounds = convexBounds(cleaned);
+    for (const existing of disjoint) {
+      if (!aabbOverlap(rawBounds, existing.bounds)) continue;
+      const nextRemaining: Position2[][] = [];
+      for (const rem of remaining) {
+        if (!aabbOverlap(convexBounds(rem), existing.bounds)) {
+          nextRemaining.push(rem);
+          continue;
+        }
+        nextRemaining.push(...subtractConvexPolygon(rem, existing.pts));
+      }
+      remaining = nextRemaining;
+      if (remaining.length === 0) break;
+    }
+    for (const piece of remaining) {
+      disjoint.push({ pts: piece, bounds: convexBounds(piece) });
+    }
+  }
+  return disjoint.map((item) => item.pts);
+}
+
+export function convexPiecesUnionArea(pieces: ReadonlyArray<readonly Position2[]>): number {
+  return disjointConvexUnion(pieces).reduce((sum, pts) => sum + Math.abs(signedRingArea(pts)), 0);
+}
+
+export function surfaceUnionMetrics(geometries: readonly SurfaceGeometry[]): {
+  area: number;
+  centroid: Position2;
+} {
+  if (geometries.length === 0) return { area: 0, centroid: [0, 0] };
+  if (geometries.length === 1) {
+    return { area: surfaceArea(geometries[0]!), centroid: surfaceCentroid(geometries[0]!) };
+  }
+  const disjoint = disjointConvexUnion(geometries.flatMap((g) => surfaceToConvexPieces(g)));
+  let area = 0;
+  let cx = 0;
+  let cz = 0;
+  for (const pts of disjoint) {
+    for (let k = 1; k < pts.length - 1; k += 1) {
+      const a = pts[0]!;
+      const b = pts[k]!;
+      const c = pts[k + 1]!;
+      const triArea = Math.abs(signedRingArea([a, b, c]));
+      area += triArea;
+      cx += ((a[0] + b[0] + c[0]) / 3) * triArea;
+      cz += ((a[1] + b[1] + c[1]) / 3) * triArea;
+    }
+  }
+  return { area, centroid: area > 0 ? [cx / area, cz / area] : [0, 0] };
+}
+
+export function surfaceUnionArea(geometries: readonly SurfaceGeometry[]): number {
+  if (geometries.length === 0) return 0;
+  if (geometries.length === 1) return surfaceArea(geometries[0]!);
+  return surfaceUnionMetrics(geometries).area;
+}
+
+export function surfacePairIntersectionUnionArea(
+  pairs: ReadonlyArray<readonly [SurfaceGeometry, SurfaceGeometry]>,
+): number {
+  const pieceCache = new Map<
+    SurfaceGeometry,
+    Array<{ pts: Position2[]; bounds: ReturnType<typeof convexBounds> }>
+  >();
+  const getPieces = (geom: SurfaceGeometry) => {
+    let cached = pieceCache.get(geom);
+    if (!cached) {
+      const face = geom.type === "Polygon" ? convexFace(geom) : undefined;
+      cached = (face ? [face] : surfaceToConvexPieces(geom)).map((pts) => ({
+        pts,
+        bounds: convexBounds(pts),
+      }));
+      pieceCache.set(geom, cached);
+    }
+    return cached;
+  };
+  const intersections: Position2[][] = [];
+  for (const [geomA, geomB] of pairs) {
+    const piecesA = getPieces(geomA);
+    const piecesB = getPieces(geomB);
+    for (const pA of piecesA) {
+      for (const pB of piecesB) {
+        if (!aabbOverlap(pA.bounds, pB.bounds)) continue;
+        const inter = cleanConvexPolygon(convexPolygonIntersection(pA.pts, pB.pts));
+        if (inter.length >= 3) intersections.push(inter);
+      }
+    }
+  }
+  return convexPiecesUnionArea(intersections);
+}
+
+export function polygonHasUncoveredOverlap(
+  subject: PolygonGeometry,
+  target: PolygonGeometry,
+  coverings: readonly PolygonGeometry[],
+  minArea = 1e-4,
+): boolean {
+  let remaining: Position2[][] = [];
+  const subjPieces = surfaceToConvexPieces(subject);
+  const targPieces = surfaceToConvexPieces(target);
+  for (const sPiece of subjPieces) {
+    const sBounds = convexBounds(sPiece);
+    for (const tPiece of targPieces) {
+      if (!aabbOverlap(sBounds, convexBounds(tPiece))) continue;
+      const inter = cleanConvexPolygon(convexPolygonIntersection(sPiece, tPiece));
+      if (inter.length >= 3) remaining.push(inter);
+    }
+  }
+  if (remaining.length === 0) return false;
+  for (const cover of coverings) {
+    for (const cPiece of surfaceToConvexPieces(cover)) {
+      const cBounds = convexBounds(cPiece);
+      const next: Position2[][] = [];
+      for (const rem of remaining) {
+        if (!aabbOverlap(convexBounds(rem), cBounds)) {
+          next.push(rem);
+          continue;
+        }
+        next.push(...subtractConvexPolygon(rem, cPiece));
+      }
+      remaining = next;
+      if (remaining.length === 0) return false;
+    }
+  }
+  return remaining.reduce((sum, pts) => sum + Math.abs(signedRingArea(pts)), 0) > minArea;
+}
+
 export function surfaceContains(
   container: SurfaceGeometry,
   candidate: SurfaceGeometry,
@@ -394,7 +803,33 @@ export function surfacePartitionCovers(
   return parentArea > tolerance && Math.abs(partsArea - parentArea) <= tolerance;
 }
 
+function convexFace(polygon: PolygonGeometry): Position2[] | undefined {
+  if (polygon.coordinates.length !== 1) return;
+  const ring = polygon.coordinates[0];
+  if (!ring || ring.length < 4 || ring.length > 5) return;
+  const points = ringWithoutClosure(ring);
+  const n = points.length;
+  if (n !== 3 && n !== 4) return;
+  let orientation = 0;
+  for (let i = 0; i < n; i++) {
+    const a = points[i]!;
+    const b = points[(i + 1) % n]!;
+    const c = points[(i + 2) % n]!;
+    const turn = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if (!Number.isFinite(turn) || Math.abs(turn) <= EPSILON || turn * orientation < 0) return;
+    orientation = turn;
+  }
+  return orientation < 0 ? points.reverse() : points;
+}
+
 export function polygonsHaveAreaOverlap(a: PolygonGeometry, b: PolygonGeometry): boolean {
+  const first = convexFace(a);
+  const second = first && convexFace(b);
+  if (first && second) {
+    const area = convexIntersectionArea(first, second);
+    // Near the cutoff, preserve the rounding of the triangulated calculation.
+    if (Math.abs(area - 1e-4) > 1e-8) return area > 1e-4;
+  }
   return polygonSurfaceIntersectionArea(a, b) > 1e-4;
 }
 
@@ -498,17 +933,24 @@ export function cloneSurfaceGeometry(geometry: SurfaceGeometry): SurfaceGeometry
 }
 
 export function surfaceBounds(geometry: SurfaceGeometry) {
-  const positions = polygonsOf(geometry).flatMap((polygon) => polygon.coordinates.flat());
-  if (positions.length === 0) throw new Error("GEOMETRY_HAS_NO_POSITIONS");
-  return positions.reduce(
-    (bounds, [x, z]) => ({
-      minX: Math.min(bounds.minX, x),
-      minZ: Math.min(bounds.minZ, z),
-      maxX: Math.max(bounds.maxX, x),
-      maxZ: Math.max(bounds.maxZ, z),
-    }),
-    { minX: Infinity, minZ: Infinity, maxX: -Infinity, maxZ: -Infinity },
-  );
+  let minX = Infinity,
+    minZ = Infinity,
+    maxX = -Infinity,
+    maxZ = -Infinity;
+  let empty = true;
+  for (const polygon of polygonsOf(geometry)) {
+    for (const ring of polygon.coordinates) {
+      for (const point of ring) {
+        empty = false;
+        minX = Math.min(minX, point[0]);
+        minZ = Math.min(minZ, point[1]);
+        maxX = Math.max(maxX, point[0]);
+        maxZ = Math.max(maxZ, point[1]);
+      }
+    }
+  }
+  if (empty) throw new Error("GEOMETRY_HAS_NO_POSITIONS");
+  return { minX, minZ, maxX, maxZ };
 }
 
 export function surfaceCentroid(geometry: SurfaceGeometry): Position2 {
@@ -556,4 +998,185 @@ export function surfaceCentroid(geometry: SurfaceGeometry): Position2 {
   }
   if (totalArea <= EPSILON) throw new Error("GEOMETRY_HAS_NO_POSITIVE_AREA");
   return [weightedX / totalArea, weightedZ / totalArea];
+}
+
+export function isAxisAlignedRectangle(geometry: SurfaceGeometry, tolerance = 1e-4): boolean {
+  if (geometry.type !== "Polygon" || geometry.coordinates.length !== 1) return false;
+  const points = ringWithoutClosure(geometry.coordinates[0] ?? []);
+  if (points.length !== 4) return false;
+  const { minX, minZ, maxX, maxZ } = surfaceBounds(geometry);
+  if (maxX - minX <= tolerance || maxZ - minZ <= tolerance) return false;
+  const matched = new Set<string>();
+  for (const [x, z] of points) {
+    const cx = Math.abs(x - minX) <= tolerance ? 0 : Math.abs(x - maxX) <= tolerance ? 1 : -1;
+    const cz = Math.abs(z - minZ) <= tolerance ? 0 : Math.abs(z - maxZ) <= tolerance ? 1 : -1;
+    if (cx < 0 || cz < 0) return false;
+    matched.add(`${cx},${cz}`);
+  }
+  return matched.size === 4;
+}
+
+export function implicitPitchedRoofHeight(geometry: SurfaceGeometry): number {
+  if (!isAxisAlignedRectangle(geometry)) return 0;
+  const bounds = surfaceBounds(geometry);
+  const span = Math.min(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ);
+  return span > 0.6 ? Math.max(1.2, Math.min(4, span * 0.35)) : 0;
+}
+
+export function renderedRoofAllowance(
+  geometry: SurfaceGeometry,
+  roofType: string | undefined,
+  explicitRoofHeight: number | undefined,
+  isEstimatedMassing: boolean,
+  hasRoofColor = false,
+): number {
+  if (roofType === "gabled" || roofType === "hipped" || roofType === "corrugated") {
+    const implicitHeight = implicitPitchedRoofHeight(geometry);
+    if (implicitHeight > 0) {
+      if (explicitRoofHeight !== undefined) {
+        return Number.isFinite(explicitRoofHeight) && explicitRoofHeight > 0
+          ? explicitRoofHeight
+          : 0;
+      }
+      return implicitHeight;
+    }
+    return isEstimatedMassing && roofType === "corrugated" ? 0.18 : 0;
+  }
+  if (isEstimatedMassing) {
+    return roofType === "terrace_tum" ? 2.26 : 0.16;
+  }
+  if (hasRoofColor && (roofType === "flat" || roofType === "terrace_tum")) {
+    return 0.16;
+  }
+  return 0;
+}
+
+export interface PitchedRoofPrism {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  eaveY: number;
+  roofHeight: number;
+  alongX: boolean;
+  inset: number;
+}
+
+export function createPitchedRoofPrism(
+  geometry: SurfaceGeometry,
+  eaveY: number,
+  roofType: string | undefined,
+  explicitRoofHeight: number | undefined,
+): PitchedRoofPrism | undefined {
+  if (roofType !== "gabled" && roofType !== "hipped" && roofType !== "corrugated") {
+    return undefined;
+  }
+  if (!isAxisAlignedRectangle(geometry)) return undefined;
+  const { minX, maxX, minZ, maxZ } = surfaceBounds(geometry);
+  const spanX = maxX - minX;
+  const spanZ = maxZ - minZ;
+  if (spanX <= 0.6 || spanZ <= 0.6) return undefined;
+  const roofHeight =
+    explicitRoofHeight === undefined
+      ? Math.max(1.2, Math.min(4, Math.min(spanX, spanZ) * 0.35))
+      : explicitRoofHeight;
+  if (!Number.isFinite(roofHeight) || roofHeight <= 0) return undefined;
+  const inset = Math.min(0.6, Math.min(spanX, spanZ) * 0.08);
+  return {
+    minX,
+    maxX,
+    minZ,
+    maxZ,
+    eaveY,
+    roofHeight,
+    alongX: spanX >= spanZ,
+    inset,
+  };
+}
+
+export function pitchedRoofSliceAt(prism: PitchedRoofPrism, y: number): PolygonGeometry | null {
+  const t = Math.max(0, (y - prism.eaveY) / prism.roofHeight);
+  if (t >= 1 - 1e-12) return null;
+  const x0 = prism.alongX
+    ? prism.minX + prism.inset * t
+    : prism.minX + (prism.maxX - prism.minX) * 0.5 * t;
+  const x1 = prism.alongX
+    ? prism.maxX - prism.inset * t
+    : prism.maxX - (prism.maxX - prism.minX) * 0.5 * t;
+  const z0 = prism.alongX
+    ? prism.minZ + (prism.maxZ - prism.minZ) * 0.5 * t
+    : prism.minZ + prism.inset * t;
+  const z1 = prism.alongX
+    ? prism.maxZ - (prism.maxZ - prism.minZ) * 0.5 * t
+    : prism.maxZ - prism.inset * t;
+  if (x1 - x0 <= 1e-6 || z1 - z0 <= 1e-6) return null;
+  return {
+    type: "Polygon",
+    coordinates: [
+      [
+        [x0, z0],
+        [x1, z0],
+        [x1, z1],
+        [x0, z1],
+        [x0, z0],
+      ],
+    ],
+  };
+}
+
+export interface VerticalMassingElement {
+  geometry: SurfaceGeometry;
+  baseElevation?: number | undefined;
+  wallHeight?: number | undefined;
+  levels?: number | undefined;
+  roofHeight?: number | undefined;
+  roofType?: string | undefined;
+  roofColor?: string | undefined;
+  attributes?: Record<string, Provenance> | undefined;
+}
+
+export function renderedBuildingElementTopElevation(
+  element: VerticalMassingElement,
+  fallbackBaseY: number,
+  unknownHeightAllowance = Infinity,
+  parentRoofColor?: string,
+  syntheticWorld = false,
+): { baseY: number; topY: number; heightKnown: boolean } {
+  const baseY = Number.isFinite(element.baseElevation) ? element.baseElevation! : fallbackBaseY;
+  const rawWallHeight =
+    Number.isFinite(element.wallHeight) && element.wallHeight! > 0 ? element.wallHeight! : 0;
+  const assessment = assessWallHeight(
+    {
+      wallHeight: rawWallHeight,
+      levels: element.levels,
+      roofHeight: element.roofHeight,
+      baseElevation: element.baseElevation,
+      attributes: element.attributes,
+    },
+    syntheticWorld,
+  );
+  const renderedWallHeight =
+    Number.isFinite(assessment.renderedHeight) && assessment.renderedHeight > 0
+      ? assessment.renderedHeight
+      : 0;
+  const roofAllowance = renderedRoofAllowance(
+    element.geometry,
+    element.roofType,
+    element.roofHeight,
+    false,
+    Boolean(element.roofColor ?? parentRoofColor),
+  );
+  const hasExplicitRenderedRoof =
+    typeof element.roofHeight === "number" &&
+    Number.isFinite(element.roofHeight) &&
+    element.roofHeight > 0 &&
+    roofAllowance > 0;
+  const heightKnown =
+    assessment.status !== "unknown" && (renderedWallHeight > 0 || hasExplicitRenderedRoof);
+  const topY = heightKnown
+    ? baseY + renderedWallHeight + roofAllowance
+    : Number.isFinite(unknownHeightAllowance)
+      ? baseY + unknownHeightAllowance
+      : Infinity;
+  return { baseY, topY, heightKnown };
 }

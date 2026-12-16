@@ -565,7 +565,7 @@ export function PrivateWorldPanel({ enabled, dockExpanded = false }: PrivateWorl
                 {
                   {
                     known: t.localPreview.heightKnown,
-                    inferred: t.localPreview.heightInferred,
+                    inferred: t.localPreview.inferred,
                     synthetic: t.localPreview.heightSynthetic,
                     unknown: t.localPreview.heightUnknown,
                   }[assessWallHeight(b, synthetic).status]
@@ -891,7 +891,7 @@ export function PrivateWorldPanel({ enabled, dockExpanded = false }: PrivateWorl
               <div className="text-[10px] text-muted-foreground">
                 {t.localPreview.legend}: ● {t.localPreview.heightKnown} · △{" "}
                 {t.localPreview.inferred} · □ {t.localPreview.unknown} · ◇{" "}
-                {t.localPreview.heightSynthetic}
+                {t.localPreview.heightSynthetic} · ■ {t.localPreview.estimatedInfill}
               </div>
               <label className="flex min-h-11 items-center justify-between gap-2 text-[10px]">
                 <span>

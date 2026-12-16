@@ -12,6 +12,31 @@ export interface PickableMesh extends THREE.Object3D {
   };
 }
 
+function syncDetachedPickGroup(root: THREE.Object3D): THREE.Object3D | null {
+  const ensurePickGroup = root.userData["ensurePickGroup"];
+  if (typeof ensurePickGroup === "function") {
+    ensurePickGroup();
+  }
+  const pickGroup = root.userData["pickGroup"];
+  if (!(pickGroup instanceof THREE.Object3D)) return null;
+  const mirrorPairs = pickGroup.userData["mirrorPairs"] as
+    ReadonlyArray<readonly [THREE.Object3D, THREE.Object3D]> | undefined;
+  if (mirrorPairs) {
+    for (const [mirror, source] of mirrorPairs) {
+      mirror.visible = source.visible;
+    }
+  }
+  root.updateWorldMatrix(true, false);
+  pickGroup.visible = root.visible;
+  if (pickGroup.matrixAutoUpdate) pickGroup.matrixAutoUpdate = false;
+  if (!pickGroup.matrix.equals(root.matrixWorld)) {
+    pickGroup.matrix.copy(root.matrixWorld);
+    pickGroup.matrixWorldNeedsUpdate = true;
+  }
+  pickGroup.updateMatrixWorld(false);
+  return pickGroup;
+}
+
 export function pickFeature(
   raycaster: THREE.Raycaster,
   pointerNdc: THREE.Vector2,
@@ -22,13 +47,16 @@ export function pickFeature(
   raycaster.layers.enable(0);
   raycaster.layers.enable(FEATURE_PICK_LAYER);
   raycaster.setFromCamera(pointerNdc, camera);
-  const hits = raycaster.intersectObject(root, true);
+  const pickGroup = syncDetachedPickGroup(root);
+  const hits = pickGroup
+    ? raycaster.intersectObjects([root, pickGroup], true)
+    : raycaster.intersectObject(root, true);
   for (const hit of hits) {
     if (hit.object.userData["mergedStatic"]) continue;
     let current: THREE.Object3D | null = hit.object;
     let hidden = false;
     let candidate: FeatureSelection | null = null;
-    while (current && current !== root) {
+    while (current && current !== root && current !== pickGroup) {
       const layerName = current.name.startsWith("layer:") ? current.name.slice(6) : null;
       if (!current.visible || (layerName && hiddenLayers.has(layerName))) {
         hidden = true;
