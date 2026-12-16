@@ -355,6 +355,7 @@ export const en: Dict = {
     { keys: "H / R / Esc", action: "Reset camera, clear selection, or exit POV" },
     { keys: "+ / -", action: "Zoom in or out" },
   ],
+  aboutBuildTitle: "Build information",
   extras: {
     label: "More options",
     sunset1745: "Sunset 17:45",

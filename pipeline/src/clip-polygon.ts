@@ -1042,7 +1042,7 @@ export function subtractConvexBlockers(
   });
 
   // Recheck aggregate area conservation after micro-facet simplification and revert the largest shifts first if tolerance is exceeded.
-  let simplifiedTotalArea = simplifiedComponents.reduce(
+  const simplifiedTotalArea = simplifiedComponents.reduce(
     (sum, poly) => sum + polygonSurfaceArea(poly),
     0,
   );
@@ -1052,20 +1052,33 @@ export function subtractConvexBlockers(
     const diffs = simplifiedComponents
       .map((comp, idx) => {
         const orig = allComponents[idx]!;
-        const delta = polygonSurfaceArea(comp) - polygonSurfaceArea(orig);
-        return { idx, delta, absDelta: Math.abs(delta) };
+        const absDelta = Math.abs(polygonSurfaceArea(comp) - polygonSurfaceArea(orig));
+        return { idx, absDelta };
       })
       .filter((entry) => entry.absDelta > 0)
       .sort((a, b) => b.absDelta - a.absDelta || a.idx - b.idx);
     for (const entry of diffs) {
       simplifiedComponents[entry.idx] = allComponents[entry.idx]!;
-      simplifiedTotalArea -= entry.delta;
+      const currentSimplifiedArea = simplifiedComponents.reduce(
+        (sum, poly) => sum + polygonSurfaceArea(poly),
+        0,
+      );
       if (
-        Math.abs(originalArea - (simplifiedTotalArea + cutArea + droppedTinyArea)) <=
+        Math.abs(originalArea - (currentSimplifiedArea + cutArea + droppedTinyArea)) <=
         areaConservationTol
       ) {
         break;
       }
+    }
+    const finalSimplifiedArea = simplifiedComponents.reduce(
+      (sum, poly) => sum + polygonSurfaceArea(poly),
+      0,
+    );
+    if (
+      Math.abs(originalArea - (finalSimplifiedArea + cutArea + droppedTinyArea)) >
+      areaConservationTol
+    ) {
+      return null;
     }
   }
 

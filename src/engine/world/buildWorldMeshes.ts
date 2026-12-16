@@ -2367,6 +2367,7 @@ export function createUrbanInfillGroup(
     z: number;
     w: number;
     h: number;
+    d: number;
     ox: number;
     oz: number;
     color: string;
@@ -2388,17 +2389,47 @@ export function createUrbanInfillGroup(
 
     const ox = frame.ox;
     const oz = frame.oz;
-    const x = frame.frontCenter[0] - ox * inlayDepth * 0.5;
-    const z = frame.frontCenter[1] - oz * inlayDepth * 0.5;
-    const addBand = (y: number, w: number, h: number, color: string) => {
-      bandInstances.push({ x, y, z, w, h, ox, oz, color });
-    };
+    const frontX = frame.frontCenter[0] - ox * inlayDepth * 0.5;
+    const frontZ = frame.frontCenter[1] - oz * inlayDepth * 0.5;
+    const wrapX = frame.frontCenter[0] - ox * item.depth * 0.5;
+    const wrapZ = frame.frontCenter[1] - oz * item.depth * 0.5;
     const shutterHeight = Math.min(2.3, item.heightMetres * 0.28);
-    addBand(shutterHeight * 0.5 + 0.04, item.width * 0.72, shutterHeight, item.shutterColor);
+    bandInstances.push({
+      x: frontX,
+      y: shutterHeight * 0.5 + 0.04,
+      z: frontZ,
+      w: item.width * 0.72,
+      h: shutterHeight,
+      d: inlayDepth,
+      ox,
+      oz,
+      color: item.shutterColor,
+    });
+    // Wrap floor-slab and parapet coping bands flush around all four faces (0 extra draws/tris, stays strictly inside shell envelope).
     for (let floor = 1; floor < item.floors; floor += 1) {
-      addBand((floor * item.heightMetres) / item.floors, item.width * 0.96, 0.18, item.bandColor);
+      bandInstances.push({
+        x: wrapX,
+        y: (floor * item.heightMetres) / item.floors,
+        z: wrapZ,
+        w: item.width,
+        h: 0.18,
+        d: item.depth,
+        ox,
+        oz,
+        color: item.bandColor,
+      });
     }
-    addBand(item.heightMetres - 0.12, item.width * 0.98, 0.2, item.bandColor);
+    bandInstances.push({
+      x: wrapX,
+      y: item.heightMetres - 0.12,
+      z: wrapZ,
+      w: item.width,
+      h: 0.2,
+      d: item.depth,
+      ox,
+      oz,
+      color: item.bandColor,
+    });
   }
 
   shellsMesh.instanceMatrix.needsUpdate = true;
@@ -2432,7 +2463,7 @@ export function createUrbanInfillGroup(
       const band = bandInstances[index]!;
       vecX.set(band.oz * band.w, 0, -band.ox * band.w);
       vecY.set(0, band.h, 0);
-      vecZ.set(band.ox * inlayDepth, 0, band.oz * inlayDepth);
+      vecZ.set(band.ox * band.d, 0, band.oz * band.d);
       matrix.makeBasis(vecX, vecY, vecZ);
       matrix.setPosition(band.x, band.y, band.z);
       bandsMesh.setMatrixAt(index, matrix);

@@ -1,9 +1,10 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
-import type {
-  PlannedProp,
-  PlannedTree,
-  SurroundingsPlan,
+import {
+  hash01,
+  type PlannedProp,
+  type PlannedTree,
+  type SurroundingsPlan,
 } from "@/world/enrichment/planSurroundings";
 
 /**
@@ -68,37 +69,55 @@ function treeParts(tree: PlannedTree, trunk: Part[], broad: Part[], round: Part[
   const [x, z] = tree.position;
   const h = tree.height;
   const w = h * 0.3 + 0.5;
-  const yaw = (tree.localId.length * 0.37) % (Math.PI * 2);
+  // Full-ID deterministic yaw (0..2pi) and subtle organic crown scale variation (trunk axis stays exact at x, z).
+  const yaw = hash01(`tree-yaw|${tree.localId}`) * Math.PI * 2;
+  const sx = 0.88 + hash01(`tree-sx|${tree.localId}`) * 0.24;
+  const sy = 0.96 + hash01(`tree-sy|${tree.localId}`) * 0.16;
+  const sz = 0.88 + hash01(`tree-sz|${tree.localId}`) * 0.24;
   const palmCrownCenter = h * 0.86;
   const trunkHeight = tree.archetype === "palm" ? palmCrownCenter : h * 0.5;
   trunk.push({ matrix: compose(x, trunkHeight / 2, z, 0.32, trunkHeight, 0.32), color: 0x5e4632 });
   const green = pick(GREENS, tree.localId);
   switch (tree.archetype) {
     case "broadleaf":
-      broad.push({ matrix: compose(x, h * 0.68, z, w, w * 0.55, w, yaw), color: green });
+      broad.push({
+        matrix: compose(x, h * 0.68, z, w * sx, w * 0.55 * sy, w * sz, yaw),
+        color: green,
+      });
       break;
     case "round":
-      round.push({ matrix: compose(x, h * 0.7, z, w * 0.9, w * 0.8, w * 0.9, yaw), color: green });
+      round.push({
+        matrix: compose(x, h * 0.7, z, w * 0.9 * sx, w * 0.8 * sy, w * 0.9 * sz, yaw),
+        color: green,
+      });
       break;
     case "flowering":
       round.push({
-        matrix: compose(x, h * 0.66, z, w * 0.95, w * 0.6, w * 0.95, yaw),
+        matrix: compose(x, h * 0.66, z, w * 0.95 * sx, w * 0.6 * sy, w * 0.95 * sz, yaw),
         color: green,
       });
       round.push({
-        matrix: compose(x, h * 0.84, z, w * 0.7, w * 0.4, w * 0.7, yaw + 0.6),
+        matrix: compose(
+          x,
+          h * 0.84,
+          z,
+          w * 0.7 * sx,
+          w * 0.4 * sy,
+          w * 0.7 * sz,
+          yaw + 0.8 + hash01(`tree-byaw|${tree.localId}`) * 1.4,
+        ),
         color: pick(BLOSSOMS, `${tree.localId}|b`),
       });
       break;
     case "palm":
       cone.push({
-        matrix: compose(x, palmCrownCenter, z, w * 0.9, w * 0.35, w * 0.9, yaw),
+        matrix: compose(x, palmCrownCenter, z, w * 0.9 * sx, w * 0.35 * sy, w * 0.9 * sz, yaw),
         color: green,
       });
       break;
     case "conifer":
       cone.push({
-        matrix: compose(x, h * 0.66, z, w * 0.75, h * 0.6, w * 0.75, yaw),
+        matrix: compose(x, h * 0.66, z, w * 0.75 * sx, h * 0.6 * sy, w * 0.75 * sz, yaw),
         color: 0x2f6341,
       });
       break;

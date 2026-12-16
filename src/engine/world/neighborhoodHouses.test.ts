@@ -8,14 +8,17 @@ import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing } from "@/world/enrichment/planMassing";
 import { planMassingFacades } from "@/world/enrichment/planMassingFacades";
 import { planUrbanInfill } from "@/world/enrichment/planUrbanInfill";
+import { planSurroundings } from "@/world/enrichment/planSurroundings";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import { SYNTHETIC_NEIGHBORHOOD } from "@/world/fixtures/syntheticNeighborhood";
 import type { Building, PolygonGeometry, WorldData } from "@/world/schema";
 import { buildWorldMeshes } from "./buildWorldMeshes";
-import { HouseGeometry, rotatedRectFitsPolygon } from "./houseGeometry";
+import { HouseGeometry, paintExtrudedShellColors, rotatedRectFitsPolygon } from "./houseGeometry";
 import { createHouseMaterialSet } from "./houseMaterials";
 import { addHouseRoof } from "./houseRoofs";
 import { buildNeighborhoodHouses } from "./neighborhoodHouses";
+import { createWorldNightWindows } from "./nightIllumination";
+import { createSurroundingsMeshes } from "./surroundingsMeshes";
 
 function sharedMaterials() {
   const map = new Map<string, THREE.MeshStandardMaterial>();
@@ -236,7 +239,11 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
           provenance: { source: "osm", quality: "unknown" },
         },
       ],
-      buildings: [makeRect("house-a", 0, 5, 0, 10), makeRect("house-b", 5.04, 10.04, 0, 10)],
+      buildings: [
+        makeRect("house-a", 0, 5, 0, 10),
+        makeRect("house-b", 5.04, 10.04, 0, 10),
+        makeRect("house-c-partial", -4.04, -0.04, 0, 3.6),
+      ],
       lots: [],
     };
     const massingPlan = {
@@ -247,7 +254,12 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
         sourceBuildingId: b.localId,
         origin: "estimated_procedural" as const,
         footprint: b.geometry,
-        position: [b.localId === "house-a" ? 2.5 : 7.54, 5] as [number, number],
+        position:
+          b.localId === "house-a"
+            ? ([2.5, 5] as [number, number])
+            : b.localId === "house-b"
+              ? ([7.54, 5] as [number, number])
+              : ([-2.04, 1.8] as [number, number]),
         levels: 3,
         wallHeight: 9.9,
         roofType: "flat" as const,
@@ -263,6 +275,8 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       const pos = trimMesh.geometry.getAttribute("position");
       const norm = trimMesh.geometry.getAttribute("normal");
       let sharedPartyWallQuads = 0;
+      let partialNeighborPenetrations = 0;
+      let exposedPartialSideQuads = 0;
       let roadEncroachments = 0;
       for (let i = 0; i < pos.count; i += 3) {
         const cx = (pos.getX(i) + pos.getX(i + 1) + pos.getX(i + 2)) / 3;
@@ -274,12 +288,19 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
         if (Math.abs(ny) < 0.2 && Math.abs(nx) > 0.7 && cy < 9.85 && cx > 4.98 && cx < 5.06) {
           sharedPartyWallQuads += 1;
         }
+        // Partially adjoining gap is x in [-0.06, 0.02], z in [0, 3.6]; exposed half is z in (3.6, 10).
+        if (Math.abs(ny) < 0.2 && nx < -0.7 && cy < 9.85 && cx > -0.08 && cx < 0.02) {
+          if (cz < 3.6) partialNeighborPenetrations += 1;
+          else if (cz > 3.7 && cz < 10.0) exposedPartialSideQuads += 1;
+        }
         // Carriageway edge is at z = -0.4; clearance requires z >= -0.05 (road halfWidth + 0.35 m).
         if (cy < 9.85 && cz < -0.06) {
           roadEncroachments += 1;
         }
       }
       expect(sharedPartyWallQuads).toBe(0);
+      expect(partialNeighborPenetrations).toBe(0);
+      expect(exposedPartialSideQuads).toBeGreaterThan(0);
       expect(roadEncroachments).toBe(0);
       result.group.updateMatrixWorld(true);
       const roofRay = new THREE.Raycaster(
@@ -842,6 +863,10 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
             }
           }
         }
+        // Strict 0 mm footprint containment: every perimeter gable closure vertex lies on/inside the footprint.
+        for (const v of [a, b, c]) {
+          expect(pointInPolygon([v.x, v.z], tc.footprint, 1e-4)).toBe(true);
+        }
         expect(triMaxY).toBeLessThanOrEqual(wallHeight + 0.176);
       }
       trimGeo!.dispose();
@@ -852,6 +877,102 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
         // Perimeter gable closure reaches the exact clipped ridge crown (+0.175 m), leaving 0 gap.
         expect(crownBoundaryPts[ci]![1] - crownMaxClosureY[ci]!).toBeLessThanOrEqual(1e-3);
       }
+    }
+  });
+
+  it("grounds wall bases with AO vertex darkening, illuminates core night crossings, and diversifies tree yaw", () => {
+    // 1. Wall-base AO darkening via paintExtrudedShellColors (zero extra draws/tris).
+    const wallBox = new THREE.BoxGeometry(4, 10, 4);
+    wallBox.translate(0, 5, 0);
+    paintExtrudedShellColors(wallBox, "#dfd3be", 10);
+    const posAttr = wallBox.getAttribute("position");
+    const normAttr = wallBox.getAttribute("normal");
+    const colAttr = wallBox.getAttribute("color");
+    let bottomSum = 0,
+      bottomCount = 0,
+      topWallSum = 0,
+      topWallCount = 0;
+    for (let i = 0; i < posAttr.count; i += 1) {
+      if (Math.abs(normAttr.getY(i)) > 0.5) continue;
+      const lum = (colAttr.getX(i) + colAttr.getY(i) + colAttr.getZ(i)) / 3;
+      if (posAttr.getY(i) < 1) {
+        bottomSum += lum;
+        bottomCount += 1;
+      } else if (posAttr.getY(i) > 9) {
+        topWallSum += lum;
+        topWallCount += 1;
+      }
+    }
+    expect(bottomCount).toBeGreaterThan(0);
+    expect(topWallCount).toBeGreaterThan(0);
+    const bottomMean = bottomSum / bottomCount;
+    const topMean = topWallSum / topWallCount;
+    // Bottom vertices carry ~12-14% perceived (sRGB) / ~18-24% linear darkening vs upper plaster.
+    expect(bottomMean / topMean).toBeGreaterThan(0.7);
+    expect(bottomMean / topMean).toBeLessThan(0.88);
+    wallBox.dispose();
+
+    // 2. Night-only street glow pools illuminate the central 30 m intersection with fog disabled, <= 1.8k tris, and 0 PointLights.
+    const disposables: Array<{ dispose: () => void }> = [];
+    const { massingPlan } = canonicalPlans();
+    const nightLayer = createWorldNightWindows(HOME_NEIGHBORHOOD, massingPlan, disposables);
+    try {
+      expect(nightLayer.group.visible).toBe(false);
+      const glowMesh = nightLayer.group.getObjectByName("night-street-glow-pools") as THREE.Mesh;
+      expect(glowMesh).toBeInstanceOf(THREE.Mesh);
+      const glowMat = glowMesh.material as THREE.MeshBasicMaterial;
+      expect(glowMat.blending).toBe(THREE.AdditiveBlending);
+      expect(glowMat.depthWrite).toBe(false);
+      expect(glowMat.fog).toBe(false);
+      expect(glowMat.polygonOffset).toBe(true);
+      expect(glowMat.map).toBeNull();
+      const glowTris = glowMesh.geometry.index!.count / 3;
+      expect(glowTris).toBeGreaterThan(0);
+      expect(glowTris).toBeLessThanOrEqual(1800);
+      const glowPos = glowMesh.geometry.getAttribute("position");
+      const poolCount = glowTris / 48;
+      let poolsWithin30m = 0;
+      for (let p = 0; p < poolCount; p += 1) {
+        const x = glowPos.getX(p * 33);
+        const z = glowPos.getZ(p * 33);
+        if (x * x + z * z <= 30 * 30) poolsWithin30m += 1;
+      }
+      expect(poolsWithin30m).toBeGreaterThanOrEqual(4);
+      const hits: THREE.Intersection[] = [];
+      glowMesh.raycast(new THREE.Raycaster(), hits);
+      expect(hits).toHaveLength(0);
+      nightLayer.setNight(true);
+      expect(nightLayer.group.visible).toBe(true);
+      nightLayer.setNight(false);
+      expect(nightLayer.group.visible).toBe(false);
+    } finally {
+      disposables.forEach((d) => d.dispose());
+    }
+
+    // 3. Full-ID tree yaw variation removes the 5-angle length-only repetition on canonical mid trees.
+    const surroundingsPlan = planSurroundings(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!, "mid");
+    const surroundingsMeshes = createSurroundingsMeshes(surroundingsPlan);
+    try {
+      const distinctYaws = new Set<string>();
+      const m4 = new THREE.Matrix4();
+      const pos = new THREE.Vector3();
+      const quat = new THREE.Quaternion();
+      const scale = new THREE.Vector3();
+      const euler = new THREE.Euler();
+      for (const child of surroundingsMeshes.trees.children) {
+        if (!(child instanceof THREE.InstancedMesh) || child.name === "surroundings-tree-trunk") {
+          continue;
+        }
+        for (let i = 0; i < child.count; i += 1) {
+          child.getMatrixAt(i, m4);
+          m4.decompose(pos, quat, scale);
+          euler.setFromQuaternion(quat, "YXZ");
+          distinctYaws.add(euler.y.toFixed(3));
+        }
+      }
+      expect(distinctYaws.size).toBeGreaterThanOrEqual(100);
+    } finally {
+      surroundingsMeshes.dispose();
     }
   });
 

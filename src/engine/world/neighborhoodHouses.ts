@@ -559,6 +559,50 @@ function computeNeighborhoodLayout(
     return blockedStations / stations.length;
   };
 
+  /** Split a wall into verified unblocked sub-spans so decorative strips never penetrate partial neighbors. */
+  const findExposedWallSpans = (
+    ownerId: string,
+    wall: WallSegment,
+    checkY: number,
+    minSpanLen: number,
+  ): Array<[number, number]> => {
+    const segCount = Math.max(4, Math.min(16, Math.ceil(wall.length / 1.15)));
+    const segLen = wall.length / segCount;
+    const clearSeg: boolean[] = new Array(segCount);
+    for (let i = 0; i < segCount; i += 1) {
+      let blocked = false;
+      for (const localT of [0.15, 0.5, 0.85] as const) {
+        const along = (i + localT) * segLen;
+        const sx = wall.ax + wall.ex * along;
+        const sz = wall.az + wall.ez * along;
+        if (
+          isPointBlocked(ownerId, sx + wall.nx * 0.25, sz + wall.nz * 0.25, checkY, true) ||
+          isPointBlocked(ownerId, sx + wall.nx * 0.75, sz + wall.nz * 0.75, checkY, true)
+        ) {
+          blocked = true;
+          break;
+        }
+      }
+      clearSeg[i] = !blocked;
+    }
+    const spans: Array<[number, number]> = [];
+    let runStart = -1;
+    for (let i = 0; i <= segCount; i += 1) {
+      const open = i < segCount && clearSeg[i]!;
+      if (open && runStart < 0) {
+        runStart = i;
+      } else if (!open && runStart >= 0) {
+        const startInset = runStart === 0 ? 0.08 : 0.14;
+        const endInset = i === segCount ? 0.08 : 0.14;
+        const a = runStart * segLen + startInset;
+        const b = i * segLen - endInset;
+        if (b - a >= minSpanLen) spans.push([a, b]);
+        runStart = -1;
+      }
+    }
+    return spans;
+  };
+
   const bayHasClearance = (
     ownerId: string,
     wall: WallSegment,
@@ -1481,42 +1525,139 @@ function computeNeighborhoodLayout(
       }
 
       if (role === "side") {
-        // Strict side-wall (tường hông) discipline: 75-85% blind waterproof plaster!
-        // Add subtle horizontal floor-slab drip ledges on core walls + occasional stairwell vents & core AC condensers.
-        if (
-          target.isCore &&
-          floors >= 2 &&
-          wall.length >= 3.2 &&
-          hash01(`${target.id}|side-band|${wIdx}`) < 0.65
-        ) {
-          for (let f = 1; f < floors; f += 1) {
-            const bandY = target.baseElevation + f * floorH - 0.05;
-            if (wallBlockedFraction(target.sourceId, wall, bandY) >= 0.55) continue;
-            builders.trim.addWallBox(
+        const isTallExposedSlab =
+          !target.isFarPeriphery &&
+          floors >= 3 &&
+          wall.length >= 6.0 &&
+          wallBlockedFraction(target.sourceId, wall, target.baseElevation + floorH * 1.5) < 0.5;
+
+        // Ground-contact concrete skirting strictly clamped to verified exposed spans (never penetrates partial neighbors).
+        if (!target.isFarPeriphery && wall.length >= 3.2) {
+          for (const [spanA, spanB] of findExposedWallSpans(
+            target.sourceId,
+            wall,
+            target.baseElevation + 0.22,
+            2.2,
+          )) {
+            builders.trim.addWallPanel(
               wall,
-              wall.length * 0.5,
-              bandY,
-              wall.length - 0.16,
-              0.09,
-              0,
-              0.045,
-              { front: "paint", top: "paint", bottom: "paint", left: "paint", right: "paint" },
-              trimTint,
+              (spanA + spanB) * 0.5,
+              target.baseElevation,
+              spanB - spanA,
+              0.42,
+              0.012,
+              "paint",
+              "#8c877d",
             );
           }
         }
 
-        // Occasional compact stairwell breeze-block / high vent on near/midground exposed side walls (skip tiny vents beyond 60 m).
+        // Floor-slab drip ledges strictly split to verified exposed spans; guaranteed on tall exposed non-party slabs.
         if (
-          !target.isDistant &&
+          !target.isFarPeriphery &&
+          floors >= 2 &&
+          wall.length >= 3.2 &&
+          (isTallExposedSlab ||
+            hash01(`${target.id}|side-band|${wIdx}`) < (target.isCore ? 0.65 : 0.78))
+        ) {
+          for (let f = 1; f < floors; f += 1) {
+            const bandY = target.baseElevation + f * floorH - 0.05;
+            for (const [spanA, spanB] of findExposedWallSpans(target.sourceId, wall, bandY, 2.0)) {
+              const spanCenter = (spanA + spanB) * 0.5;
+              const spanW = spanB - spanA;
+              if (target.isCore) {
+                builders.trim.addWallBox(
+                  wall,
+                  spanCenter,
+                  bandY,
+                  spanW,
+                  0.09,
+                  0,
+                  0.045,
+                  { front: "paint", top: "paint", bottom: "paint", left: "paint", right: "paint" },
+                  trimTint,
+                );
+              } else {
+                builders.trim.addWallPanel(
+                  wall,
+                  spanCenter,
+                  bandY,
+                  spanW,
+                  0.11,
+                  0.014,
+                  "paint",
+                  trimTint,
+                );
+              }
+            }
+          }
+        }
+
+        // Subtle vertical concrete column / weathered plaster joint inside the widest exposed span on long side slabs.
+        if (
+          !target.isFarPeriphery &&
+          floors >= 2 &&
+          wall.length >= 7.5 &&
+          (isTallExposedSlab ||
+            (meta.blocked < 0.35 && hash01(`${target.id}|side-seam|${wIdx}`) < 0.52))
+        ) {
+          const upperSpans = findExposedWallSpans(
+            target.sourceId,
+            wall,
+            target.baseElevation + floorH,
+            2.6,
+          );
+          const widest = upperSpans.sort((a, b) => b[1] - b[0] - (a[1] - a[0]))[0];
+          if (widest) {
+            const seamAlong =
+              widest[0] +
+              (widest[1] - widest[0]) * (0.42 + hash01(`${target.id}|ss-pos|${wIdx}`) * 0.16);
+            if (
+              bayHasFlushClearance(
+                target.sourceId,
+                wall,
+                seamAlong,
+                0.2,
+                target.baseElevation + 0.5,
+              ) &&
+              bayHasFlushClearance(
+                target.sourceId,
+                wall,
+                seamAlong,
+                0.2,
+                target.baseElevation + floorH,
+              )
+            ) {
+              builders.trim.addWallPanel(
+                wall,
+                seamAlong,
+                target.baseElevation + 0.42,
+                0.22,
+                Math.max(1.2, target.wallHeight - 0.6),
+                0.011,
+                "paint",
+                trimTint,
+              );
+            }
+          }
+        }
+
+        // Compact stairwell breeze-block / high vents on exposed side walls out to 115 m (never on party walls).
+        if (
+          !target.isFarPeriphery &&
           floors >= 2 &&
           wall.length >= 4.0 &&
-          hash01(`${target.id}|side-vent|${wIdx}`) < 0.22
+          (isTallExposedSlab ||
+            hash01(`${target.id}|side-vent|${wIdx}`) < (target.isDistant ? 0.45 : 0.28))
         ) {
-          const ventAlong = wall.length * (0.32 + hash01(`${target.id}|sv-pos|${wIdx}`) * 0.36);
-          const isLouver = hash01(`${target.id}|sv-kind|${wIdx}`) < 0.65;
+          const isLouver = hash01(`${target.id}|sv-kind|${wIdx}`) < 0.72;
+          const relPos = 0.32 + hash01(`${target.id}|sv-pos|${wIdx}`) * 0.36;
           for (let f = 1; f < floors; f += 1) {
             const fy = target.baseElevation + f * floorH + 1.15;
+            const spans = findExposedWallSpans(target.sourceId, wall, fy, 1.4);
+            const widest = spans.sort((a, b) => b[1] - b[0] - (a[1] - a[0]))[0];
+            if (!widest) continue;
+            const ventAlong = widest[0] + (widest[1] - widest[0]) * relPos;
             const clear = target.isCore
               ? bayHasClearance(target.sourceId, wall, ventAlong, 0.42, fy, 0.35, false)
               : bayHasFlushClearance(target.sourceId, wall, ventAlong, 0.42, fy);
@@ -1548,11 +1689,59 @@ function computeNeighborhoodLayout(
         continue;
       }
 
-      // Rear or courtyard exposed walls: restrained sparse upper openings within 60 m (distant rear alleys are occluded).
+      // Rear or courtyard exposed walls: span-clamped plinth + slab lines + restrained upper openings within 115 m.
       if (role === "rear" || role === "courtyard") {
-        if (target.isDistant) continue;
+        if (target.isFarPeriphery) continue;
+        const isTallExposedRear =
+          role === "rear" &&
+          floors >= 3 &&
+          wall.length >= 6.0 &&
+          wallBlockedFraction(target.sourceId, wall, target.baseElevation + floorH * 1.5) < 0.5;
+        if (role === "rear" && wall.length >= 3.2) {
+          for (const [spanA, spanB] of findExposedWallSpans(
+            target.sourceId,
+            wall,
+            target.baseElevation + 0.22,
+            2.2,
+          )) {
+            builders.trim.addWallPanel(
+              wall,
+              (spanA + spanB) * 0.5,
+              target.baseElevation,
+              spanB - spanA,
+              0.42,
+              0.012,
+              "paint",
+              "#8c877d",
+            );
+          }
+        }
+        if (
+          role === "rear" &&
+          floors >= 2 &&
+          wall.length >= 3.6 &&
+          (isTallExposedRear || hash01(`${target.id}|rear-band|${wIdx}`) < 0.68)
+        ) {
+          for (let f = 1; f < floors; f += 1) {
+            const bandY = target.baseElevation + f * floorH - 0.05;
+            for (const [spanA, spanB] of findExposedWallSpans(target.sourceId, wall, bandY, 2.0)) {
+              builders.trim.addWallPanel(
+                wall,
+                (spanA + spanB) * 0.5,
+                bandY,
+                spanB - spanA,
+                0.11,
+                0.014,
+                "paint",
+                trimTint,
+              );
+            }
+          }
+        }
         const allowOpenings =
-          role === "courtyard" || hash01(`${target.id}|rear-win|${wIdx}`) < 0.38;
+          role === "courtyard" ||
+          isTallExposedRear ||
+          hash01(`${target.id}|rear-win|${wIdx}`) < (target.isDistant ? 0.34 : 0.38);
         if (!allowOpenings || wall.length < 2.6) continue;
         const maxCols = role === "courtyard" ? 2 : 1;
         const cols = Math.max(1, Math.min(maxCols, Math.floor((wall.length - 1.0) / 3.0)));
@@ -1564,6 +1753,19 @@ function computeNeighborhoodLayout(
               ? bayHasClearance(target.sourceId, wall, along, 0.55, fy, 0.35, false)
               : bayHasFlushClearance(target.sourceId, wall, along, 0.55, fy);
             if (!clear) continue;
+            if (target.isDistant) {
+              builders.trim.addWallPanel(
+                wall,
+                along,
+                fy,
+                0.78,
+                1.0,
+                0.018,
+                hash01(`${target.id}|rv|${wIdx}:${f}`) < 0.55 ? "louvers" : "casement",
+                "#ffffff",
+              );
+              continue;
+            }
             addWindowWithRelief(
               target,
               wall,

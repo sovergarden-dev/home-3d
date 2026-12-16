@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tanstack/react-router", () => ({
+  createFileRoute: () => (options: Record<string, unknown>) => ({ options }),
   Link: ({
     to,
     children,
@@ -42,6 +43,8 @@ import {
 import { centerMarkerLabels } from "@/components/overlay/centerMarkerLabels";
 import { TopActions } from "@/components/overlay/TopActions";
 import { TopInfo } from "@/components/overlay/TopInfo";
+import { PUBLIC_BUILD_VERSION } from "@/config/buildInfo";
+import { About } from "@/routes/gioi-thieu";
 import { en as enDict } from "@/i18n/en";
 import { vi as viDict } from "@/i18n/vi";
 import { useAppStore } from "@/state/appStore";
@@ -109,7 +112,9 @@ describe("fixed home experience", () => {
       </>,
     );
     expect(screen.getByText("Nhà của tôi")).toBeInTheDocument();
-    expect(screen.getByTestId("build-info")).not.toHaveTextContent(/SHA|không xác định/);
+    const buildInfo = screen.getByTestId("build-info");
+    expect(buildInfo).not.toHaveTextContent(/SHA|không xác định/);
+    expect(buildInfo).toHaveAttribute("title", PUBLIC_BUILD_VERSION);
     expect(screen.getByRole("link", { name: /OpenStreetMap contributors/ })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /OpenStreetMap contributors/ })).toHaveAttribute(
       "href",
@@ -122,6 +127,54 @@ describe("fixed home experience", () => {
     for (const label of ["Afternoon", "Evening", "Sunny", "Rain"]) {
       expect(screen.getByRole("radio", { name: label })).toBeInTheDocument();
     }
+  });
+
+  it("renders a compact 7-char SHA in TopInfo with full 40-char SHA in title, sr-only, and About", async () => {
+    const sampleSha = "8f4badc0de2e217fa98e92af9a21bcdefabf5d26";
+    vi.resetModules();
+    vi.doMock("@/config/buildInfo", () => ({
+      PUBLIC_BUILD_VERSION: "v0.1.0",
+      BUILD_SHA: sampleSha,
+    }));
+    try {
+      const [{ TopInfo: ShaTopInfo }, { About: ShaAbout }, { useAppStore: shaStore }] =
+        await Promise.all([
+          import("@/components/overlay/TopInfo"),
+          import("@/routes/gioi-thieu"),
+          import("@/state/appStore"),
+        ]);
+      const view = render(
+        <>
+          <ShaTopInfo />
+          <ShaAbout />
+        </>,
+      );
+      const buildInfo = screen.getByTestId("build-info");
+      expect(buildInfo).toHaveAttribute("title", `v0.1.0 · SHA ${sampleSha}`);
+      expect(buildInfo).toHaveAttribute("data-build-sha", sampleSha);
+      expect(buildInfo.querySelector("[aria-hidden='true']")?.textContent).toBe("v0.1.0 · 8f4badc");
+      expect(buildInfo.querySelector(".sr-only")?.textContent).toBe(`v0.1.0 · SHA ${sampleSha}`);
+      expect(buildInfo.textContent).toMatch(/\b[a-f0-9]{40}\b/);
+      expect(screen.getByRole("link", { name: /OpenStreetMap contributors/ })).toBeInTheDocument();
+
+      expect(screen.getByRole("heading", { name: viDict.aboutBuildTitle })).toBeInTheDocument();
+      expect(screen.getByTestId("about-build-info")).toHaveTextContent(`v0.1.0 · SHA ${sampleSha}`);
+      act(() => shaStore.getState().setLanguage("en"));
+      expect(screen.getByRole("heading", { name: enDict.aboutBuildTitle })).toBeInTheDocument();
+      view.unmount();
+    } finally {
+      vi.doUnmock("@/config/buildInfo");
+      vi.resetModules();
+    }
+  });
+
+  it("renders localized build information section on the About route without unknown SHA", () => {
+    render(<About />);
+    expect(screen.getByRole("heading", { name: viDict.aboutBuildTitle })).toBeInTheDocument();
+    expect(screen.getByTestId("about-build-info")).toHaveTextContent(PUBLIC_BUILD_VERSION);
+    expect(screen.getByTestId("about-build-info")).not.toHaveTextContent(/SHA|không xác định/);
+    act(() => useAppStore.getState().setLanguage("en"));
+    expect(screen.getByRole("heading", { name: enDict.aboutBuildTitle })).toBeInTheDocument();
   });
 
   it("automatically advances the simulation clock at one real minute per elapsed minute", async () => {

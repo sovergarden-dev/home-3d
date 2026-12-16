@@ -288,15 +288,30 @@ export function paintExtrudedShellColors(
   const base = new THREE.Color(hexColor);
   const safeHeight = Math.max(wallHeight, 0.5);
   for (let i = 0; i < count; i += 1) {
+    const x = pos.getX(i);
     const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const nx = norm ? norm.getX(i) : 0;
     const ny = norm ? norm.getY(i) : 0;
+    const nz = norm ? norm.getZ(i) : 0;
     const t = Math.max(0, Math.min(1, y / safeHeight));
-    // Subtle ground-plinth ambient darkening and gentle top-edge weathering without extra passes.
-    const shade =
-      ny > 0.7 ? 0.94 : t < 0.14 ? 0.89 + (t / 0.14) * 0.11 : 1.0 - Math.max(0, t - 0.88) * 0.25;
+    // Deterministic weathered plaster variation across exposed faces (~±3.5%) without extra textures/draws.
+    const faceTone = 0.97 + (Math.sin(x * 0.37 + z * 0.29 + nx * 1.9 + nz * 2.3) + 1) * 0.5 * 0.06;
+    if (ny > 0.7) {
+      const capShade = 0.92 * faceTone;
+      colors[i * 3] = base.r * capShade;
+      colors[i * 3 + 1] = base.g * capShade;
+      colors[i * 3 + 2] = base.b * capShade;
+      continue;
+    }
+    // Linear-space ground-plinth AO & street-splash darkening (~12-14% perceived darker near base) + gentle roofline weathering.
+    const baseDarken = t < 0.18 ? 0.76 + (t / 0.18) * 0.24 : 1.0;
+    const topWeather = t > 0.86 ? 1.0 - ((t - 0.86) / 0.14) * 0.06 : 1.0;
+    const shade = baseDarken * topWeather * faceTone;
+    const dampTint = t < 0.18 ? 1 - (1 - t / 0.18) * 0.035 : 1.0;
     colors[i * 3] = base.r * shade;
-    colors[i * 3 + 1] = base.g * shade;
-    colors[i * 3 + 2] = base.b * shade;
+    colors[i * 3 + 1] = base.g * shade * (0.99 + 0.01 * dampTint);
+    colors[i * 3 + 2] = base.b * shade * dampTint;
   }
   geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
 }

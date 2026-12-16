@@ -288,6 +288,9 @@ export function createWorldNightWindows(
     disposables.push(geo, mat, mesh);
   }
 
+  const streetGlowMesh = createCoreNightStreetGlowMesh(world, disposables);
+  if (streetGlowMesh) group.add(streetGlowMesh);
+
   return {
     group,
     setNight(active: boolean) {
@@ -297,6 +300,313 @@ export function createWorldNightWindows(
       if (windows) windows.count = visible ? count : fixedCount;
     },
   };
+}
+
+interface StreetGlowPool {
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  color: string;
+  intensity: number;
+}
+
+const CORE_STREET_GLOW_RADIUS_SQ = 90 * 90;
+const SIDEWALK_SPILL_RADIUS_SQ = 70 * 70;
+const MAX_CORE_STREET_POOLS = 36;
+const POOL_RADIAL_SEGMENTS = 16;
+
+function isArterialRoadClass(roadClass: string | undefined): boolean {
+  return roadClass === "primary" || roadClass === "secondary" || roadClass === "tertiary";
+}
+
+/** Texture-free vertex-colored additive radial glow mesh (night-only, <= 1.8k tris, 1 draw, 0 PointLights). */
+function createCoreNightStreetGlowMesh(
+  world: WorldData,
+  disposables: Disposable[],
+): THREE.Mesh | null {
+  const pools: StreetGlowPool[] = [];
+  const nearExisting = (x: number, z: number, minDistSq: number) => {
+    for (let i = 0; i < pools.length; i += 1) {
+      const p = pools[i]!;
+      const dx = p.x - x;
+      const dz = p.z - z;
+      if (dx * dx + dz * dz < minDistSq) return true;
+    }
+    return false;
+  };
+
+  // 1. Collect surface road junction nodes & arterial carriageway lamp pools within 90 m.
+  const nodeDegree = new Map<
+    string,
+    { x: number; z: number; baseY: number; count: number; maxHalfW: number }
+  >();
+  const arterialSegments: Array<{
+    ax: number;
+    az: number;
+    bx: number;
+    bz: number;
+    len: number;
+    baseY: number;
+    halfW: number;
+  }> = [];
+
+  for (const road of world.roads) {
+    if (road.elevationLayer !== 0 || road.structure === "bridge" || road.structure === "tunnel") {
+      continue;
+    }
+    const pts = road.polylineENU;
+    if (pts.length < 2) continue;
+    const baseY = road.baseElevation ?? 0;
+    const halfW = (road.carriagewayWidth ?? 7) * 0.5;
+    const arterial = isArterialRoadClass(road.roadClass);
+
+    for (let i = 0; i < pts.length; i += 1) {
+      const [px, pz] = pts[i]!;
+      if (px * px + pz * pz <= CORE_STREET_GLOW_RADIUS_SQ) {
+        const key = `${Math.round(px * 0.5)},${Math.round(pz * 0.5)}`;
+        const entry = nodeDegree.get(key);
+        const degInc = i > 0 && i < pts.length - 1 ? 2 : 1;
+        if (entry) {
+          entry.count += degInc;
+          if (halfW > entry.maxHalfW) entry.maxHalfW = halfW;
+        } else {
+          nodeDegree.set(key, { x: px, z: pz, baseY, count: degInc, maxHalfW: halfW });
+        }
+      }
+      if (i + 1 >= pts.length) continue;
+      const [nx, nz] = pts[i + 1]!;
+      const mx = (px + nx) * 0.5;
+      const mz = (pz + nz) * 0.5;
+      if (mx * mx + mz * mz > CORE_STREET_GLOW_RADIUS_SQ) continue;
+      const len = Math.hypot(nx - px, nz - pz);
+      if (arterial && len >= 3) {
+        arterialSegments.push({ ax: px, az: pz, bx: nx, bz: nz, len, baseY, halfW });
+      }
+    }
+  }
+
+  // Prioritize intersection pools closest to the focal center so central crossings read clearly at night.
+  const junctions = [...nodeDegree.values()]
+    .filter((n) => n.count >= 3)
+    .sort((a, b) => a.x * a.x + a.z * a.z - (b.x * b.x + b.z * b.z));
+
+  for (const j of junctions) {
+    if (pools.length >= 12) break;
+    if (nearExisting(j.x, j.z, 13 * 13)) continue;
+    pools.push({
+      x: j.x,
+      y: j.baseY + 0.075,
+      z: j.z,
+      radius: Math.min(10.5, Math.max(7.2, j.maxHalfW * 1.45)),
+      color: "#ffcf7a",
+      intensity: 0.96,
+    });
+  }
+
+  // Step warm curb-anchored streetlamp washes along primary/secondary/tertiary arterials within 90 m.
+  arterialSegments.sort(
+    (a, b) =>
+      (a.ax + a.bx) * (a.ax + a.bx) +
+      (a.az + a.bz) * (a.az + a.bz) -
+      ((b.ax + b.bx) * (b.ax + b.bx) + (b.az + b.bz) * (b.az + b.bz)),
+  );
+  for (const seg of arterialSegments) {
+    if (pools.length >= 24) break;
+    const steps = Math.max(1, Math.floor(seg.len / 15));
+    const nx = -(seg.bz - seg.az) / seg.len;
+    const nz = (seg.bx - seg.ax) / seg.len;
+    const curbOffset = Math.max(1.8, seg.halfW * 0.68);
+    for (let s = 0; s < steps; s += 1) {
+      if (pools.length >= 24) break;
+      const t = (s + 0.5) / steps;
+      const side = s % 2 === 0 ? 1 : -1;
+      const x = seg.ax + (seg.bx - seg.ax) * t + nx * curbOffset * side;
+      const z = seg.az + (seg.bz - seg.az) * t + nz * curbOffset * side;
+      if (x * x + z * z > CORE_STREET_GLOW_RADIUS_SQ) continue;
+      if (nearExisting(x, z, 11 * 11)) continue;
+      pools.push({
+        x,
+        y: seg.baseY + 0.075,
+        z,
+        radius: Math.min(8.6, Math.max(6.2, seg.halfW * 1.22)),
+        color: "#ffcf7a",
+        intensity: 0.8,
+      });
+    }
+  }
+
+  // 2. Warm storefront sidewalk spill pools along focal/core street-facing shophouses (above raised curb y = +0.215 m).
+  const sidewalkPoolsStart = pools.length;
+  const nearSidewalkPool = (x: number, z: number, minDistSq: number) => {
+    for (let i = sidewalkPoolsStart; i < pools.length; i += 1) {
+      const p = pools[i]!;
+      const dx = p.x - x;
+      const dz = p.z - z;
+      if (dx * dx + dz * dz < minDistSq) return true;
+    }
+    return false;
+  };
+
+  if (arterialSegments.length > 0) {
+    const coreBuildings = world.buildings
+      .filter((b) => !b.hidden)
+      .map((b) => {
+        const [cx, cz] = surfaceCentroid(b.geometry);
+        return { b, cx, cz, distSq: cx * cx + cz * cz };
+      })
+      .filter((entry) => entry.distSq <= SIDEWALK_SPILL_RADIUS_SQ)
+      .sort((a, b) => a.distSq - b.distSq);
+
+    for (const { b } of coreBuildings) {
+      if (pools.length >= MAX_CORE_STREET_POOLS) break;
+      const poly = polygonsOf(b.geometry)[0];
+      const outer = poly?.coordinates[0];
+      if (!outer) continue;
+      const ring = ringWithoutClosure(outer);
+      if (ring.length < 3) continue;
+      const ccwSign = signedRingArea(ring) >= 0 ? 1 : -1;
+      let best: { x: number; z: number; baseY: number; gapSq: number } | null = null;
+      for (let i = 0; i < ring.length; i += 1) {
+        const p0 = ring[i]!;
+        const p1 = ring[(i + 1) % ring.length]!;
+        const dx = p1[0] - p0[0];
+        const dz = p1[1] - p0[1];
+        const len = Math.hypot(dx, dz);
+        if (len < 2.6) continue;
+        const nx = (dz / len) * ccwSign;
+        const nz = -(dx / len) * ccwSign;
+        const mx = (p0[0] + p1[0]) * 0.5;
+        const mz = (p0[1] + p1[1]) * 0.5;
+        const sx = mx + nx * 1.25;
+        const sz = mz + nz * 1.25;
+        for (const seg of arterialSegments) {
+          const sdx = seg.bx - seg.ax;
+          const sdz = seg.bz - seg.az;
+          const l2 = sdx * sdx + sdz * sdz;
+          const proj = Math.max(0, Math.min(1, ((sx - seg.ax) * sdx + (sz - seg.az) * sdz) / l2));
+          const qx = seg.ax + sdx * proj;
+          const qz = seg.az + sdz * proj;
+          const distToAxis = Math.hypot(sx - qx, sz - qz);
+          const curbGap = distToAxis - seg.halfW;
+          if (curbGap < 0.2 || curbGap > 4.2) continue;
+          const towardDot = (qx - mx) * nx + (qz - mz) * nz;
+          if (towardDot <= 0) continue;
+          const gapSq = curbGap * curbGap;
+          if (!best || gapSq < best.gapSq) {
+            best = { x: sx, z: sz, baseY: seg.baseY, gapSq };
+          }
+        }
+      }
+      if (!best || nearSidewalkPool(best.x, best.z, 8.5 * 8.5)) continue;
+      pools.push({
+        x: best.x,
+        y: best.baseY + 0.215,
+        z: best.z,
+        radius: 4.2,
+        color: "#ffd996",
+        intensity: 0.72,
+      });
+    }
+  }
+
+  if (pools.length === 0) return null;
+
+  // Build 16-segment 2-ring concentric radial discs (quadratic-soft 1.0 -> 0.22 -> 0.0) in one indexed BufferGeometry.
+  const segs = POOL_RADIAL_SEGMENTS;
+  const vertsPerPool = 1 + segs * 2;
+  const indicesPerPool = segs * 3 + segs * 6;
+  const positions = new Float32Array(pools.length * vertsPerPool * 3);
+  const colors = new Float32Array(pools.length * vertsPerPool * 3);
+  const indices = new Uint16Array(pools.length * indicesPerPool);
+  const col = new THREE.Color();
+  const cosTable = new Float32Array(segs);
+  const sinTable = new Float32Array(segs);
+  for (let s = 0; s < segs; s += 1) {
+    const a = (s / segs) * Math.PI * 2;
+    cosTable[s] = Math.cos(a);
+    sinTable[s] = Math.sin(a);
+  }
+
+  let iCursor = 0;
+  for (let pIdx = 0; pIdx < pools.length; pIdx += 1) {
+    const pool = pools[pIdx]!;
+    col.set(pool.color).multiplyScalar(pool.intensity);
+    const vBase = pIdx * vertsPerPool;
+    const cOff = vBase * 3;
+    positions[cOff] = pool.x;
+    positions[cOff + 1] = pool.y;
+    positions[cOff + 2] = pool.z;
+    colors[cOff] = col.r;
+    colors[cOff + 1] = col.g;
+    colors[cOff + 2] = col.b;
+
+    const midR = pool.radius * 0.48;
+    for (let s = 0; s < segs; s += 1) {
+      const ca = cosTable[s]!;
+      const sa = sinTable[s]!;
+      const mOff = (vBase + 1 + s) * 3;
+      positions[mOff] = pool.x + ca * midR;
+      positions[mOff + 1] = pool.y;
+      positions[mOff + 2] = pool.z + sa * midR;
+      colors[mOff] = col.r * 0.22;
+      colors[mOff + 1] = col.g * 0.22;
+      colors[mOff + 2] = col.b * 0.22;
+
+      const oOff = (vBase + 1 + segs + s) * 3;
+      positions[oOff] = pool.x + ca * pool.radius;
+      positions[oOff + 1] = pool.y;
+      positions[oOff + 2] = pool.z + sa * pool.radius;
+      colors[oOff] = 0;
+      colors[oOff + 1] = 0;
+      colors[oOff + 2] = 0;
+    }
+
+    for (let s = 0; s < segs; s += 1) {
+      const next = (s + 1) % segs;
+      const m0 = vBase + 1 + s;
+      const m1 = vBase + 1 + next;
+      const o0 = vBase + 1 + segs + s;
+      const o1 = vBase + 1 + segs + next;
+      // Upward (+Y) CCW winding in right-handed (X East, Z South) frame.
+      indices[iCursor++] = vBase;
+      indices[iCursor++] = m1;
+      indices[iCursor++] = m0;
+      indices[iCursor++] = m0;
+      indices[iCursor++] = m1;
+      indices[iCursor++] = o1;
+      indices[iCursor++] = m0;
+      indices[iCursor++] = o1;
+      indices[iCursor++] = o0;
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  geo.setIndex(new THREE.BufferAttribute(indices, 1));
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+
+  const mat = new THREE.MeshBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.22,
+    fog: false,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = "night-street-glow-pools";
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.raycast = () => {};
+  mesh.userData = { nonPickable: true, illustrationOnly: true };
+  disposables.push(geo, mat);
+  return mesh;
 }
 
 function createLightPoolTexture(): THREE.CanvasTexture | null {

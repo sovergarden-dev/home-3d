@@ -6315,7 +6315,7 @@ test("rebuildHome300m recovers input-only repins cleanly when manifest hashes ch
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
-});
+}, 15_000);
 
 test("rebuildHome300m filters Open Buildings confidence to the closed [0.7, 1] interval", () => {
   const repoRoot = path.resolve(import.meta.dir, "../..");

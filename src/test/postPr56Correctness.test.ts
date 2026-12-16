@@ -4,6 +4,7 @@ import { createAtmosphereLayer } from "@/engine/atmosphere";
 import {
   applyDetailTierPixelRatio,
   buildSelectedFeatureInfo,
+  createUrbanGroundMesh,
   DETAIL_TIER_MAX_DPR,
   patchShadowEarlyOutChunk,
   resolveRendererPixelRatio,
@@ -12,6 +13,8 @@ import {
   SHADOW_EARLY_OUT_SNIPPET,
 } from "@/engine/demoScene";
 import { pickFeature } from "@/engine/interaction/featurePicking";
+import { buildCollisionBvh, resolveMovement } from "@/engine/life/collision";
+import { buildPovRoute, createPovController } from "@/engine/life/pov";
 import { buildWorldMeshes } from "@/engine/world/buildWorldMeshes";
 import { offsetPolyline, planProceduralStreetTrim } from "@/engine/world/streetStyling";
 import { resolveSceneDetailTier } from "@/state/appStore";
@@ -333,7 +336,7 @@ describe("post-PR #56 correctness, picking, DPR, and shader anchors", () => {
     }
   });
 
-  it("derives renderer DPR cap from effective detail tier across init, resize, and tier transitions", () => {
+  it("derives renderer DPR cap from effective detail tier across init, resize, and tier transitions", async () => {
     expect(DETAIL_TIER_MAX_DPR).toEqual({ low: 1, mid: 1.5, high: 2 });
     expect(resolveRendererPixelRatio("low", 2, false)).toBe(1);
     expect(resolveRendererPixelRatio("mid", 2, false)).toBe(1.5);
@@ -382,8 +385,8 @@ describe("post-PR #56 correctness, picking, DPR, and shader anchors", () => {
     expect(applyDetailTierPixelRatio(fakeRenderer, "high", 2, true)).toBe(1);
 
     // Postcard capture finally recomputes live tier, DPR, host dimensions, and projection instead of restoring stale high-tier DPR.
-    let activeTier: "low" | "mid" | "high" = "high";
-    let capRatio = 2;
+    let activeTier: "low" | "mid" | "high" = "mid";
+    let capRatio = 1.5;
     let capWidth = 1920;
     let capHeight = 1080;
     let renderCalls = 0;
@@ -405,7 +408,101 @@ describe("post-PR #56 correctness, picking, DPR, and shader anchors", () => {
         projectionUpdates += 1;
       }),
     };
-    // Simulate capture start at DPR 1, then tier switches high -> low and host resizes to 390x844 mid-capture.
+    // 1. Capture drops DPR to 1, then restores live mid (1.5) and high (2) DPR tiers, including zero-size host fallback.
+    capRenderer.setPixelRatio(1);
+    expect(
+      restoreViewportAfterPostcardCapture({
+        disposed: false,
+        renderer: capRenderer,
+        perspectiveCamera: capCamera,
+        hostWidth: 1440,
+        hostHeight: 900,
+        fallbackWidth: 1920,
+        fallbackHeight: 1080,
+        fallbackAspect: 1920 / 1080,
+        syncDetailTier: () => {
+          applyDetailTierPixelRatio(capRenderer, activeTier, 2, false);
+        },
+        applyPlanCameraIfActive: () => {
+          planApplied += 1;
+        },
+        render: () => {
+          renderCalls += 1;
+        },
+      }),
+    ).toBe(true);
+    expect(capRatio).toBe(1.5);
+    expect(capWidth).toBe(1440);
+    expect(capHeight).toBe(900);
+    expect(capCamera.aspect).toBeCloseTo(1440 / 900, 6);
+
+    capRenderer.setPixelRatio(1);
+    activeTier = "high";
+    expect(
+      restoreViewportAfterPostcardCapture({
+        disposed: false,
+        renderer: capRenderer,
+        perspectiveCamera: capCamera,
+        hostWidth: 0,
+        hostHeight: 0,
+        fallbackWidth: 1920,
+        fallbackHeight: 1080,
+        fallbackAspect: 1920 / 1080,
+        syncDetailTier: () => {
+          applyDetailTierPixelRatio(capRenderer, activeTier, 2, false);
+        },
+        applyPlanCameraIfActive: () => {
+          planApplied += 1;
+        },
+        render: () => {
+          renderCalls += 1;
+        },
+      }),
+    ).toBe(true);
+    expect(capRatio).toBe(2);
+    expect(capWidth).toBe(1920);
+    expect(capHeight).toBe(1080);
+    expect(capCamera.aspect).toBeCloseTo(1920 / 1080, 6);
+
+    // 2. Rejected capture encoding still restores live DPR (2), viewport, and plan camera in finally.
+    capRenderer.setPixelRatio(1);
+    capRenderer.setSize(2560, 1440);
+    const planBeforeReject = planApplied;
+    const renderBeforeReject = renderCalls;
+    await expect(
+      (async () => {
+        try {
+          throw new Error("CAPTURE_ENCODE_FAILED");
+        } finally {
+          restoreViewportAfterPostcardCapture({
+            disposed: false,
+            renderer: capRenderer,
+            perspectiveCamera: capCamera,
+            hostWidth: 1280,
+            hostHeight: 720,
+            fallbackWidth: 1920,
+            fallbackHeight: 1080,
+            fallbackAspect: 1920 / 1080,
+            syncDetailTier: () => {
+              applyDetailTierPixelRatio(capRenderer, "high", 2, false);
+            },
+            applyPlanCameraIfActive: () => {
+              planApplied += 1;
+            },
+            render: () => {
+              renderCalls += 1;
+            },
+          });
+        }
+      })(),
+    ).rejects.toThrow("CAPTURE_ENCODE_FAILED");
+    expect(capRatio).toBe(2);
+    expect(capWidth).toBe(1280);
+    expect(capHeight).toBe(720);
+    expect(planApplied).toBe(planBeforeReject + 1);
+    expect(renderCalls).toBe(renderBeforeReject + 1);
+
+    // 3. Mid-capture tier switch high -> low with portrait resize restores DPR 1 and 390x844.
     capRenderer.setPixelRatio(1);
     activeTier = "low";
     const restored = restoreViewportAfterPostcardCapture({
@@ -432,11 +529,13 @@ describe("post-PR #56 correctness, picking, DPR, and shader anchors", () => {
     expect(capWidth).toBe(390);
     expect(capHeight).toBe(844);
     expect(capCamera.aspect).toBeCloseTo(390 / 844, 6);
-    expect(projectionUpdates).toBe(1);
-    expect(planApplied).toBe(1);
-    expect(renderCalls).toBe(1);
+    expect(projectionUpdates).toBe(4);
+    expect(planApplied).toBe(4);
+    expect(renderCalls).toBe(4);
+    expect(capRenderer.setPixelRatio).toHaveBeenCalledWith(1.5);
+    expect(capRenderer.setPixelRatio).toHaveBeenCalledWith(2);
 
-    // Disposed scene skips restore/render cleanly.
+    // 4. Disposed scene skips restore/render cleanly.
     expect(
       restoreViewportAfterPostcardCapture({
         disposed: true,
@@ -458,7 +557,7 @@ describe("post-PR #56 correctness, picking, DPR, and shader anchors", () => {
         },
       }),
     ).toBe(false);
-    expect(renderCalls).toBe(1);
+    expect(renderCalls).toBe(4);
   });
 
   it("covers sharp road miters, lower building parts, cold part-ID selection, and post-confidence matrix sync in deferred picking", () => {
@@ -586,22 +685,39 @@ describe("post-PR #56 correctness, picking, DPR, and shader anchors", () => {
       surface: "asphalt" as const,
       provenance: { source: "osm" as const, quality: "source_only" as const },
     };
+    const companionRoad = {
+      localId: "companion-residential-road",
+      polylineENU: [
+        [60, -40],
+        [80, -40],
+      ] as [number, number][],
+      connectorIds: [],
+      roadClass: "residential" as const,
+      carriagewayWidth: 8,
+      elevationLayer: 0,
+      direction: "both" as const,
+      surface: "asphalt" as const,
+      provenance: { source: "osm" as const, quality: "source_only" as const },
+    };
     const deferredWorld: WorldData = {
       ...base,
       manifest: { ...base.manifest, isSynthetic: false },
-      roads: [sharpRoad],
+      roads: [sharpRoad, companionRoad],
       buildings: [...fillerBuildings, partedBuilding, elevatedMassedBuilding],
       lots: [],
     };
     const massingPlan = planMassing(deferredWorld, HOME_ENRICHMENT!);
 
-    // 1. Sharp 120-degree road bend outer miter (> 5.5 m from vertex) is picked by a vertical Plan ray.
+    // 1. Sharp 120-degree road bend true exterior miter (> 5.5 m from vertex) is deferred and picked by a vertical Plan ray.
     const leftMiter = offsetPolyline(sharpBendPts, 4)[1]!;
     const rightMiter = offsetPolyline(sharpBendPts, -4)[1]!;
-    const outerMiter =
-      Math.hypot(leftMiter[0], leftMiter[1]) >= Math.hypot(rightMiter[0], rightMiter[1])
-        ? leftMiter
-        : rightMiter;
+    const interiorBisectorX = -1 + -0.5;
+    const interiorBisectorZ = 0 + Math.sqrt(3) / 2;
+    const leftDot = leftMiter[0] * interiorBisectorX + leftMiter[1] * interiorBisectorZ;
+    const rightDot = rightMiter[0] * interiorBisectorX + rightMiter[1] * interiorBisectorZ;
+    const outerMiter = leftDot < rightDot ? leftMiter : rightMiter;
+    expect(outerMiter[0]).toBeGreaterThan(0);
+    expect(outerMiter[1]).toBeLessThan(0);
     expect(Math.hypot(outerMiter[0], outerMiter[1])).toBeGreaterThan(7.5);
     const probeX = outerMiter[0] * 0.85;
     const probeZ = outerMiter[1] * 0.85;
@@ -611,6 +727,8 @@ describe("post-PR #56 correctness, picking, DPR, and shader anchors", () => {
     // Pass null massingPlan so canonical buildings (including parted-tower) are deferred into deferredBuildingIds.
     const b1 = buildWorldMeshes(deferredWorld, mats1.factory, "vi", null);
     try {
+      // With 2 same-material residential roads, sharp-bend-road merges into the static bucket and starts deferred.
+      expect(b1.group.userData["pickGroup"]).toBeUndefined();
       const planCam = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
       planCam.position.set(probeX, 25, probeZ);
       planCam.lookAt(probeX, 0, probeZ);
@@ -618,6 +736,11 @@ describe("post-PR #56 correctness, picking, DPR, and shader anchors", () => {
       expect(
         pickFeature(new THREE.Raycaster(), new THREE.Vector2(0, 0), planCam, b1.group),
       ).toMatchObject({ featureId: "sharp-bend-road", featureType: "road" });
+      const pickGroupAfterRoad = b1.group.userData["pickGroup"] as THREE.Group | undefined;
+      expect(pickGroupAfterRoad).toBeInstanceOf(THREE.Group);
+      const roadProxies = countMeshes(pickGroupAfterRoad!);
+      expect(roadProxies).toBeGreaterThanOrEqual(1);
+      expect(roadProxies).toBeLessThan(50);
 
       // 2. Low-angle ray below parent baseElevation=4 hits the deferred lower-elevation part (baseElevation=0).
       const lowCam = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
@@ -713,6 +836,195 @@ describe("post-PR #56 correctness, picking, DPR, and shader anchors", () => {
       );
     } finally {
       atmosphere.dispose();
+    }
+  });
+
+  it("builds a texture-free vertex-colored weathered Saigon concrete ground within triangle budget", () => {
+    const first = createUrbanGroundMesh(2100);
+    const second = createUrbanGroundMesh(2100);
+    try {
+      expect(first.name).toBe("urban-concrete-ground");
+      expect(first.receiveShadow).toBe(true);
+      expect(first.renderOrder).toBe(5);
+      expect(first.rotation.x).toBeCloseTo(-Math.PI / 2, 6);
+
+      const mat = first.material as THREE.MeshLambertMaterial;
+      expect(mat).toBeInstanceOf(THREE.MeshLambertMaterial);
+      expect(mat.vertexColors).toBe(true);
+      expect(mat.map).toBeNull();
+
+      const index = first.geometry.getIndex()!;
+      const tris = index.count / 3;
+      expect(tris).toBeGreaterThanOrEqual(800);
+      expect(tris).toBeLessThanOrEqual(2500);
+
+      const pos = first.geometry.getAttribute("position") as THREE.BufferAttribute;
+      const col = first.geometry.getAttribute("color") as THREE.BufferAttribute;
+      const col2 = second.geometry.getAttribute("color") as THREE.BufferAttribute;
+      expect(col.count).toBe(pos.count);
+
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minLum = Infinity;
+      let maxLum = -Infinity;
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i);
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x);
+        const r = col.getX(i);
+        const g = col.getY(i);
+        const b = col.getZ(i);
+        expect(Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)).toBe(true);
+        expect(r).toBeCloseTo(col2.getX(i), 6);
+        expect(g).toBeCloseTo(col2.getY(i), 6);
+        expect(b).toBeCloseTo(col2.getZ(i), 6);
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        minLum = Math.min(minLum, lum);
+        maxLum = Math.max(maxLum, lum);
+      }
+      expect(minX).toBeCloseTo(-1050, 3);
+      expect(maxX).toBeCloseTo(1050, 3);
+      expect(maxLum - minLum).toBeGreaterThan(0.04);
+      expect(maxLum - minLum).toBeLessThan(0.25);
+    } finally {
+      first.geometry.dispose();
+      (first.material as THREE.Material).dispose();
+      second.geometry.dispose();
+      (second.material as THREE.Material).dispose();
+    }
+  });
+
+  it("faces the focal storefront corridor on Walk entry with a clear forward path while preserving empty-world road heading", () => {
+    const route = buildPovRoute(HOME_NEIGHBORHOOD);
+    const s0 = route[0]!;
+    const cam = new THREE.PerspectiveCamera(42, 16 / 9, 0.3, 500);
+    const canvas = document.createElement("canvas");
+    const pov = createPovController({ camera: cam, canvas, world: HOME_NEIGHBORHOOD });
+    try {
+      pov.setMode("walk");
+      expect(cam.position.x).toBeCloseTo(s0.ax, 5);
+      expect(cam.position.z).toBeCloseTo(s0.az, 5);
+      const euler = new THREE.Euler().setFromQuaternion(cam.quaternion, "YXZ");
+      const fx = -Math.sin(euler.y);
+      const fz = -Math.cos(euler.y);
+
+      const focalHome = HOME_NEIGHBORHOOD.buildings.find(
+        (b) => b.localId === "building-focal-home",
+      );
+      expect(focalHome).toBeDefined();
+      const homeVerts = polygonsOf(focalHome!.geometry).flatMap((p) => p.coordinates[0] ?? []);
+      const maxHomeDot = Math.max(
+        ...homeVerts.map(([vx, vz]) => {
+          const dx = vx - s0.ax;
+          const dz = vz - s0.az;
+          return (dx * fx + dz * fz) / Math.hypot(dx, dz);
+        }),
+      );
+      // At least part of the focal home storefront sits inside desktop horizontal FOV (±33 deg).
+      expect(maxHomeDot).toBeGreaterThanOrEqual(Math.cos((33 * Math.PI) / 180));
+
+      const bvh = buildCollisionBvh(HOME_NEIGHBORHOOD);
+      let x = s0.ax;
+      let z = s0.az;
+      for (let i = 0; i < 36; i++) {
+        const step = resolveMovement(
+          bvh,
+          { x, z, minY: 0, maxY: 1.62 },
+          { x: fx * 0.5, z: fz * 0.5 },
+          0.35,
+        );
+        expect(step.collisions).toBe(0);
+        x = step.position.x;
+        z = step.position.z;
+      }
+      expect(Math.hypot(x - s0.ax, z - s0.az)).toBeGreaterThan(17.5);
+    } finally {
+      pov.dispose();
+    }
+
+    // Verify BVH boundary clamping (which clamps without incrementing collisions) rejects a short biased heading.
+    const clampedWorld = {
+      manifest: {
+        schemaVersion: "1.0",
+        datasetRevision: "walk-clamp-test",
+        units: "metres",
+        frameConvention: "ENU_X_EAST_Y_UP_NEG_Z_NORTH",
+        isSynthetic: true,
+        chunks: [{ localId: "c", bounds: [-4, -30, 1.5, 4], tier: "core" }],
+        assetHashes: {},
+        licences: [],
+        coverage: { quality: "synthetic", sourceCount: 1 },
+      },
+      roads: [
+        {
+          localId: "r-north",
+          polylineENU: [
+            [0, 0],
+            [0, -25],
+          ],
+          connectorIds: [],
+          roadClass: "residential",
+          carriagewayWidth: 6,
+          elevationLayer: 0,
+          direction: "forward",
+          provenance: { source: "synthetic", quality: "synthetic" },
+        },
+      ],
+      lots: [],
+      buildings: [
+        {
+          localId: "right-bias-building",
+          footprintKind: "footprint",
+          geometry: {
+            type: "Polygon",
+            coordinates: [
+              [
+                [6, -10],
+                [10, -10],
+                [10, -6],
+                [6, -6],
+                [6, -10],
+              ],
+            ],
+          },
+          wallHeight: 6,
+          roofType: "flat",
+          provenance: { source: "synthetic", quality: "synthetic" },
+        },
+      ],
+    } as unknown as WorldData;
+    const clampedCam = new THREE.PerspectiveCamera(42, 16 / 9, 0.3, 500);
+    const clampedPov = createPovController({
+      camera: clampedCam,
+      canvas,
+      world: clampedWorld,
+    });
+    try {
+      clampedPov.setMode("walk");
+      const clampedEuler = new THREE.Euler().setFromQuaternion(clampedCam.quaternion, "YXZ");
+      // Every rightward bias (4..16 deg) hits x = 1.5 - 0.35 = 1.15 m before 18 m with 0 collisions, so only routeYaw = 0 stays clear.
+      expect(clampedEuler.y).toBeCloseTo(0, 5);
+      const cfx = -Math.sin(clampedEuler.y);
+      const cfz = -Math.cos(clampedEuler.y);
+      const clampedBvh = buildCollisionBvh(clampedWorld);
+      let cx = 0;
+      let cz = 0;
+      for (let i = 0; i < 36; i++) {
+        const step = resolveMovement(
+          clampedBvh,
+          { x: cx, z: cz, minY: 0, maxY: 1.62 },
+          { x: cfx * 0.5, z: cfz * 0.5 },
+          0.35,
+        );
+        expect(step.collisions).toBe(0);
+        expect(Math.hypot(step.position.x - cx, step.position.z - cz)).toBeGreaterThanOrEqual(
+          0.499,
+        );
+        cx = step.position.x;
+        cz = step.position.z;
+      }
+    } finally {
+      clampedPov.dispose();
     }
   });
 });

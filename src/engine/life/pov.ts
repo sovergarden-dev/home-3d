@@ -233,6 +233,78 @@ export function buildPovRoute(world: WorldData): RouteSegment[] {
   return result;
 }
 
+const MAX_WALK_SPAWN_YAW_BIAS_RAD = (16 * Math.PI) / 180;
+const WALK_SPAWN_CLEAR_STEPS = 36;
+const WALK_SPAWN_STEP_M = 0.5;
+
+function computeInitialWalkYaw(
+  world: WorldData,
+  segment: RouteSegment,
+  bvh: CollisionBvh,
+  eyeHeight: number,
+  radius: number,
+): number {
+  const routeYaw = Math.atan2(-(segment.bx - segment.ax), -(segment.bz - segment.az));
+  if (world.buildings.length === 0) return routeYaw;
+  const baseFwdX = -Math.sin(routeYaw);
+  const baseFwdZ = -Math.cos(routeYaw);
+  const baseRightX = Math.cos(routeYaw);
+  const baseRightZ = -Math.sin(routeYaw);
+
+  let weightedAngle = 0;
+  let totalWeight = 0;
+  for (const building of world.buildings) {
+    if (building.hidden) continue;
+    const bounds = surfaceBounds(building.geometry);
+    const cx = (bounds.minX + bounds.maxX) / 2;
+    const cz = (bounds.minZ + bounds.maxZ) / 2;
+    const dx = cx - segment.ax;
+    const dz = cz - segment.az;
+    const fwd = dx * baseFwdX + dz * baseFwdZ;
+    const side = dx * baseRightX + dz * baseRightZ;
+    const dist = Math.hypot(dx, dz);
+    if (fwd <= 2 || dist > 32 || Math.abs(side) > 24) continue;
+    const weight = 1 / (dist * dist);
+    weightedAngle += Math.atan2(side, fwd) * weight;
+    totalWeight += weight;
+  }
+  if (totalWeight <= 0) return routeYaw;
+
+  const rawBias = clamp(
+    (weightedAngle / totalWeight) * 0.45,
+    -MAX_WALK_SPAWN_YAW_BIAS_RAD,
+    MAX_WALK_SPAWN_YAW_BIAS_RAD,
+  );
+  const probeFrom = { x: 0, z: 0, minY: 0, maxY: eyeHeight };
+  const probeDelta = { x: 0, z: 0 };
+  const probeResult = { position: { x: 0, z: 0 }, collisions: 0 };
+  for (const scale of [1, 0.75, 0.5, 0.25, 0]) {
+    const bias = rawBias * scale;
+    const candidateYaw = routeYaw - bias;
+    const fx = -Math.sin(candidateYaw);
+    const fz = -Math.cos(candidateYaw);
+    let x = segment.ax;
+    let z = segment.az;
+    let clear = true;
+    for (let step = 0; step < WALK_SPAWN_CLEAR_STEPS; step++) {
+      probeFrom.x = x;
+      probeFrom.z = z;
+      probeDelta.x = fx * WALK_SPAWN_STEP_M;
+      probeDelta.z = fz * WALK_SPAWN_STEP_M;
+      const resolved = resolveMovement(bvh, probeFrom, probeDelta, radius, undefined, probeResult);
+      const stepDist = Math.hypot(resolved.position.x - x, resolved.position.z - z);
+      if (resolved.collisions > 0 || stepDist < WALK_SPAWN_STEP_M - 1e-3) {
+        clear = false;
+        break;
+      }
+      x = resolved.position.x;
+      z = resolved.position.z;
+    }
+    if (clear) return candidateYaw;
+  }
+  return routeYaw;
+}
+
 export function createPovController(options: PovControllerOptions): PovController {
   const { camera, canvas, world } = options;
   const eyeHeightFor = (targetMode: PovMode | null) =>
@@ -343,7 +415,7 @@ export function createPovController(options: PovControllerOptions): PovControlle
     if (next === "walk" && route[0]) {
       camera.position.x = route[0].ax;
       camera.position.z = route[0].az;
-      yaw = Math.atan2(-(route[0].bx - route[0].ax), -(route[0].bz - route[0].az));
+      yaw = computeInitialWalkYaw(world, route[0], bvh, eyeHeightFor(next), radius);
       pitch = 0;
       applyPose();
     }

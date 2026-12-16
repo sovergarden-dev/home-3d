@@ -12,6 +12,13 @@ export function TopInfo() {
   const activeWeather = SITE_CONFIG.weatherDisplay[weather];
   const periodKey =
     minutes < 720 ? "commute" : minutes < 1020 ? "noon" : minutes < 1110 ? "sunset" : "night";
+  const shortSha = BUILD_SHA ? BUILD_SHA.slice(0, 7) : null;
+  const compactBuildInfo = shortSha
+    ? `${PUBLIC_BUILD_VERSION} · ${shortSha}`
+    : PUBLIC_BUILD_VERSION;
+  const fullBuildInfo = BUILD_SHA
+    ? `${PUBLIC_BUILD_VERSION} · SHA ${BUILD_SHA}`
+    : PUBLIC_BUILD_VERSION;
 
   return (
     <div
@@ -35,8 +42,20 @@ export function TopInfo() {
       >
         {t.mapAttribution}
       </a>
-      <span className="mt-1 block text-[10px] text-muted-foreground" data-testid="build-info">
-        {BUILD_SHA ? `${PUBLIC_BUILD_VERSION} · SHA ${BUILD_SHA}` : PUBLIC_BUILD_VERSION}
+      <span
+        className="relative mt-1 block text-[10px] text-muted-foreground"
+        data-testid="build-info"
+        data-build-sha={BUILD_SHA ?? undefined}
+        title={fullBuildInfo}
+      >
+        {shortSha ? (
+          <>
+            <span aria-hidden="true">{compactBuildInfo}</span>
+            <span className="sr-only left-0 top-0 select-none">{fullBuildInfo}</span>
+          </>
+        ) : (
+          compactBuildInfo
+        )}
       </span>
     </div>
   );
