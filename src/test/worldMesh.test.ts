@@ -771,7 +771,7 @@ describe("static mesh merge by material", () => {
       expect(bundle.group.userData["pickGroup"]).toBeUndefined();
       expect(typeof bundle.group.userData["ensurePickGroup"]).toBe("function");
 
-      // Picking a detached estimated building materializes pickGroup lazily and respects hiddenLayers / setLayerVisible.
+      // Picking a detached estimated building materializes only on-demand ray candidates and respects hiddenLayers / setLayerVisible.
       const sample = massingPlan.items[0]!;
       const bldgCam = new THREE.PerspectiveCamera(50, 1, 0.1, 200);
       bldgCam.position.set(sample.position[0], sample.wallHeight + 25, sample.position[1]);
@@ -791,7 +791,8 @@ describe("static mesh merge by material", () => {
       expect(pickGroup).toBeInstanceOf(THREE.Group);
       expect(pickGroup!.parent).toBeNull();
       const detachedProxyCount = countMeshes(pickGroup!);
-      expect(detachedProxyCount).toBeGreaterThan(1500);
+      expect(detachedProxyCount).toBeGreaterThanOrEqual(1);
+      expect(detachedProxyCount).toBeLessThan(50);
 
       let sampleDetachedGeometry: THREE.BufferGeometry | null = null;
       pickGroup!.traverse((obj) => {

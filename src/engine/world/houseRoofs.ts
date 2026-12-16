@@ -1,4 +1,10 @@
-import { polygonsOf, ringWithoutClosure, signedRingArea, surfaceCentroid } from "@/world/geometry";
+import {
+  pointInPolygon,
+  polygonsOf,
+  ringWithoutClosure,
+  signedRingArea,
+  surfaceCentroid,
+} from "@/world/geometry";
 import { hash01 } from "@/world/enrichment/planSurroundings";
 import type { PolygonGeometry, Position2, RoofType, SurfaceGeometry } from "@/world/schema";
 import {
@@ -120,6 +126,147 @@ function addPerimeterParapet(
   }
 }
 
+function isConvexRing(ring: readonly Position2[]): boolean {
+  if (ring.length < 3) return false;
+  let sign = 0;
+  for (let i = 0; i < ring.length; i += 1) {
+    const a = ring[i]!;
+    const b = ring[(i + 1) % ring.length]!;
+    const c = ring[(i + 2) % ring.length]!;
+    const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+    if (Math.abs(cross) <= 1e-7) continue;
+    const s = cross > 0 ? 1 : -1;
+    if (sign === 0) sign = s;
+    else if (sign !== s) return false;
+  }
+  return sign !== 0;
+}
+
+function clipConvexRingByHalfPlane(
+  ring: readonly Position2[],
+  px: number,
+  pz: number,
+  midV: number,
+  sign: 1 | -1,
+): Position2[] {
+  const out: Position2[] = [];
+  const pushUnique = (pt: Position2) => {
+    const prev = out[out.length - 1];
+    if (prev && Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) <= 1e-5) return;
+    out.push(pt);
+  };
+  const n = ring.length;
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i]!;
+    const b = ring[(i + 1) % n]!;
+    const dA = (a[0] * px + a[1] * pz - midV) * sign;
+    const dB = (b[0] * px + b[1] * pz - midV) * sign;
+    const inA = dA >= -1e-9;
+    const inB = dB >= -1e-9;
+    if (inA && inB) {
+      pushUnique(b);
+    } else if (inA && !inB) {
+      const denom = dA - dB;
+      const t = denom > 1e-12 ? Math.max(0, Math.min(1, dA / denom)) : 0;
+      pushUnique([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+    } else if (!inA && inB) {
+      const denom = dA - dB;
+      const t = denom < -1e-12 ? Math.max(0, Math.min(1, dA / denom)) : 0;
+      pushUnique([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+      pushUnique(b);
+    }
+  }
+  if (out.length > 1) {
+    const first = out[0]!;
+    const last = out[out.length - 1]!;
+    if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 1e-5) out.pop();
+  }
+  return out;
+}
+
+function ringUIntervalAtV(
+  ring: readonly Position2[],
+  ex: number,
+  ez: number,
+  px: number,
+  pz: number,
+  targetV: number,
+): readonly [number, number] | null {
+  let minU = Infinity;
+  let maxU = -Infinity;
+  const n = ring.length;
+  for (let i = 0; i < n; i += 1) {
+    const a = ring[i]!;
+    const b = ring[(i + 1) % n]!;
+    const vA = a[0] * px + a[1] * pz - targetV;
+    const vB = b[0] * px + b[1] * pz - targetV;
+    if (Math.abs(vA) <= 1e-9) {
+      const u = a[0] * ex + a[1] * ez;
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+    }
+    if ((vA > 0 && vB < 0) || (vA < 0 && vB > 0)) {
+      const t = vA / (vA - vB);
+      const ix = a[0] + (b[0] - a[0]) * t;
+      const iz = a[1] + (b[1] - a[1]) * t;
+      const u = ix * ex + iz * ez;
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+    }
+  }
+  return minU <= maxU ? [minU, maxU] : null;
+}
+
+function addPitchedPerimeterClosure(
+  trim: HouseGeometry,
+  rings: readonly Position2[][],
+  px: number,
+  pz: number,
+  midV: number,
+  roofBaseY: number,
+  eaveY: number,
+  slopeY: (x: number, z: number) => number,
+  color: string,
+  distant: boolean,
+) {
+  const yBottom = distant ? roofBaseY : roofBaseY - 0.04;
+  for (const ring of rings) {
+    if (ring.length < 3) continue;
+    const ccwSign = signedRingArea(ring) >= 0 ? 1 : -1;
+    const n = ring.length;
+    for (let i = 0; i < n; i += 1) {
+      const a = ring[i]!;
+      const b = ring[(i + 1) % n]!;
+      const onRidgeA = Math.abs(a[0] * px + a[1] * pz - midV) <= 1e-3;
+      const onRidgeB = Math.abs(b[0] * px + b[1] * pz - midV) <= 1e-3;
+      if (onRidgeA && onRidgeB) continue;
+      const dx = b[0] - a[0];
+      const dz = b[1] - a[1];
+      const len = Math.hypot(dx, dz);
+      if (len < 1e-4) continue;
+      const yA = slopeY(a[0], a[1]);
+      const yB = slopeY(b[0], b[1]);
+      // Skip sub-pixel flat eave fascia beyond 60 m while still closing raised gable slopes.
+      if (distant && Math.max(yA, yB) <= eaveY + 0.005) continue;
+      const nx = (dz / len) * ccwSign;
+      const nz = -(dx / len) * ccwSign;
+      const ox = nx * 0.004;
+      const oz = nz * 0.004;
+      trim.addQuad(
+        [a[0] + ox, yBottom, a[1] + oz],
+        [b[0] + ox, yBottom, b[1] + oz],
+        [b[0] + ox, yB, b[1] + oz],
+        [a[0] + ox, yA, a[1] + oz],
+        atlasUv("paint"),
+        nx,
+        0,
+        nz,
+        color,
+      );
+    }
+  }
+}
+
 function addCorrugatedOrClayRoof(
   target: RoofBuildTarget,
   polygon: PolygonGeometry,
@@ -136,6 +283,7 @@ function addCorrugatedOrClayRoof(
   const color = useClay
     ? pickPalette(CLAY_PALETTE, `${target.id}|clay-col`)
     : pickPalette(CORRUGATED_PALETTE, `${target.id}|corr-col`);
+  const fasciaColor = useClay ? "#8e4a38" : "#677076";
   const tileW = useClay ? 1.8 : 2.4;
   const tileH = useClay ? 1.8 : 2.4;
 
@@ -159,56 +307,83 @@ function addCorrugatedOrClayRoof(
   const midV = (minV + maxV) * 0.5;
   const halfV = Math.max(spanV * 0.5, 0.5);
 
-  if (!hasHoles && outer.length === 4 && spanU >= 2.2 && spanV >= 2.0) {
-    // Low-profile crowned ridge strictly within +0.08 m .. +0.175 m (<= 0.18 m allowance, clear of wall cap & fascia).
-    const eaveY = roofBaseY + 0.08;
-    const ridgeY = roofBaseY + 0.175;
-    const centerA: Position2 = [(minU + 0.12) * ex + midV * px, (minU + 0.12) * ez + midV * pz];
-    const centerB: Position2 = [(maxU - 0.12) * ex + midV * px, (maxU - 0.12) * ez + midV * pz];
-    const splitSide = (sign: 1 | -1) => {
-      const sidePts = outer.filter(([x, z]) => (x * px + z * pz - midV) * sign >= -0.05);
-      if (sidePts.length < 2) return;
-      sidePts.sort((a, b) => a[0] * ex + a[1] * ez - (b[0] * ex + b[1] * ez));
-      const p0 = sidePts[0]!;
-      const p1 = sidePts[sidePts.length - 1]!;
-      const slopePoly: PolygonGeometry = {
-        type: "Polygon",
-        coordinates: [[p0, p1, centerB, centerA, p0]],
+  let pitchedEmitted = false;
+  if (!hasHoles && outer.length === 4 && spanU >= 2.2 && spanV >= 2.0 && isConvexRing(outer)) {
+    // Clip both roof planes directly to the convex footprint polygon so coverage is 100% with zero overhang.
+    const posRing = clipConvexRingByHalfPlane(outer, px, pz, midV, 1);
+    const negRing = clipConvexRingByHalfPlane(outer, px, pz, midV, -1);
+    const outerArea = Math.abs(signedRingArea(outer));
+    const posArea = posRing.length >= 3 ? Math.abs(signedRingArea(posRing)) : 0;
+    const negArea = negRing.length >= 3 ? Math.abs(signedRingArea(negRing)) : 0;
+    const ringsContained =
+      posArea > 0.05 &&
+      negArea > 0.05 &&
+      Math.abs(posArea + negArea - outerArea) <= 1e-3 &&
+      posRing.every((pt) => pointInPolygon(pt, polygon, 1e-4)) &&
+      negRing.every((pt) => pointInPolygon(pt, polygon, 1e-4));
+
+    if (ringsContained) {
+      const eaveY = roofBaseY + 0.08;
+      const ridgeY = roofBaseY + 0.175;
+      const slopeY = (x: number, z: number) => {
+        const dist = Math.min(1, Math.abs(x * px + z * pz - midV) / halfV);
+        return ridgeY - dist * (ridgeY - eaveY);
       };
-      surface.addMetricRoofPolygon(
-        slopePoly,
-        (x, z) => {
-          const dist = Math.min(1, Math.abs(x * px + z * pz - midV) / halfV);
-          return ridgeY - dist * (ridgeY - eaveY);
-        },
-        ex,
-        ez,
-        tileW,
-        tileH,
-        color,
+      for (const ring of [posRing, negRing]) {
+        const slopePoly: PolygonGeometry = {
+          type: "Polygon",
+          coordinates: [[...ring, ring[0]!]],
+        };
+        surface.addMetricRoofPolygon(slopePoly, slopeY, ex, ez, tileW, tileH, color);
+      }
+      // Close perimeter eaves and gable slopes directly up to the clipped roof boundary height.
+      addPitchedPerimeterClosure(
+        builders.trim,
+        [posRing, negRing],
+        px,
+        pz,
+        midV,
+        roofBaseY,
+        eaveY,
+        slopeY,
+        fasciaColor,
+        Boolean(target.distant),
       );
-    };
-    splitSide(1);
-    splitSide(-1);
-    // Thin metallic / terracotta ridge flashing cap along the crown (top at +0.179 m <= 0.18 m).
-    if (target.detailed !== false) {
-      const cx = (centerA[0] + centerB[0]) * 0.5;
-      const cz = (centerA[1] + centerB[1]) * 0.5;
-      builders.trim.addWorldBox(
-        cx,
-        roofBaseY + 0.15,
-        cz,
-        ex,
-        ez,
-        Math.max(0.4, spanU - 0.24),
-        0.18,
-        0.029,
-        { front: "paint", back: "paint", left: "paint", right: "paint", top: "paint" },
-        useClay ? "#8b422f" : "#cfd4d8",
-        true,
-      );
+      // Thin metallic / terracotta ridge flashing cap clipped strictly inside the polygon (top at +0.179 m <= 0.18 m).
+      if (target.detailed !== false) {
+        const capHalfD = 0.09;
+        const loSpan = ringUIntervalAtV(outer, ex, ez, px, pz, midV - capHalfD - 0.01);
+        const hiSpan = ringUIntervalAtV(outer, ex, ez, px, pz, midV + capHalfD + 0.01);
+        if (loSpan && hiSpan) {
+          const capMinU = Math.max(loSpan[0], hiSpan[0]) + 0.06;
+          const capMaxU = Math.min(loSpan[1], hiSpan[1]) - 0.06;
+          const capLen = capMaxU - capMinU;
+          if (capLen >= 0.4) {
+            const midU = (capMinU + capMaxU) * 0.5;
+            const cx = midU * ex + midV * px;
+            const cz = midU * ez + midV * pz;
+            if (rotatedRectFitsPolygon(polygon, cx, cz, ex, ez, capLen * 0.5, capHalfD)) {
+              builders.trim.addWorldBox(
+                cx,
+                roofBaseY + 0.15,
+                cz,
+                ex,
+                ez,
+                capLen,
+                capHalfD * 2,
+                0.029,
+                { front: "paint", back: "paint", left: "paint", right: "paint", top: "paint" },
+                useClay ? "#8b422f" : "#cfd4d8",
+                true,
+              );
+            }
+          }
+        }
+      }
+      pitchedEmitted = true;
     }
-  } else {
+  }
+  if (!pitchedEmitted) {
     surface.addMetricRoofPolygon(polygon, () => roofBaseY + 0.08, ex, ez, tileW, tileH, color);
     const area = polygonArea2d(polygon);
     if (
@@ -234,22 +409,21 @@ function addCorrugatedOrClayRoof(
         );
       }
     }
-  }
-
-  // Crisp exterior gutter / fascia lip on near/midground roofs (sub-pixel 11 cm lip skipped beyond 60 m).
-  if (!target.distant) {
-    addPerimeterParapet(
-      builders.trim,
-      polygon,
-      roofBaseY - 0.04,
-      0.112,
-      0.1,
-      useClay ? "#8e4a38" : "#677076",
-      useClay ? "#a65842" : "#899399",
-      false,
-      false,
-      true,
-    );
+    // Crisp exterior gutter / fascia lip on near/midground flat roofs (sub-pixel 11 cm lip skipped beyond 60 m).
+    if (!target.distant) {
+      addPerimeterParapet(
+        builders.trim,
+        polygon,
+        roofBaseY - 0.04,
+        0.112,
+        0.1,
+        fasciaColor,
+        useClay ? "#a65842" : "#899399",
+        false,
+        false,
+        true,
+      );
+    }
   }
 }
 
