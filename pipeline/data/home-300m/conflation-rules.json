@@ -5,11 +5,6 @@
     "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.529)"
   },
   {
-    "primaryBuildingId": "building-osm-300m-primary-way-1493380350-1952be0798",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-4ec30b8c-5599-4b5c-a5ee-e03d06833f01",
-    "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.009)"
-  },
-  {
     "primaryBuildingId": "building-osm-300m-primary-way-1493380354-e74e26e542",
     "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-1954112d-3888-4fe4-a2e1-9b6522680836",
     "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.089)"
@@ -23,16 +18,6 @@
     "primaryBuildingId": "building-osm-300m-primary-way-1493380354-e74e26e542",
     "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-fc91740f-0edd-4017-9ad5-c10f4bedaa0f",
     "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.209)"
-  },
-  {
-    "primaryBuildingId": "building-osm-300m-primary-way-1493380360-8ed6b51ebb",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e52dd88b-0df8-4ba2-8939-d010337878ea",
-    "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.027)"
-  },
-  {
-    "primaryBuildingId": "building-osm-300m-primary-way-1493380367-f2280d43fd",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-2b3aad2c-d0f4-4259-9e4a-72df44352879",
-    "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.043)"
   },
   {
     "primaryBuildingId": "building-osm-300m-primary-way-1493380367-f2280d43fd",
@@ -125,11 +110,6 @@
     "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.103)"
   },
   {
-    "primaryBuildingId": "building-osm-300m-primary-way-1587308913-b96a9c7387",
-    "duplicateBuildingId": "building-overture-2026-11-18-2f597935-58cb-4b41-9009-4736d366379a",
-    "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.011)"
-  },
-  {
     "primaryBuildingId": "building-osm-300m-primary-way-1587308916-1899332e18",
     "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-901618c9-b871-45df-af01-abba7af6591b",
     "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.094)"
@@ -148,12 +128,6 @@
     "primaryBuildingId": "building-osm-300m-primary-way-1587308918-4efd2d0a67",
     "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-f8c94230-2cee-493d-9a4e-c65a3f94bdee",
     "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.634)"
-  },
-  {
-    "primaryBuildingId": "building-osm-300m-primary-way-1587308921-db561c5c56",
-    "duplicateBuildingId": "building-osm-300m-primary-way-1547517705-195f4433d2",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0074 m2)"
   },
   {
     "primaryBuildingId": "building-osm-300m-primary-way-1587308921-db561c5c56",
@@ -192,18 +166,8 @@
   },
   {
     "primaryBuildingId": "building-osm-300m-primary-way-1587308927-6bd0f821af",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e793381b-a1e8-4a94-a6c9-77b42329d6ca",
-    "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.007)"
-  },
-  {
-    "primaryBuildingId": "building-osm-300m-primary-way-1587308927-6bd0f821af",
     "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-ff40e706-3bb5-4073-baac-88f960127679",
     "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.110)"
-  },
-  {
-    "primaryBuildingId": "building-osm-300m-primary-way-1587308929-ae49cdd0f5",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-49a1b62f-4dc6-4194-95fc-feac455dbbbb",
-    "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.230)"
   },
   {
     "primaryBuildingId": "building-osm-300m-primary-way-1587308929-ae49cdd0f5",
@@ -241,19 +205,24 @@
     "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.047)"
   },
   {
-    "primaryBuildingId": "building-osm-300m-primary-way-1587327879-d882da3d7a",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-cb29215b-1b41-4a22-95c2-15c55393c039",
-    "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.025)"
-  },
-  {
     "primaryBuildingId": "building-osm-300m-primary-way-1587327886-0958aa2675",
     "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-8ebc4131-a53f-4746-ba0c-fbf27ecf5be2",
     "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.158)"
   },
   {
+    "primaryBuildingId": "building-osm-300m-primary-way-1587327886-0958aa2675",
+    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-f6bcd97b-4e39-44e4-97fc-52aae7568355",
+    "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.147)"
+  },
+  {
     "primaryBuildingId": "building-osm-300m-primary-way-1587327899-9c5fbafea6",
     "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-526386ea-19f0-40e3-a349-af97f21b56e8",
     "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.329)"
+  },
+  {
+    "primaryBuildingId": "building-osm-300m-primary-way-1587327899-9c5fbafea6",
+    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-fb19628b-a41f-4f3b-8a14-bfe0d76eddd3",
+    "reason": "higher-tier-source wins partial/1-to-many overlap (iou=0.252)"
   },
   {
     "primaryBuildingId": "building-osm-300m-primary-way-1587327901-088235559b",
@@ -266,197 +235,19 @@
     "reason": "same-source overlap larger/lower-id retained (overlap=4.3962 m2, iou=0.030)"
   },
   {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-02126104-5957-4289-86e8-fc25975b252c",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-ec670445-cf56-4ffd-a45d-0d82c72cca45",
-    "reason": "same-source overlap larger/lower-id retained (overlap=2.6529 m2, iou=0.038)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-026339b1-298c-4618-882f-27530eb89a13",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-15115b5f-c84c-4400-801d-963284ad580d",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0086 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-02a7fb13-436c-46e7-b146-1fb040e03f38",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-d7a79fcd-d4e4-4c4f-9c35-800a2c2a3967",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.6089 m2, iou=0.003)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-05e82b3f-7b8d-450d-95c0-5c62112bcb8c",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-66e5ad19-f744-4bc0-bd89-5e1c9289b516",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.7255 m2, iou=0.003)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-089ae840-8efd-403f-b238-ec41796a542e",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-10803da9-7bec-4328-8a70-2752dbdf172d",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0004 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-089ae840-8efd-403f-b238-ec41796a542e",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-9000d13e-9528-48f9-b57a-b0bcf9cf77e2",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.3604 m2, iou=0.009)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-0ee239e8-65d0-4dfd-9921-a4c036aee19e",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-d3c75fc0-a41a-4a9f-b922-f0b1b0eb4240",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.4029 m2, iou=0.002)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-106e52d5-07be-440e-9952-322cb706071e",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-5ec6c046-8f10-4558-b523-3701bf5c08df",
-    "reason": "same-source overlap larger/lower-id retained (overlap=3.6154 m2, iou=0.082)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-141360e6-a02a-4162-b3f8-c84059fb94d5",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-6ba3b87f-1ff7-4a80-b32b-cb994704a066",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.7595 m2, iou=0.006)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-14e7db90-80f8-4300-a17c-405064463625",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-679978e9-b420-4406-a8a6-48268051bc12",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.6110 m2, iou=0.017)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-1c650804-d5cb-446f-9e66-8a4e39154a9b",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-36d03763-fecf-45da-96aa-340a0fc9a644",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.6979 m2, iou=0.025)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-1e44676f-c649-4c35-9ac4-5d3ea9f28b5a",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e4831121-a95b-436c-8d4b-c12abb7be6ae",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.7109 m2, iou=0.007)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-25292ab7-b01b-4ce5-9601-6365996ba73d",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-53ba4298-7f43-4283-915f-b23bbf4ecdee",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.0318 m2, iou=0.000)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-2b652c1c-1cb4-47b8-8695-049a055cbfa2",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e17708a1-5190-401e-987b-07669c7a3fe6",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0013 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-2d5e1aa7-add7-4be9-bb3a-675d7a817d1d",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-0eae0bc6-61d2-403c-a332-6742e81b5784",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0241 m2)"
-  },
-  {
     "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-30a21ef4-18b1-46c3-8b0e-f79654e3501e",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-d5515307-92d0-4c54-8e06-9eec22026828",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.1699 m2, iou=0.009)"
+    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-ffcc2c10-0b6b-40f0-9731-633bca550114",
+    "reason": "same-source overlap larger/lower-id retained (overlap=0.6948 m2, iou=0.007)"
   },
   {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-335a737a-ae9d-451d-8026-5aa36ffee23f",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-992cc4cc-5de6-4f68-8840-05e6839f6b46",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0003 m2)"
+    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-329e68fb-d6aa-44cb-93d4-586326d2b1dc",
+    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-915bbcb7-b447-4892-8496-f3d97223ecda",
+    "reason": "same-source overlap larger/lower-id retained (overlap=3.0714 m2, iou=0.060)"
   },
   {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3642b926-cd1a-49a8-a5d0-7d137fbf9254",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-fee5bb0d-49cb-49b3-96fd-08e8ca4ad958",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0271 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3cf6a6bd-ff66-4832-92ed-9be15fb22885",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3642b926-cd1a-49a8-a5d0-7d137fbf9254",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0306 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3cf870ac-13b5-4266-b628-7f93a78ab95a",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-07c04c4f-fee5-413d-a856-58fb43a049b4",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.5692 m2, iou=0.005)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3cf870ac-13b5-4266-b628-7f93a78ab95a",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-2a85ce9a-a285-442b-b2a7-0099255c298c",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.7903 m2, iou=0.007)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3cf870ac-13b5-4266-b628-7f93a78ab95a",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-74a469a3-fd22-48d4-aec0-b16780055d8d",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.1442 m2, iou=0.002)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3f1f5b35-0130-48b6-999c-5de9a0f528bb",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-2f5c6753-a013-4922-a1dd-2cdc17c49e11",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0076 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3f1f5b35-0130-48b6-999c-5de9a0f528bb",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-9adbd34b-bd3b-4165-ab2a-84796818bdf0",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0066 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-44122030-2401-460d-b0e3-4a32308391a8",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-8cd9cbf5-4e4a-409d-8453-721fa29a9075",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0089 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-44908236-f341-4412-b96b-4674536266cf",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-f8893759-3f6b-4679-af17-0e0396ef5ad3",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.2164 m2, iou=0.003)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-505cebf4-4e0d-49a2-9612-3555fd0fa21f",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-a882524b-19f3-4d27-a237-b40ff6ab6a69",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0004 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-52c6a026-bf17-48b6-9dc5-34a3d7e6d8ad",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-92485d20-224c-4d9f-b1c0-fae8a56e6b00",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.3426 m2, iou=0.002)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-53f44eea-3d95-4928-b812-ea272102eec1",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-252c5fd6-96c4-425a-a4ec-080c940c954f",
-    "reason": "same-source overlap larger/lower-id retained (overlap=4.6162 m2, iou=0.040)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-54221f0b-8d8d-419b-93d2-a3431ce65ded",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-b1f098fb-a114-4121-9285-c05366955c48",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0037 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-565797a0-a972-4677-a308-6443e1fb2e84",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e3e77839-6b91-46e5-9965-f5615e9404bc",
-    "reason": "same-source overlap larger/lower-id retained (overlap=3.7507 m2, iou=0.013)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-571a023a-9346-4c9d-8ce1-3191110176ff",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-0edcdf1b-f4e5-4a63-a89b-0b4b2af2b2ce",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.8664 m2, iou=0.008)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-5a33da7a-c464-414a-80d9-fcebf85d0c7c",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-cda1a242-283d-429f-9443-599a9d23579e",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.1355 m2, iou=0.001)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-5a435bd2-9921-4be0-8b8f-dde9b9c03470",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-7552f38e-43e5-429c-bce0-1d903a05f773",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0025 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-5c500150-b61c-4eb2-b9a6-7b0d31911616",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e1a358a7-8741-40d5-baa8-14c71dead1e2",
-    "reason": "same-source overlap larger/lower-id retained (overlap=2.4203 m2, iou=0.026)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-5dce917f-c641-4a9d-8e63-2515d5624578",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-de1b970f-a41e-465a-9e4d-21a5900a274f",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.5789 m2, iou=0.003)"
+    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-4e5b9875-5a25-453f-908c-8fb13e7e5eb4",
+    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-2c9c41bb-e445-406d-8bca-7deef9768639",
+    "reason": "same-source overlap larger/lower-id retained (overlap=5.7053 m2, iou=0.034)"
   },
   {
     "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-5eac3b45-5eae-47b6-ac46-7544a744c202",
@@ -470,92 +261,9 @@
     "reason": "same-source overlap larger/lower-id retained (overlap=2.7762 m2, iou=0.086)"
   },
   {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-610a6b86-875e-4f63-abcc-987639547d12",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-548dc42b-d159-41ef-905d-591e8c5bba83",
-    "reason": "same-source overlap larger/lower-id retained (overlap=5.3823 m2, iou=0.083)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-63603aee-5cb7-4ac8-9294-c3284c10700e",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-0f28bac8-9f0d-41f2-b852-8dc4d1caef29",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0039 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-6431e031-3610-49d2-9d2c-1e3707149aea",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-026339b1-298c-4618-882f-27530eb89a13",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0139 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-6431e031-3610-49d2-9d2c-1e3707149aea",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-ce599d54-663d-482a-a9b9-fe3da9316844",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0006 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-668ba868-33cf-4201-a1c3-d8c7424b70a9",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-eba87ee2-a675-49bd-a62d-1479df1a7e87",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.7753 m2, iou=0.006)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-66c59bb3-76cc-4dd3-a9a7-c0421f4ce0fd",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-757476c6-a83f-49f1-b794-578502d1d4a8",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.2031 m2, iou=0.001)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-66c59bb3-76cc-4dd3-a9a7-c0421f4ce0fd",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-996637f5-4cb6-4da5-8377-d4110e291227",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.8643 m2, iou=0.002)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-66f87961-d7de-4b75-b851-2b03ef3fa461",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-69aa9e1e-4896-4287-b9e5-4f21345e4f80",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.7874 m2, iou=0.010)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-69e36879-f40b-4170-87b0-167508ead8c6",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-0f28bac8-9f0d-41f2-b852-8dc4d1caef29",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0140 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-6aec9e45-6404-42c4-b3c0-7919b995d533",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-81c7c813-7a8f-44bb-a14e-b8b6f0168b07",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0232 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-6be5d50e-7b1f-4752-ae0e-48b9d2f3c86e",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-81385d8d-8ff0-4e45-8e7d-5a98749d4c10",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0057 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-6fdbfbec-fa43-4633-9277-b2582866f4dc",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-875f98e9-c0c3-49a5-a03c-6158d892372e",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0043 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-701b8597-c0d8-438c-ae57-4251e01a2ae6",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-fc1e15d4-ef3e-444a-b450-86263745aec3",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.1106 m2, iou=0.001)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-71ca2f80-147e-4924-b3a0-f2e8cd2847a4",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-43d27209-a11d-4544-9a07-ec245f23ad36",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.2915 m2, iou=0.001)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-747bc1d5-cf94-44e2-ace8-535bdad741de",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-1647b59a-da49-422a-be95-7c33e5b116e3",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.1122 m2, iou=0.001)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-747bc1d5-cf94-44e2-ace8-535bdad741de",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-541bd02d-8050-4593-8d10-8864309d7f6e",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0113 m2)"
+    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-792bca01-3a21-44c4-8967-9bd521844915",
+    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-cd8377cf-d971-4275-a909-42fd1df61bf3",
+    "reason": "same-source overlap larger/lower-id retained (overlap=2.3569 m2, iou=0.010)"
   },
   {
     "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-7952e79d-6fbd-4ed0-9069-f8e0f7ad20b9",
@@ -563,50 +271,9 @@
     "reason": "same-source overlap larger/lower-id retained (overlap=1.6282 m2, iou=0.034)"
   },
   {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-7952e79d-6fbd-4ed0-9069-f8e0f7ad20b9",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e3e5e5ff-2213-4678-8ce8-88f3b047467b",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.2594 m2, iou=0.004)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-79d5b42e-9f8e-4cb5-971a-0075ddd93994",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3413fc88-8ed0-4c7d-9a11-c46c231ca224",
-    "reason": "same-source overlap larger/lower-id retained (overlap=3.2360 m2, iou=0.004)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-7aa09a40-4fcb-4983-b5e2-9844b6c432b9",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-025f7c6c-96f8-4947-86a7-30fa480293b1",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.3056 m2, iou=0.001)"
-  },
-  {
     "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-7c8bf786-41a2-4bd8-b9d6-5ba802b3fc77",
     "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-666c7cac-52e9-4570-b314-a9792d6f2f91",
     "reason": "same-source overlap larger/lower-id retained (overlap=2.4590 m2, iou=0.024)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-7c8bf786-41a2-4bd8-b9d6-5ba802b3fc77",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-9adbd34b-bd3b-4165-ab2a-84796818bdf0",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0006 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-7cfb6129-c366-4842-b52f-fd482f345f08",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-ff6630d7-424e-4468-a1e2-75224e4224fe",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.1599 m2, iou=0.003)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-800b8305-c632-4e07-8454-6b9cf580c62b",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-4f04fa64-8e45-4beb-9c3f-60bca3b3ba4a",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.0585 m2, iou=0.000)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-818ada36-af6a-4f59-8057-deb320e2cd01",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3d295ff8-34c5-4dcd-9372-a7acf1dcc547",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.9730 m2, iou=0.011)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-845d8b51-9eb2-4fd5-b4b7-b30bb6810a87",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-191de5b7-8582-4637-8d3e-364629547898",
-    "reason": "same-source overlap larger/lower-id retained (overlap=3.1045 m2, iou=0.020)"
   },
   {
     "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-86362087-c704-490c-843c-936eb0ebc8ee",
@@ -614,107 +281,14 @@
     "reason": "same-source overlap larger/lower-id retained (overlap=1.2777 m2, iou=0.046)"
   },
   {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-88207812-9094-44cc-8cc3-6dd2765174bc",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-b6ce6a40-f98f-49ed-abfc-6a2716cd629c",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0122 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-8f09f0f1-8e7f-4347-865a-c5e023f200b9",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-14e7db90-80f8-4300-a17c-405064463625",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0041 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-8f09f0f1-8e7f-4347-865a-c5e023f200b9",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-40e25b51-9a40-435c-ba47-f53256126720",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0356 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-8f54aacf-ac5b-4aa5-bcfd-f317e9ff4500",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-bc6501fc-03ce-4c79-bb82-842dfd49997f",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.8770 m2, iou=0.016)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-941002fb-68e0-4c6f-91cc-51bb8b705fa9",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-52c08548-d9f0-4c59-bb6f-147b90f11dbe",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0050 m2)"
-  },
-  {
     "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-94585d54-0b29-43d0-99f4-1820a7866066",
     "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-407e77e6-031c-460a-b89e-1d8cd480311f",
     "reason": "same-source overlap larger/lower-id retained (overlap=0.0301 m2, iou=0.001)"
   },
   {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-995fd3fb-03d9-4892-b14e-1ab86245b279",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-8e0a9dd1-9ff6-444f-80f3-1c33cfddd78e",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0024 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-9b162b93-c743-48d7-a4bc-bd9ddde81885",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e9f5a476-76cc-464f-9d99-a4b804372e0e",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0060 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-a07abfb7-4d55-4595-8155-4805c27e208a",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-edc53f2f-471f-4a83-87a6-de49b8f42a2c",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0356 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-a1510cfa-20a3-4b53-b9aa-c0aeea13ef95",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e0e5903d-1d95-4fbc-addb-f8e8db06a7dd",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0008 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-a1510cfa-20a3-4b53-b9aa-c0aeea13ef95",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e9f5a476-76cc-464f-9d99-a4b804372e0e",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0018 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-a18afc7c-5638-47d7-8053-b069dc5fd00d",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-c793d0cc-85dd-41b0-af23-82bcc91694d4",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.4614 m2, iou=0.001)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-a901f212-a7a6-497c-b2ca-f440df962f22",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-11800ede-2133-4fd8-99e9-5b61282c1002",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0281 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-a9a95fcc-631d-45fc-b4d1-50104e5d306f",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-f6f339ff-4d2d-4fac-a3ac-e6c45b9bf57d",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0304 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-ab2c34b8-a68e-4624-995b-29d6b6dc976f",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-37b8973f-1b32-43f0-b95d-722ed6d8a9c7",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0014 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-ac307339-8fb4-4c25-918a-b37771becdee",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-b7389f62-61d9-4dc8-8172-90c39097d4fc",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0020 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-b1e9c1da-67a4-4ff6-94c8-c2a8564aaeba",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-40ba47fc-1c81-433f-b7ce-188d22008fac",
-    "reason": "same-source overlap larger/lower-id retained (overlap=6.3221 m2, iou=0.044)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-b42c1665-cbd1-4f56-bbd9-3504351bbcc7",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-30c14da8-e61a-4cd1-8ba8-7236f4ba5a74",
-    "reason": "same-source overlap larger/lower-id retained (overlap=2.0082 m2, iou=0.015)"
+    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-b4758757-e19a-4919-953c-5c34d2d59154",
+    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-8cd05ffc-2e9b-489f-843e-3c0c27a3b15e",
+    "reason": "same-source overlap larger/lower-id retained (overlap=2.5284 m2, iou=0.072)"
   },
   {
     "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-b48aed07-f7bd-4da4-a899-748031513060",
@@ -722,120 +296,9 @@
     "reason": "same-source overlap larger/lower-id retained (overlap=2.5021 m2, iou=0.010)"
   },
   {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-b48aed07-f7bd-4da4-a899-748031513060",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e94e5111-7bda-416b-8db5-526dd59d24e6",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.3687 m2, iou=0.001)"
-  },
-  {
     "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-b6ce6a40-f98f-49ed-abfc-6a2716cd629c",
     "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-52156a41-36ca-4ff3-877f-a37d0d212495",
     "reason": "same-source overlap larger/lower-id retained (overlap=2.8103 m2, iou=0.117)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-b7389f62-61d9-4dc8-8172-90c39097d4fc",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-a04d1ae4-4b6f-4dc4-a295-8fb1765b2ff8",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.0409 m2, iou=0.021)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-b76e3002-0e7a-4444-b526-df1652fef03b",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-03a6de5a-86e5-4382-9eba-f779256ee94f",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.6604 m2, iou=0.032)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-bacb8b6f-f2bf-4377-acc8-281e07b27d44",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-6ab0c1bf-3eb4-434c-81c5-fe5166425a85",
-    "reason": "same-source overlap larger/lower-id retained (overlap=2.4619 m2, iou=0.007)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-bacb8b6f-f2bf-4377-acc8-281e07b27d44",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-946580b1-9173-4bfe-9d2e-33fa20c4e561",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.0394 m2, iou=0.004)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-bd1e5685-2fde-44d9-9f04-58f6092d7f0b",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-c0c36f66-c4ed-4099-8478-0e2d93fb12d2",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.1553 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-c3b7c7a4-c182-4724-9f9b-5e35f3d25d5f",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-5e95fd0e-b1eb-4eb7-8d13-b5e7712194b7",
-    "reason": "same-source overlap larger/lower-id retained (overlap=2.2025 m2, iou=0.016)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-c3b7c7a4-c182-4724-9f9b-5e35f3d25d5f",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-698b1d8f-ca47-4412-837e-4c62435a6664",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0447 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-c3b7c7a4-c182-4724-9f9b-5e35f3d25d5f",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-a6f7bce2-371a-43d2-a75a-52887a37db98",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0152 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-c62133dc-aee2-452d-8392-7af50330664d",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e4f56d25-b3e5-4cec-be03-c7e469e82b1f",
-    "reason": "same-source overlap larger/lower-id retained (overlap=2.8817 m2, iou=0.025)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-c87ca670-a4e9-4182-a8b1-0509dc034883",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-cdbddf96-826a-48f2-a58e-9f37ac214963",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0039 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-cdb09d1b-0222-4ed4-b0d9-a0569e653c2c",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3cae7591-68fc-456c-860a-446ff3590a33",
-    "reason": "same-source overlap larger/lower-id retained (overlap=2.1294 m2, iou=0.007)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-d1b4c5b6-3d84-4322-9cea-7f97def26476",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-4a675afd-b996-4036-b7f5-75e12fd197f0",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.6203 m2, iou=0.012)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-d7b2175b-d4ce-4280-90e4-5a39eb6229c6",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-dc9c3203-df82-4593-84d3-83221f6e023a",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0003 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-d7f8f94e-213e-45d0-9614-d5edd8ae86fc",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-387c00a4-7571-4bd3-9e3f-1f50d8d596ca",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0155 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-d7f8f94e-213e-45d0-9614-d5edd8ae86fc",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-60929f54-b363-447e-96ae-42415fb1412c",
-    "reason": "same-source overlap larger/lower-id retained (overlap=3.5201 m2, iou=0.019)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-d7f8f94e-213e-45d0-9614-d5edd8ae86fc",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-8276c4f1-796f-441d-968c-da3d9e56ced1",
-    "reason": "same-source overlap larger/lower-id retained (overlap=2.4116 m2, iou=0.014)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-dae5fe75-2113-4046-923c-3e32c01765d6",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-d10e8a42-324d-4963-8bf6-2d3d7b8ae134",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.9896 m2, iou=0.010)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-dc103dec-01dd-4b67-81b1-5c3f1632d46b",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3bc8cc3a-5a13-4126-ae3a-82dcd6e31e0a",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.0917 m2, iou=0.007)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-dc103dec-01dd-4b67-81b1-5c3f1632d46b",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-670f9bd4-df42-4a0c-bece-14d2c52de175",
-    "reason": "same-source overlap larger/lower-id retained (overlap=4.7366 m2, iou=0.032)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-dd0b21ee-ca3e-430b-b341-5b9939651bf4",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-af23fac9-071b-47e9-ba65-b1ab36296786",
-    "reason": "same-source overlap larger/lower-id retained (overlap=4.0345 m2, iou=0.035)"
   },
   {
     "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-dd0b21ee-ca3e-430b-b341-5b9939651bf4",
@@ -843,111 +306,8 @@
     "reason": "same-source overlap larger/lower-id retained (overlap=1.3166 m2, iou=0.018)"
   },
   {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e213ce3c-a140-4c9b-90e8-b397aecd301f",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-f9dc01de-31ef-479e-9aab-e5b61e766cbe",
-    "reason": "same-source overlap larger/lower-id retained (overlap=2.8425 m2, iou=0.061)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e2aff504-1426-4457-8874-a23f1806c5d3",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-65689534-2e60-42ee-9ab7-872699e29504",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0304 m2)"
-  },
-  {
     "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e349d5c9-6e65-42f8-aae9-af59b4970c93",
     "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-28a9322e-9e8a-44d1-8088-491510dcf084",
     "reason": "same-source overlap larger/lower-id retained (overlap=1.4299 m2, iou=0.006)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e368613f-f992-4584-b610-d108373bfe86",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-25eee9d9-2060-4d09-9607-6db5c5166f12",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.3163 m2, iou=0.001)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e368613f-f992-4584-b610-d108373bfe86",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-7811c5d8-b019-4843-b70d-4fdacd5368c7",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0080 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e368613f-f992-4584-b610-d108373bfe86",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-ce071256-9748-4298-b61d-4d9e8132a4ef",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.7813 m2, iou=0.003)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e39cae29-df5e-4d70-a3e4-8d3ca6c9fa2c",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-c87ca670-a4e9-4182-a8b1-0509dc034883",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0021 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e4a4a091-34a2-4efa-b6ee-15312fab11c0",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-497ea840-94a4-459a-b4c2-c3faa1f21b00",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.4918 m2, iou=0.004)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e4a4a091-34a2-4efa-b6ee-15312fab11c0",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e0b11565-102c-41b3-9de6-6078ee4d28b0",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.3621 m2, iou=0.002)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e5248b3a-9071-46e5-be08-0fe66ffd040a",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-d3c7d4dd-3641-41c5-8968-3c6a212ac638",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.0741 m2, iou=0.003)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-e8148ebd-23d4-4ff2-913f-cd24ca0980cb",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-0407a4a8-f258-4256-ae11-897b962d8cc5",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.0527 m2, iou=0.003)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-edc53f2f-471f-4a83-87a6-de49b8f42a2c",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-7773785f-a368-48d4-b7b2-8046179fe966",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0415 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-ee02f827-731c-467d-aa12-ca5306d7f71d",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-d8987e5d-8324-4603-8c1c-4f768fa1da10",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0483 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-f1a143e2-6fb6-4615-8d52-6145f018dbdc",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-3d11d1f3-1fde-437c-97c6-1a8d49c6111b",
-    "reason": "same-source overlap larger/lower-id retained (overlap=1.1846 m2, iou=0.005)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-f52b1297-0c9e-4d57-92ec-0389f6a3e5cd",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-385d8091-3a14-4309-a01a-902d0fdf55cd",
-    "reason": "same-source overlap larger/lower-id retained (overlap=0.4591 m2, iou=0.001)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-f5c9bfc7-ebb3-48d2-9c64-764c105610c0",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-5418581e-d6a8-4fec-a82b-4597ad7eb1e5",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0004 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-f65ec908-81ea-4f48-bdf5-91adc740a54d",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-4f498b80-2536-40c1-a8ae-2dc1656ac239",
-    "reason": "same-source overlap larger/lower-id retained (overlap=5.9217 m2, iou=0.035)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-f9b5316b-5a79-4ad7-b80a-c9dff2500b4b",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-8cd9cbf5-4e4a-409d-8453-721fa29a9075",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0087 m2)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-fdb88adf-0c8b-49bf-b2f7-90649722c29c",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-083ef43a-fa11-4e8c-8c33-0146e2ccb520",
-    "reason": "same-source overlap larger/lower-id retained (overlap=2.1405 m2, iou=0.006)"
-  },
-  {
-    "primaryBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-ff8c0688-d008-49b1-a466-f6ef2381f95c",
-    "duplicateBuildingId": "building-overture-2026-11-18-open-buildin-46a48dcd-8ec3524f-fef7-4b6c-87e3-30015bc507fe",
-    "action": "keep-both",
-    "reason": "same-source party-wall graze separated by massing inset (overlap=0.0203 m2)"
   }
 ]

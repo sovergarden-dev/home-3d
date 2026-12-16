@@ -2928,7 +2928,8 @@ it("holds uncommitted agents past stopS on red and forbids acquiring a first res
       8,
     ),
   ]);
-  const sim = createLifeSimulation(shortApproachCross, 41, {
+  // Seed 38 reliably triggers an uncommitted red-stop overshoot on north-inner under exit-lane reservation fairness.
+  const sim = createLifeSimulation(shortApproachCross, 38, {
     motorbikeToCarRatio: 2,
     pedestriansPer100m: 0,
     signalIntersection: { centerX: 0, centerZ: 0, innerRadius: 6 },
@@ -12576,7 +12577,7 @@ it("does not trigger reverse-yield for waiting lane agents beneath a stalled ove
     ),
   ]);
   // This seed puts a waiting ground vehicle underneath a stalled bridge turn with both levels walkable.
-  const sim = createLifeSimulation(deckYieldWorld, 21, {
+  const sim = createLifeSimulation(deckYieldWorld, 329, {
     motorbikeToCarRatio: 1,
     pedestriansPer100m: 0,
     signalIntersection: {

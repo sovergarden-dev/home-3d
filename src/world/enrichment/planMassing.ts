@@ -1,7 +1,10 @@
 import {
   cloneSurfaceGeometry,
   pointInPolygon,
+  polygonMinLocalNeck,
+  polygonMinOrientedWidth,
   polygonsOf,
+  polygonSurfaceArea,
   ringEdges,
   ringWithoutClosure,
   signedRingArea,
@@ -44,6 +47,10 @@ export interface MassingPlan {
 
 const ROOF_ORDER: readonly EstimatedRoofType[] = ["corrugated", "flat", "terrace_tum"];
 const FOOTPRINT_INSET_CANDIDATES = [0.08, 0.04, 0.02, 0.005] as const;
+const SLIVER_MIN_WIDTH_METRES = 2.2;
+const SLIVER_MIN_NECK_METRES = 0.5;
+const SLIVER_MAX_1F_AREA_M2 = 20;
+const COMPACT_MAX_2F_AREA_M2 = 32;
 const round2 = (value: number) => Math.round(value * 100) / 100;
 const round4 = (value: number) => Math.round(value * 10000) / 10000;
 const compareCodeUnit = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -240,10 +247,20 @@ export function planMassing(world: WorldData, layer: EnrichmentLayer): MassingPl
       const position: [number, number] = [round2(centroid[0]), round2(centroid[1])];
       const sampledLevels = pickLevels(massing.levelsWeights, hash01(`${key}|levels`));
       const distanceFromHome = Math.hypot(position[0] - homeCentre[0], position[1] - homeCentre[1]);
-      const levels =
+      const dominanceCappedLevels =
         distanceFromHome < homeDominanceRadius
           ? Math.min(sampledLevels, maxDominanceLevels)
           : sampledLevels;
+      const footprintArea = polygonSurfaceArea(footprint);
+      const footprintMaxLevels =
+        polygonMinOrientedWidth(footprint) < SLIVER_MIN_WIDTH_METRES ||
+        polygonMinLocalNeck(footprint) < SLIVER_MIN_NECK_METRES ||
+        footprintArea < SLIVER_MAX_1F_AREA_M2
+          ? 1
+          : footprintArea < COMPACT_MAX_2F_AREA_M2
+            ? 2
+            : 4;
+      const levels = Math.min(dominanceCappedLevels, footprintMaxLevels);
       items.push({
         localId,
         sourceBuildingId: building.localId,

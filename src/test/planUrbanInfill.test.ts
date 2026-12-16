@@ -59,7 +59,7 @@ function canonicalJson(value: unknown): string {
     .join(",")}}`;
 }
 
-const INFILL_GOLDEN_SHA256 = "cc069f2708dbe25a413d7b2ffd022ae922f93b213bb83d8ba6e955a4d2912c0e";
+const INFILL_GOLDEN_SHA256 = "77f0934798c4284f4fdc01cab37437fbb4e2c51c9fec59884aef4658d14bb5a2";
 
 function pushRibbonEnvelopes(
   edgeA: readonly [number, number][],
@@ -234,14 +234,14 @@ describe("planUrbanInfill", () => {
     expect(JSON.stringify(HOME_ENRICHMENT)).toBe(layerBefore);
 
     expect(plan.origin).toBe("estimated_infill");
-    expect(plan.items).toHaveLength(148);
+    expect(plan.items).toHaveLength(116);
     expect(plan.countsBySector).toEqual({
-      NW_across_cvl: 25,
-      SW_across_cvl: 40,
-      NW_outer_180_280: 17,
-      SW_outer_180_280: 15,
-      NE_outer_180_280: 19,
-      SE_outer_180_280: 32,
+      NW_across_cvl: 13,
+      SW_across_cvl: 34,
+      NW_outer_180_280: 11,
+      SW_outer_180_280: 11,
+      NE_outer_180_280: 17,
+      SE_outer_180_280: 30,
     });
     expect(plan.countsByRejection.hitsBuildingOrLot).toBeGreaterThan(0);
     expect(plan.countsByRejection.outsideMaskOrDisk).toBeGreaterThan(0);

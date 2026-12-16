@@ -1,40 +1,40 @@
 {
   "datasetRevision": "h6-osm-overture-focal-300m-2026-12-02",
-  "packageSha256": "778326b86efb27bca93b269a2809b80325b02fcdac12de794f27cdb2ff4c975a",
+  "packageSha256": "3b02f761ea3459d6eb5f0e40867cc7f2abb5305c503593408cce4070b1ad19c7",
   "home58Sha256": "29ff79f01050d310f13d61aebe0bfd3b7b4c8cca9b3706da37cccaaffd2af4ac",
   "roads": 138,
   "lots": 0,
   "buildings": {
-    "total": 742,
+    "total": 931,
     "bySource": {
       "survey": 15,
-      "osm": 307,
-      "overture": 6,
-      "open_buildings": 414
+      "osm": 368,
+      "overture": 7,
+      "open_buildings": 541
     },
     "ringCounts": {
-      "0_180": 267,
-      "180_280": 338,
-      "280_300": 102,
-      "crossing_gt300_centroid": 35
+      "0_180": 333,
+      "180_280": 429,
+      "280_300": 127,
+      "crossing_gt300_centroid": 42
     },
     "ringAreasM2": {
-      "0_180": 30966.27,
-      "180_280": 43632.44,
-      "280_300": 12065.83,
-      "crossing_gt300_centroid": 9475.97
+      "0_180": 37632.61,
+      "180_280": 52292.54,
+      "280_300": 13920.22,
+      "crossing_gt300_centroid": 10990.42
     },
     "quadrantsCore180": {
-      "NE": 98,
-      "NW": 53,
-      "SE": 58,
-      "SW": 58
+      "NE": 112,
+      "NW": 75,
+      "SE": 73,
+      "SW": 73
     },
     "quadrantsAll": {
-      "NE": 253,
-      "NW": 132,
-      "SE": 182,
-      "SW": 175
+      "NE": 309,
+      "NW": 184,
+      "SE": 220,
+      "SW": 218
     }
   },
   "filters": {
@@ -45,11 +45,13 @@
         "normalizedInput": 529
       },
       "input": 529,
-      "kept": 307,
+      "kept": 368,
+      "clippedRecovered": 61,
+      "partyWallTrimmed": 7,
       "dropped": {
         "outside300m": 142,
         "invalidGeometry": 0,
-        "roadIntrusion": 69,
+        "roadIntrusion": 8,
         "focalOverlap": 11,
         "homeExclusion": 0
       }
@@ -62,6 +64,8 @@
       },
       "input": 15,
       "kept": 7,
+      "clippedRecovered": 0,
+      "partyWallTrimmed": 1,
       "dropped": {
         "outside300m": 8,
         "invalidGeometry": 0,
@@ -77,18 +81,20 @@
         "normalizedInput": 967
       },
       "input": 967,
-      "kept": 542,
+      "kept": 602,
+      "clippedRecovered": 60,
+      "partyWallTrimmed": 154,
       "dropped": {
         "outside300m": 342,
         "invalidGeometry": 0,
-        "roadIntrusion": 69,
+        "roadIntrusion": 9,
         "focalOverlap": 14,
         "homeExclusion": 0
       }
     }
   },
   "conflation": {
-    "resolvedCount": 180,
+    "resolvedCount": 62,
     "unresolvedCount": 0
   },
   "inputs": {
@@ -96,7 +102,7 @@
     "osmBuildingsSha256": "e0e7ee36c56877f58a9d9c91d0b9c37372d602b97119690a7c1d7725ee755f9e",
     "overtureMsSha256": "10d777604568bb44adfef59c1790ba5f32af084244021e166f5dcc7bbc8c5185",
     "openBuildingsSha256": "650ff6ec2e9f929afb9b8cf6879fb7c2a3fa0d566ede7336fe950b2407e0582e",
-    "conflationRulesSha256": "5bf95e620f007316e6d960c4c2828d23ca9fa82576b4b9e91c844379818c9df4",
+    "conflationRulesSha256": "6c8d541954937e3a6032d968475a17b22e77a63cfc49402917c0c1c38e5a11f8",
     "enrichmentMassingInputsSha256": "990b713e2c89b407e5034bd9f6f70f615d4ce6567b4654bdcfe049d7a61439fd"
   },
   "inputReleases": {
@@ -110,6 +116,23 @@
     "retainDiskRadiusMetres": 300,
     "openBuildingsMinConfidence": 0.7,
     "roadQuarantineRule": "centroidInsideRoad || unionRoadOverlapFraction >= 0.35 || bridgeSidewalkOverlapAreaM2 > 1e-4 || nonAlleyOrServiceVehicleLaneOrConnectorHit || (anyVehicleLaneOrConnectorHit && unionRoadOverlapAreaM2 >= 1.0)",
+    "roadClipRecovery": {
+      "clearanceMetres": 0.05,
+      "minAreaM2": 14,
+      "minRetainedFraction": 0.25,
+      "minOrientedWidthMetres": 1.8,
+      "minLocalNeckMetres": 0.5,
+      "snapGridMetres": 0.0001
+    },
+    "partyWallTrimRecovery": {
+      "maxOverlapFraction": 0.25,
+      "clearanceMetres": 0.02,
+      "minAreaM2": 14,
+      "minCumulativeRetainedFraction": 0.5,
+      "minOrientedWidthMetres": 1.8,
+      "minLocalNeckMetres": 0.5,
+      "snapGridMetres": 0.0001
+    },
     "homeExclusionRadiusMetres": 12,
     "precedence": [
       "survey",

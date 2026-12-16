@@ -5,7 +5,6 @@ import {
   pitchedRoofSliceAt,
   renderedBuildingElementTopElevation,
   renderedRoofAllowance,
-  surfaceBounds,
   type PitchedRoofPrism,
   type VerticalMassingElement,
 } from "@/world/geometry";
@@ -311,6 +310,10 @@ const connectorsConflict = (
     const az0 = cA.pts[i * 2 + 1]!;
     const ax1 = cA.pts[(i + 1) * 2]!;
     const az1 = cA.pts[(i + 1) * 2 + 1]!;
+    const axMin = (ax0 < ax1 ? ax0 : ax1) - pad;
+    const axMax = (ax0 > ax1 ? ax0 : ax1) + pad;
+    const azMin = (az0 < az1 ? az0 : az1) - pad;
+    const azMax = (az0 > az1 ? az0 : az1) + pad;
     const atx = cA.tans[i * 2]!;
     const atz = cA.tans[i * 2 + 1]!;
     for (let j = startJ; j < 4; j++) {
@@ -328,6 +331,14 @@ const connectorsConflict = (
       if (j === startJ && firstT > 0) {
         bx0 += (bx1 - bx0) * firstT;
         bz0 += (bz1 - bz0) * firstT;
+      }
+      if (
+        (bx0 > bx1 ? bx0 : bx1) < axMin ||
+        (bx0 < bx1 ? bx0 : bx1) > axMax ||
+        (bz0 > bz1 ? bz0 : bz1) < azMin ||
+        (bz0 < bz1 ? bz0 : bz1) > azMax
+      ) {
+        continue;
       }
       const dSq = segSegDistSq(ax0, az0, ax1, az1, bx0, bz0, bx1, bz1);
       if (dSq >= crossThreshSq) continue;
@@ -434,11 +445,196 @@ export function isBoxDisjoint(
 }
 
 interface SafePoseSolid {
+  id: number;
   geometry: SurfaceGeometry;
-  bounds: ReturnType<typeof surfaceBounds> | null;
+  hasBounds: boolean;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  hasObb: boolean;
+  obbCx: number;
+  obbCz: number;
+  obbCos: number;
+  obbSin: number;
+  obbHalfL: number;
+  obbHalfW: number;
   minY: number;
   maxY: number;
   roofPrism?: PitchedRoofPrism;
+}
+
+const SAFE_POSE_OBB_PAD = 1e-5;
+
+function buildSafePoseSolid(
+  id: number,
+  geometry: SurfaceGeometry,
+  minY: number,
+  maxY: number,
+  roofPrism?: PitchedRoofPrism,
+): SafePoseSolid {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  let hasVerts = false;
+  let edgeDx = 0;
+  let edgeDz = 0;
+  let maxEdgeLenSq = 0;
+
+  if (geometry.type === "Polygon") {
+    const rings = geometry.coordinates;
+    const outer = rings[0];
+    if (outer && outer.length >= 2) {
+      for (let i = 0; i < outer.length; i++) {
+        const a = outer[i]!;
+        const b = outer[(i + 1) % outer.length]!;
+        const dx = b[0] - a[0];
+        const dz = b[1] - a[1];
+        const lenSq = dx * dx + dz * dz;
+        if (lenSq > maxEdgeLenSq) {
+          maxEdgeLenSq = lenSq;
+          edgeDx = dx;
+          edgeDz = dz;
+        }
+      }
+    }
+    for (let ri = 0; ri < rings.length; ri++) {
+      const ring = rings[ri]!;
+      for (let vi = 0; vi < ring.length; vi++) {
+        const pt = ring[vi]!;
+        const px = pt[0];
+        const pz = pt[1];
+        hasVerts = true;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (pz < minZ) minZ = pz;
+        if (pz > maxZ) maxZ = pz;
+      }
+    }
+  } else {
+    const polys = geometry.coordinates;
+    const outer = polys[0]?.[0];
+    if (outer && outer.length >= 2) {
+      for (let i = 0; i < outer.length; i++) {
+        const a = outer[i]!;
+        const b = outer[(i + 1) % outer.length]!;
+        const dx = b[0] - a[0];
+        const dz = b[1] - a[1];
+        const lenSq = dx * dx + dz * dz;
+        if (lenSq > maxEdgeLenSq) {
+          maxEdgeLenSq = lenSq;
+          edgeDx = dx;
+          edgeDz = dz;
+        }
+      }
+    }
+    for (let pi = 0; pi < polys.length; pi++) {
+      const rings = polys[pi]!;
+      for (let ri = 0; ri < rings.length; ri++) {
+        const ring = rings[ri]!;
+        for (let vi = 0; vi < ring.length; vi++) {
+          const pt = ring[vi]!;
+          const px = pt[0];
+          const pz = pt[1];
+          hasVerts = true;
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (pz < minZ) minZ = pz;
+          if (pz > maxZ) maxZ = pz;
+        }
+      }
+    }
+  }
+
+  const hasBounds =
+    hasVerts &&
+    Number.isFinite(minX) &&
+    Number.isFinite(maxX) &&
+    Number.isFinite(minZ) &&
+    Number.isFinite(maxZ);
+
+  let hasObb = false;
+  let obbCx = 0;
+  let obbCz = 0;
+  let obbCos = 1;
+  let obbSin = 0;
+  let obbHalfL = 0;
+  let obbHalfW = 0;
+  if (hasBounds && !roofPrism && maxEdgeLenSq > 1e-12) {
+    const invLen = 1 / Math.sqrt(maxEdgeLenSq);
+    const cb = edgeDx * invLen;
+    const sb = edgeDz * invLen;
+    let minU = Infinity;
+    let maxU = -Infinity;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    if (geometry.type === "Polygon") {
+      const rings = geometry.coordinates;
+      for (let ri = 0; ri < rings.length; ri++) {
+        const ring = rings[ri]!;
+        for (let vi = 0; vi < ring.length; vi++) {
+          const pt = ring[vi]!;
+          const u = pt[0] * cb + pt[1] * sb;
+          const v = -pt[0] * sb + pt[1] * cb;
+          if (u < minU) minU = u;
+          if (u > maxU) maxU = u;
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+      }
+    } else {
+      const polys = geometry.coordinates;
+      for (let pi = 0; pi < polys.length; pi++) {
+        const rings = polys[pi]!;
+        for (let ri = 0; ri < rings.length; ri++) {
+          const ring = rings[ri]!;
+          for (let vi = 0; vi < ring.length; vi++) {
+            const pt = ring[vi]!;
+            const u = pt[0] * cb + pt[1] * sb;
+            const v = -pt[0] * sb + pt[1] * cb;
+            if (u < minU) minU = u;
+            if (u > maxU) maxU = u;
+            if (v < minV) minV = v;
+            if (v > maxV) maxV = v;
+          }
+        }
+      }
+    }
+    const midU = 0.5 * (minU + maxU);
+    const midV = 0.5 * (minV + maxV);
+    obbCx = midU * cb - midV * sb;
+    obbCz = midU * sb + midV * cb;
+    obbCos = cb;
+    obbSin = sb;
+    obbHalfL = 0.5 * (maxU - minU) + SAFE_POSE_OBB_PAD;
+    obbHalfW = 0.5 * (maxV - minV) + SAFE_POSE_OBB_PAD;
+    hasObb =
+      Number.isFinite(obbCx) &&
+      Number.isFinite(obbCz) &&
+      Number.isFinite(obbHalfL) &&
+      Number.isFinite(obbHalfW);
+  }
+
+  return {
+    id,
+    geometry,
+    hasBounds,
+    minX,
+    maxX,
+    minZ,
+    maxZ,
+    hasObb,
+    obbCx,
+    obbCz,
+    obbCos,
+    obbSin,
+    obbHalfL,
+    obbHalfW,
+    minY,
+    maxY,
+    ...(roofPrism ? { roofPrism } : {}),
+  };
 }
 
 export function createWorldSafePose(
@@ -452,14 +648,7 @@ export function createWorldSafePose(
     maxY: number,
     roofPrism?: PitchedRoofPrism,
   ) => {
-    const rings = geometry.type === "Polygon" ? geometry.coordinates : geometry.coordinates.flat();
-    solidBounds.push({
-      geometry,
-      bounds: rings.some((ring) => ring.length > 0) ? surfaceBounds(geometry) : null,
-      minY,
-      maxY,
-      ...(roofPrism ? { roofPrism } : {}),
-    });
+    solidBounds.push(buildSafePoseSolid(solidBounds.length, geometry, minY, maxY, roofPrism));
   };
   const pushSolidWithRoof = (
     geometry: SurfaceGeometry,
@@ -544,37 +733,80 @@ export function createWorldSafePose(
     pushSolid(lot.geometry, WORLD_GROUND_SURFACE_Y - 0.5, lotMaxY);
   }
   if (solidBounds.length === 0) return () => true;
-  const gridCell = 10;
-  const solidGrid = new Map<number, Map<number, SafePoseSolid[]>>();
+  const gridCell = 6;
+  const invGridCell = 1 / gridCell;
   const unboundedSolids: SafePoseSolid[] = [];
-  for (const entry of solidBounds) {
-    if (!entry.bounds) {
+  let worldMinX = Infinity;
+  let worldMaxX = -Infinity;
+  let worldMinZ = Infinity;
+  let worldMaxZ = -Infinity;
+  let boundedCount = 0;
+  for (let i = 0; i < solidBounds.length; i++) {
+    const entry = solidBounds[i]!;
+    if (!entry.hasBounds) {
       unboundedSolids.push(entry);
       continue;
     }
-    const minGx = Math.floor(entry.bounds.minX / gridCell);
-    const maxGx = Math.floor(entry.bounds.maxX / gridCell);
-    const minGz = Math.floor(entry.bounds.minZ / gridCell);
-    const maxGz = Math.floor(entry.bounds.maxZ / gridCell);
-    for (let gx = minGx; gx <= maxGx; gx++) {
-      let col = solidGrid.get(gx);
-      if (!col) {
-        col = new Map<number, SafePoseSolid[]>();
-        solidGrid.set(gx, col);
+    boundedCount++;
+    if (entry.minX < worldMinX) worldMinX = entry.minX;
+    if (entry.maxX > worldMaxX) worldMaxX = entry.maxX;
+    if (entry.minZ < worldMinZ) worldMinZ = entry.minZ;
+    if (entry.maxZ > worldMaxZ) worldMaxZ = entry.maxZ;
+  }
+  const gridMinGx = boundedCount > 0 ? Math.floor(worldMinX * invGridCell) : 0;
+  const gridMaxGx = boundedCount > 0 ? Math.floor(worldMaxX * invGridCell) : -1;
+  const gridMinGz = boundedCount > 0 ? Math.floor(worldMinZ * invGridCell) : 0;
+  const gridMaxGz = boundedCount > 0 ? Math.floor(worldMaxZ * invGridCell) : -1;
+  const gridSpanX = gridMaxGx - gridMinGx + 1;
+  const gridSpanZ = gridMaxGz - gridMinGz + 1;
+  const useFlatGrid =
+    boundedCount > 0 && gridSpanX > 0 && gridSpanZ > 0 && gridSpanX * gridSpanZ <= 250000;
+  const flatGrid: (SafePoseSolid[] | undefined)[] | null = useFlatGrid
+    ? new Array<SafePoseSolid[] | undefined>(gridSpanX * gridSpanZ)
+    : null;
+  const solidGrid = useFlatGrid ? null : new Map<number, Map<number, SafePoseSolid[]>>();
+  for (let i = 0; i < solidBounds.length; i++) {
+    const entry = solidBounds[i]!;
+    if (!entry.hasBounds) continue;
+    const minGx = Math.floor(entry.minX * invGridCell);
+    const maxGx = Math.floor(entry.maxX * invGridCell);
+    const minGz = Math.floor(entry.minZ * invGridCell);
+    const maxGz = Math.floor(entry.maxZ * invGridCell);
+    if (flatGrid) {
+      for (let gx = minGx; gx <= maxGx; gx++) {
+        const rowOffset = (gx - gridMinGx) * gridSpanZ;
+        for (let gz = minGz; gz <= maxGz; gz++) {
+          const idx = rowOffset + (gz - gridMinGz);
+          const bucket = flatGrid[idx];
+          if (bucket) bucket.push(entry);
+          else flatGrid[idx] = [entry];
+        }
       }
-      for (let gz = minGz; gz <= maxGz; gz++) {
-        const bucket = col.get(gz);
-        if (bucket) bucket.push(entry);
-        else col.set(gz, [entry]);
+    } else if (solidGrid) {
+      for (let gx = minGx; gx <= maxGx; gx++) {
+        let col = solidGrid.get(gx);
+        if (!col) {
+          col = new Map<number, SafePoseSolid[]>();
+          solidGrid.set(gx, col);
+        }
+        for (let gz = minGz; gz <= maxGz; gz++) {
+          const bucket = col.get(gz);
+          if (bucket) bucket.push(entry);
+          else col.set(gz, [entry]);
+        }
       }
     }
   }
+  const seenStamp = new Int32Array(solidBounds.length);
+  let stamp = 0;
 
   const hitSolid = (
     entry: SafePoseSolid,
     x: number,
     z: number,
     rotation: number,
+    ca: number,
+    sa: number,
     halfLength: number,
     halfWidth: number,
     hx: number,
@@ -589,8 +821,29 @@ export function createWorldSafePose(
     ) {
       return false;
     }
-    if (isBoxDisjoint(entry.bounds, x, z, hx, hz)) {
+    if (
+      entry.hasBounds &&
+      (x + hx < entry.minX || x - hx > entry.maxX || z + hz < entry.minZ || z - hz > entry.maxZ)
+    ) {
       return false;
+    }
+    if (entry.hasObb) {
+      const dx = entry.obbCx - x;
+      const dz = entry.obbCz - z;
+      const cb = entry.obbCos;
+      const sb = entry.obbSin;
+      const absDot = Math.abs(ca * cb + sa * sb);
+      const absCross = Math.abs(ca * sb - sa * cb);
+      if (
+        Math.abs(dx * ca + dz * sa) >
+          halfLength + entry.obbHalfL * absDot + entry.obbHalfW * absCross ||
+        Math.abs(-dx * sa + dz * ca) >
+          halfWidth + entry.obbHalfL * absCross + entry.obbHalfW * absDot ||
+        Math.abs(dx * cb + dz * sb) > halfLength * absDot + halfWidth * absCross + entry.obbHalfL ||
+        Math.abs(-dx * sb + dz * cb) > halfLength * absCross + halfWidth * absDot + entry.obbHalfW
+      ) {
+        return false;
+      }
     }
     if (entry.roofPrism) {
       const sliceY =
@@ -626,6 +879,76 @@ export function createWorldSafePose(
     footY?: number,
   ) => {
     const dims = LIFE_DIMENSIONS[kind];
+    if (flatGrid && unboundedSolids.length === 0) {
+      const rMax = dims.collisionRadius;
+      if (
+        x + rMax < worldMinX ||
+        x - rMax > worldMaxX ||
+        z + rMax < worldMinZ ||
+        z - rMax > worldMaxZ
+      ) {
+        return true;
+      }
+      let cMinGx = Math.floor((x - rMax) * invGridCell) - gridMinGx;
+      let cMaxGx = Math.floor((x + rMax) * invGridCell) - gridMinGx;
+      let cMinGz = Math.floor((z - rMax) * invGridCell) - gridMinGz;
+      let cMaxGz = Math.floor((z + rMax) * invGridCell) - gridMinGz;
+      if (cMinGx < 0) cMinGx = 0;
+      if (cMaxGx >= gridSpanX) cMaxGx = gridSpanX - 1;
+      if (cMinGz < 0) cMinGz = 0;
+      if (cMaxGz >= gridSpanZ) cMaxGz = gridSpanZ - 1;
+      if (cMinGx === cMaxGx && cMinGz === cMaxGz) {
+        const bucket = flatGrid[cMinGx * gridSpanZ + cMinGz];
+        if (!bucket) return true;
+        const hasFootY = footY !== undefined && Number.isFinite(footY);
+        const hasDeckY = deckY !== undefined && Number.isFinite(deckY);
+        const agentMinY = hasFootY ? footY : hasDeckY ? deckY : undefined;
+        const agentMaxY = hasFootY
+          ? footY + dims.height
+          : hasDeckY
+            ? deckY + (isWalkerKind(kind) ? SIDEWALK_RISE_METRES : 0) + dims.height
+            : undefined;
+        const ca = Math.cos(rotation);
+        const sa = Math.sin(rotation);
+        const absC = Math.abs(ca);
+        const absS = Math.abs(sa);
+        const hx = dims.halfLength * absC + dims.halfWidth * absS;
+        const hz = dims.halfLength * absS + dims.halfWidth * absC;
+        for (let i = 0; i < bucket.length; i += 1) {
+          if (
+            hitSolid(
+              bucket[i]!,
+              x,
+              z,
+              rotation,
+              ca,
+              sa,
+              dims.halfLength,
+              dims.halfWidth,
+              hx,
+              hz,
+              agentMinY,
+              agentMaxY,
+            )
+          ) {
+            return false;
+          }
+        }
+        return true;
+      }
+      let hasAnyBucket = false;
+      for (let gx = cMinGx; gx <= cMaxGx && !hasAnyBucket; gx++) {
+        const rowOffset = gx * gridSpanZ;
+        for (let gz = cMinGz; gz <= cMaxGz; gz++) {
+          if (flatGrid[rowOffset + gz]) {
+            hasAnyBucket = true;
+            break;
+          }
+        }
+      }
+      if (!hasAnyBucket) return true;
+    }
+
     const hasFootY = footY !== undefined && Number.isFinite(footY);
     const hasDeckY = deckY !== undefined && Number.isFinite(deckY);
     const agentMinY = hasFootY ? footY : hasDeckY ? deckY : undefined;
@@ -634,8 +957,10 @@ export function createWorldSafePose(
       : hasDeckY
         ? deckY + (isWalkerKind(kind) ? SIDEWALK_RISE_METRES : 0) + dims.height
         : undefined;
-    const absC = Math.abs(Math.cos(rotation));
-    const absS = Math.abs(Math.sin(rotation));
+    const ca = Math.cos(rotation);
+    const sa = Math.sin(rotation);
+    const absC = Math.abs(ca);
+    const absS = Math.abs(sa);
     const hx = dims.halfLength * absC + dims.halfWidth * absS;
     const hz = dims.halfLength * absS + dims.halfWidth * absC;
     for (let i = 0; i < unboundedSolids.length; i += 1) {
@@ -645,6 +970,8 @@ export function createWorldSafePose(
           x,
           z,
           rotation,
+          ca,
+          sa,
           dims.halfLength,
           dims.halfWidth,
           hx,
@@ -656,16 +983,86 @@ export function createWorldSafePose(
         return false;
       }
     }
-    const minGx = Math.floor((x - hx) / gridCell);
-    const maxGx = Math.floor((x + hx) / gridCell);
-    const minGz = Math.floor((z - hz) / gridCell);
-    const maxGz = Math.floor((z + hz) / gridCell);
-    for (let gx = minGx; gx <= maxGx; gx++) {
-      const col = solidGrid.get(gx);
-      if (!col) continue;
-      for (let gz = minGz; gz <= maxGz; gz++) {
-        const bucket = col.get(gz);
-        if (!bucket) continue;
+    if (boundedCount === 0) return true;
+    if (flatGrid) {
+      let minGx = Math.floor((x - hx) * invGridCell) - gridMinGx;
+      let maxGx = Math.floor((x + hx) * invGridCell) - gridMinGx;
+      let minGz = Math.floor((z - hz) * invGridCell) - gridMinGz;
+      let maxGz = Math.floor((z + hz) * invGridCell) - gridMinGz;
+      if (maxGx < 0 || minGx >= gridSpanX || maxGz < 0 || minGz >= gridSpanZ) return true;
+      if (minGx < 0) minGx = 0;
+      if (maxGx >= gridSpanX) maxGx = gridSpanX - 1;
+      if (minGz < 0) minGz = 0;
+      if (maxGz >= gridSpanZ) maxGz = gridSpanZ - 1;
+      if (minGx === maxGx && minGz === maxGz) {
+        const bucket = flatGrid[minGx * gridSpanZ + minGz];
+        if (bucket) {
+          for (let i = 0; i < bucket.length; i += 1) {
+            if (
+              hitSolid(
+                bucket[i]!,
+                x,
+                z,
+                rotation,
+                ca,
+                sa,
+                dims.halfLength,
+                dims.halfWidth,
+                hx,
+                hz,
+                agentMinY,
+                agentMaxY,
+              )
+            ) {
+              return false;
+            }
+          }
+        }
+        return true;
+      }
+      if (++stamp === 0x7fffffff) {
+        seenStamp.fill(0);
+        stamp = 1;
+      }
+      for (let gx = minGx; gx <= maxGx; gx++) {
+        const rowOffset = gx * gridSpanZ;
+        for (let gz = minGz; gz <= maxGz; gz++) {
+          const bucket = flatGrid[rowOffset + gz];
+          if (!bucket) continue;
+          for (let i = 0; i < bucket.length; i += 1) {
+            const entry = bucket[i]!;
+            if (seenStamp[entry.id] === stamp) continue;
+            seenStamp[entry.id] = stamp;
+            if (
+              hitSolid(
+                entry,
+                x,
+                z,
+                rotation,
+                ca,
+                sa,
+                dims.halfLength,
+                dims.halfWidth,
+                hx,
+                hz,
+                agentMinY,
+                agentMaxY,
+              )
+            ) {
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    }
+    const minGx = Math.floor((x - hx) * invGridCell);
+    const maxGx = Math.floor((x + hx) * invGridCell);
+    const minGz = Math.floor((z - hz) * invGridCell);
+    const maxGz = Math.floor((z + hz) * invGridCell);
+    if (minGx === maxGx && minGz === maxGz) {
+      const bucket = solidGrid!.get(minGx)?.get(minGz);
+      if (bucket) {
         for (let i = 0; i < bucket.length; i += 1) {
           if (
             hitSolid(
@@ -673,6 +1070,44 @@ export function createWorldSafePose(
               x,
               z,
               rotation,
+              ca,
+              sa,
+              dims.halfLength,
+              dims.halfWidth,
+              hx,
+              hz,
+              agentMinY,
+              agentMaxY,
+            )
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    if (++stamp === 0x7fffffff) {
+      seenStamp.fill(0);
+      stamp = 1;
+    }
+    for (let gx = minGx; gx <= maxGx; gx++) {
+      const col = solidGrid!.get(gx);
+      if (!col) continue;
+      for (let gz = minGz; gz <= maxGz; gz++) {
+        const bucket = col.get(gz);
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i += 1) {
+          const entry = bucket[i]!;
+          if (seenStamp[entry.id] === stamp) continue;
+          seenStamp[entry.id] = stamp;
+          if (
+            hitSolid(
+              entry,
+              x,
+              z,
+              rotation,
+              ca,
+              sa,
               dims.halfLength,
               dims.halfWidth,
               hx,
@@ -1531,12 +1966,10 @@ export function findLeaderAhead(
   lookahead: number,
   out: LeaderAheadOut = { bestGap: Infinity, bestSpeed: 0 },
 ): LeaderAheadOut {
-  const dims = LIFE_DIMENSIONS[agentKind];
+  const selfHalfLen = LIFE_DIMENSIONS[agentKind].halfLength;
   const walkerSelf = isWalkerKind(agentKind);
   let bestGap = Infinity;
   let bestSpeed = 0;
-  const kr = routing.forKind(agentKind);
-  const curLane = kr.lanes[dId]!;
   const {
     agents,
     laneHead,
@@ -1555,44 +1988,47 @@ export function findLeaderAhead(
     if (otherKind === "vendor" || isWalkerKind(otherKind) !== walkerSelf) continue;
     const ds = snapS[o]! - s;
     if (ds <= 0 || ds > lookahead) continue;
-    const gap = ds - dims.halfLength - LIFE_DIMENSIONS[otherKind].halfLength;
+    const gap = ds - selfHalfLen - LIFE_DIMENSIONS[otherKind].halfLength;
     if (gap < bestGap) {
       bestGap = gap;
       bestSpeed = snapSpeed[o]!;
     }
   }
 
-  if (link && !curLane.isPerimeterExit) {
-    const distToConn = Math.max(0, link.fromS - s);
-    const conn = routing.connectors[link.connectorId]!;
-    if (distToConn < lookahead) {
-      for (let o = connNodeHead[curLane.toNode]!; o !== -1; o = connNodeNext[o]!) {
-        if (o === agentId || !agents[o]!.active || slotMode[o] !== MODE_CONN) continue;
-        if (slotConnId[o] !== link.connectorId) continue;
-        const otherKind = agents[o]!.kind;
-        if (otherKind === "vendor" || isWalkerKind(otherKind) !== walkerSelf) continue;
-        const ds = distToConn + snapS[o]!;
-        if (ds <= 0 || ds > lookahead) continue;
-        const gap = ds - dims.halfLength - LIFE_DIMENSIONS[otherKind].halfLength;
-        if (gap < bestGap) {
-          bestGap = gap;
-          bestSpeed = snapSpeed[o]!;
+  if (link) {
+    const curLane = routing.forKind(agentKind).lanes[dId]!;
+    if (!curLane.isPerimeterExit) {
+      const distToConn = Math.max(0, link.fromS - s);
+      const conn = routing.connectors[link.connectorId]!;
+      if (distToConn < lookahead) {
+        for (let o = connNodeHead[curLane.toNode]!; o !== -1; o = connNodeNext[o]!) {
+          if (o === agentId || !agents[o]!.active || slotMode[o] !== MODE_CONN) continue;
+          if (slotConnId[o] !== link.connectorId) continue;
+          const otherKind = agents[o]!.kind;
+          if (otherKind === "vendor" || isWalkerKind(otherKind) !== walkerSelf) continue;
+          const ds = distToConn + snapS[o]!;
+          if (ds <= 0 || ds > lookahead) continue;
+          const gap = ds - selfHalfLen - LIFE_DIMENSIONS[otherKind].halfLength;
+          if (gap < bestGap) {
+            bestGap = gap;
+            bestSpeed = snapSpeed[o]!;
+          }
         }
       }
-    }
-    if (distToConn + conn.length < lookahead) {
-      for (let o = laneHead[link.toDId]!; o !== -1; o = laneNext[o]!) {
-        if (o === agentId) continue;
-        const otherKind = agents[o]!.kind;
-        if (otherKind === "vendor" || isWalkerKind(otherKind) !== walkerSelf) continue;
-        const dsIntoNext = snapS[o]! - link.entryS;
-        if (dsIntoNext < -1.0) continue;
-        const ds = distToConn + conn.length + dsIntoNext;
-        if (ds <= 0 || ds > lookahead) continue;
-        const gap = ds - dims.halfLength - LIFE_DIMENSIONS[otherKind].halfLength;
-        if (gap < bestGap) {
-          bestGap = gap;
-          bestSpeed = snapSpeed[o]!;
+      if (distToConn + conn.length < lookahead) {
+        for (let o = laneHead[link.toDId]!; o !== -1; o = laneNext[o]!) {
+          if (o === agentId) continue;
+          const otherKind = agents[o]!.kind;
+          if (otherKind === "vendor" || isWalkerKind(otherKind) !== walkerSelf) continue;
+          const dsIntoNext = snapS[o]! - link.entryS;
+          if (dsIntoNext < -1.0) continue;
+          const ds = distToConn + conn.length + dsIntoNext;
+          if (ds <= 0 || ds > lookahead) continue;
+          const gap = ds - selfHalfLen - LIFE_DIMENSIONS[otherKind].halfLength;
+          if (gap < bestGap) {
+            bestGap = gap;
+            bestSpeed = snapSpeed[o]!;
+          }
         }
       }
     }
@@ -1780,6 +2216,8 @@ export function createLifeSimulation(
 
   const laneHead = new Int32Array(Math.max(1, dCount)).fill(-1);
   const laneNext = new Int32Array(caps.ultra).fill(-1);
+  const dirtyLanes = new Int32Array(Math.max(1, dCount));
+  let dirtyLaneCount = 0;
   const gridHead = new Int32Array(AGENT_GRID_SIZE).fill(-1);
   const neighborCells = new Uint16Array(gridHead.length * 9);
   const occupiedNeighbors = new Uint16Array(gridHead.length);
@@ -1795,6 +2233,15 @@ export function createLifeSimulation(
   const gridNext = new Int32Array(caps.ultra).fill(-1);
   const connNodeHead = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
   const connNodeNext = new Int32Array(caps.ultra).fill(-1);
+  const dirtyConnNodes = new Int32Array(Math.max(1, graph.nodes.length));
+  let dirtyConnNodeCount = 0;
+  const pushConnNode = (node: number, id: number) => {
+    if (connNodeHead[node] === -1) {
+      dirtyConnNodes[dirtyConnNodeCount++] = node;
+    }
+    connNodeNext[id] = connNodeHead[node]!;
+    connNodeHead[node] = id;
+  };
   const activeCrosswalkAxisMask = new Uint8Array(Math.max(1, graph.nodes.length));
   const snapDId = new Int32Array(caps.ultra).fill(-1);
   const snapS = new Float32Array(caps.ultra);
@@ -1802,10 +2249,27 @@ export function createLifeSimulation(
   const nodeBestWaiter = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
   const nodeBestWaitTicks = new Uint16Array(Math.max(1, graph.nodes.length));
   const nodeBestWaiterConn = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
+  const dirtyNodeWaiters = new Int32Array(Math.max(1, graph.nodes.length));
+  let dirtyNodeWaiterCount = 0;
+  const exitLaneBestWaiter = new Int32Array(Math.max(1, dCount)).fill(-1);
+  const exitLaneBestWaitTicks = new Uint16Array(Math.max(1, dCount));
+  const exitLaneDirtyMark = new Uint8Array(Math.max(1, dCount));
+  const dirtyExitLanes = new Int32Array(Math.max(1, dCount));
+  let dirtyExitLaneCount = 0;
+  const signalWalkerIds = new Int32Array(caps.ultra);
+  const longWaiterCandidateIds = new Int32Array(caps.ultra);
+  const longWaiterIds = new Int32Array(caps.ultra);
+  const longWaiterLinkIdx = new Int32Array(caps.ultra);
+  const longWaiterCrosswalkClear = new Uint8Array(caps.ultra);
+  const longWaiterExitY = new Float32Array(caps.ultra);
   const readyWalkHead = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
   const readyWalkNext = new Int32Array(caps.ultra).fill(-1);
   const readyWalkConn = new Int32Array(caps.ultra).fill(-1);
   const readyWalkNarrow = new Uint8Array(caps.ultra);
+  const dirtyReadyWalkNodes = new Int32Array(Math.max(1, graph.nodes.length));
+  let dirtyReadyWalkNodeCount = 0;
+  let hasNodeBestWaiter = false;
+  let hasExitLaneReservation = false;
   const isControlledNode = (node: number) =>
     routing.physicalDeg[node]! > 2 || routing.physicalDeg[node]! === 1;
   const insertAgentGrid = (id: number, x: number, z: number) => {
@@ -2104,8 +2568,7 @@ export function createLifeSimulation(
     const id = agent.id;
     if (slotConnNode[id] !== nodeId) {
       slotConnNode[id] = nodeId;
-      connNodeNext[id] = connNodeHead[nodeId]!;
-      connNodeHead[nodeId] = id;
+      pushConnNode(nodeId, id);
     }
     slotConnId[id] = connId;
     slotConnTouchedRoad[id] = 0;
@@ -3385,7 +3848,7 @@ export function createLifeSimulation(
     node: number,
     link: TransitionLink,
   ): boolean => {
-    if (!signalNode[node] || readyWalkHead[node]! === -1) {
+    if (dirtyReadyWalkNodeCount === 0 || !signalNode[node] || readyWalkHead[node]! === -1) {
       return false;
     }
     const walker = isWalkerKind(agent.kind);
@@ -3411,7 +3874,52 @@ export function createLifeSimulation(
     return false;
   };
 
+  const isExitLaneReservedByOther = (agent: LifeAgent, link: TransitionLink): boolean => {
+    if (
+      !hasExitLaneReservation ||
+      isWalkerKind(agent.kind) ||
+      link.toDId < 0 ||
+      link.toDId >= dCount
+    ) {
+      return false;
+    }
+    const exitWaiterId = exitLaneBestWaiter[link.toDId]!;
+    return exitWaiterId >= 0 && exitWaiterId !== agent.id;
+  };
+
+  const tryClaimExitLaneReservation = (
+    id: number,
+    kind: LifeKind,
+    toDId: number,
+    waitTicks: number,
+  ): void => {
+    if (toDId < 0 || toDId >= dCount) return;
+    const targetLane = routing.forKind(kind).lanes[toDId]!;
+    if (!targetLane.isPerimeterExit && targetLane.length < LIFE_DIMENSIONS[kind].length + 0.5) {
+      return;
+    }
+    const prevExitBest = exitLaneBestWaiter[toDId]!;
+    const prevExitTicks = exitLaneBestWaitTicks[toDId]!;
+    if (
+      prevExitBest < 0 ||
+      waitTicks > prevExitTicks ||
+      (waitTicks === prevExitTicks && id < prevExitBest)
+    ) {
+      if (exitLaneDirtyMark[toDId] === 0) {
+        exitLaneDirtyMark[toDId] = 1;
+        dirtyExitLanes[dirtyExitLaneCount++] = toDId;
+      }
+      exitLaneBestWaiter[toDId] = id;
+      exitLaneBestWaitTicks[toDId] = waitTicks;
+      hasExitLaneReservation = true;
+    }
+  };
+
   const yieldsToNodeWaiter = (agent: LifeAgent, node: number, link: TransitionLink): boolean => {
+    if (isExitLaneReservedByOther(agent, link)) {
+      return true;
+    }
+    if (!hasNodeBestWaiter) return false;
     const wId = nodeBestWaiter[node]!;
     if (wId < 0 || wId === agent.id) return false;
     const wConnId = nodeBestWaiterConn[node]!;
@@ -4471,17 +4979,43 @@ export function createLifeSimulation(
       );
     };
 
-    if (dCount > 0) laneHead.fill(-1);
+    for (let i = 0; i < dirtyLaneCount; i++) {
+      laneHead[dirtyLanes[i]!] = -1;
+    }
+    dirtyLaneCount = 0;
     gridHead.fill(-1);
     occupiedNeighbors.fill(0);
-    connNodeHead.fill(-1);
+    for (let i = 0; i < dirtyConnNodeCount; i++) {
+      connNodeHead[dirtyConnNodes[i]!] = -1;
+    }
+    dirtyConnNodeCount = 0;
     activeCrosswalkAxisMask.fill(0);
-    readyWalkHead.fill(-1);
-    nodeBestWaiter.fill(-1);
-    nodeBestWaitTicks.fill(0);
-    nodeBestWaiterConn.fill(-1);
+    for (let i = 0; i < dirtyReadyWalkNodeCount; i++) {
+      readyWalkHead[dirtyReadyWalkNodes[i]!] = -1;
+    }
+    dirtyReadyWalkNodeCount = 0;
+    for (let i = 0; i < dirtyNodeWaiterCount; i++) {
+      const n = dirtyNodeWaiters[i]!;
+      nodeBestWaiter[n] = -1;
+      nodeBestWaitTicks[n] = 0;
+      nodeBestWaiterConn[n] = -1;
+    }
+    dirtyNodeWaiterCount = 0;
+    hasNodeBestWaiter = false;
+    for (let i = 0; i < dirtyExitLaneCount; i++) {
+      const d = dirtyExitLanes[i]!;
+      exitLaneBestWaiter[d] = -1;
+      exitLaneBestWaitTicks[d] = 0;
+      exitLaneDirtyMark[d] = 0;
+    }
+    dirtyExitLaneCount = 0;
+    hasExitLaneReservation = false;
 
-    for (const agent of agents) {
+    const agentCount = agents.length;
+    let signalWalkerCount = 0;
+    let longWaiterCandidateCount = 0;
+    for (let ai = 0; ai < agentCount; ai++) {
+      const agent = agents[ai]!;
       const id = agent.id;
       snapDId[id] = slotDId[id]!;
       snapS[id] = slotS[id]!;
@@ -4489,24 +5023,30 @@ export function createLifeSimulation(
       agent.blockedAltTargetEdge = -1;
       if (!agent.active) continue;
       insertAgentGrid(id, agent.x, agent.z);
-      if (slotMode[id] === MODE_LANE && dCount > 0) {
+      const modeNow = slotMode[id]!;
+      if (modeNow === MODE_LANE && dCount > 0) {
         const dId = slotDId[id]!;
+        if (laneHead[dId] === -1) {
+          dirtyLanes[dirtyLaneCount++] = dId;
+        }
         laneNext[id] = laneHead[dId]!;
         laneHead[dId] = id;
+        if (agent.kind !== "vendor" && slotConnNode[id]! < 0 && slotWaitTicks[id]! >= 75) {
+          longWaiterCandidateIds[longWaiterCandidateCount++] = id;
+        }
       }
       if (
-        (slotMode[id] === MODE_CONN || slotMode[id] === MODE_LANE) &&
+        (modeNow === MODE_CONN || modeNow === MODE_LANE) &&
         slotConnNode[id]! >= 0 &&
         slotConnId[id]! >= 0
       ) {
         const node = slotConnNode[id]!;
-        connNodeNext[id] = connNodeHead[node]!;
-        connNodeHead[node] = id;
+        pushConnNode(node, id);
         if (isWalkerKind(agent.kind)) {
           const cw = crosswalkProfile(agent.kind, slotConnId[id]!, node);
           const liveRoadMask = walkerOnCarriagewayMask(agent, node);
           const onRoadNow = liveRoadMask !== 0;
-          if (slotMode[id] === MODE_CONN) {
+          if (modeNow === MODE_CONN) {
             slotConnOnRoad[id] = liveRoadMask;
             if (onRoadNow) {
               slotConnTouchedRoad[id] = 1;
@@ -4544,8 +5084,8 @@ export function createLifeSimulation(
           }
           if (
             cw.mask !== 0 &&
-            ((onRoadNow && (slotMode[id] !== MODE_CONN || slotConnHeld[id] === 0)) ||
-              (slotMode[id] === MODE_CONN &&
+            ((onRoadNow && (modeNow !== MODE_CONN || slotConnHeld[id] === 0)) ||
+              (modeNow === MODE_CONN &&
                 slotConnHeld[id] === 0 &&
                 slotS[id]! <
                   (slotConnTouchedRoad[id] === 0 ? cw.clearDistance + 0.05 : cw.lastBoxHitS)))
@@ -4557,7 +5097,7 @@ export function createLifeSimulation(
       if (isWalkerKind(agent.kind)) {
         if (signalPhase && dCount > 0) {
           const lanes = routing.forKind(agent.kind).lanes;
-          if (slotMode[id] === MODE_LANE || slotMode[id] === MODE_EXIT_FADE) {
+          if (modeNow === MODE_LANE || modeNow === MODE_EXIT_FADE) {
             const lane = lanes[slotDId[id]!]!;
             if (signalNode[lane.toNode] && lane.toNode !== slotConnNode[id]) {
               const liveToMask = walkerOnOwnNodeCarriagewayMask(agent, lane.toNode);
@@ -4577,7 +5117,7 @@ export function createLifeSimulation(
                   activeCrosswalkAxisMask[lane.fromNode]! | liveFromMask;
               }
             }
-          } else if (slotMode[id] === MODE_CONN) {
+          } else if (modeNow === MODE_CONN) {
             const fromLane = lanes[slotDId[id]!]!;
             if (signalNode[fromLane.fromNode] && fromLane.fromNode !== slotConnNode[id]) {
               const liveFromMask = walkerOnOwnNodeCarriagewayMask(
@@ -4609,6 +5149,16 @@ export function createLifeSimulation(
               }
             }
           }
+          if (
+            (modeNow === MODE_CONN &&
+              slotConnHeld[id] === 1 &&
+              slotConnNode[id]! >= 0 &&
+              slotConnId[id]! >= 0 &&
+              signalNode[slotConnNode[id]!]) ||
+            (modeNow === MODE_LANE && slotConnNode[id]! < 0 && slotYieldTicks[id]! === 0)
+          ) {
+            signalWalkerIds[signalWalkerCount++] = id;
+          }
         }
         if (slotPostCrossNode[id]! >= 0 || extraPostCrossNodes.has(id)) {
           refreshPostCrosswalkOccupancy(agent);
@@ -4616,14 +5166,13 @@ export function createLifeSimulation(
       }
     }
 
-    if (signalPhase && dCount > 0) {
-      for (const agent of agents) {
-        const id = agent.id;
-        if (!agent.active || !isWalkerKind(agent.kind)) continue;
+    if (signalWalkerCount > 0) {
+      for (let si = 0; si < signalWalkerCount; si++) {
+        const id = signalWalkerIds[si]!;
+        const agent = agents[id]!;
         if (slotMode[id] === MODE_CONN) {
           const cNode = slotConnNode[id]!;
           const cId = slotConnId[id]!;
-          if (slotConnHeld[id] !== 1 || cNode < 0 || cId < 0 || !signalNode[cNode]) continue;
           if (
             !includeEstimatedSidewalks &&
             (!isWalkerConnSupported(agent.kind, cId) ||
@@ -4652,12 +5201,13 @@ export function createLifeSimulation(
           }
           readyWalkConn[id] = cId;
           readyWalkNarrow[id] = 1;
+          if (readyWalkHead[cNode] === -1) {
+            dirtyReadyWalkNodes[dirtyReadyWalkNodeCount++] = cNode;
+          }
           readyWalkNext[id] = readyWalkHead[cNode]!;
           readyWalkHead[cNode] = id;
           continue;
         }
-        if (slotMode[id] !== MODE_LANE) continue;
-        if (slotConnNode[id]! >= 0 || slotYieldTicks[id]! > 0) continue;
         const dId = slotDId[id]!;
         const kr = routing.forKind(agent.kind);
         const lane = kr.lanes[dId]!;
@@ -4727,17 +5277,19 @@ export function createLifeSimulation(
           crosswalkAdmissionCutoff(curS, stopS, planned, agent.speed, cw, dryFallback) < 7.99
             ? 1
             : 0;
+        if (readyWalkHead[node] === -1) {
+          dirtyReadyWalkNodes[dirtyReadyWalkNodeCount++] = node;
+        }
         readyWalkNext[id] = readyWalkHead[node]!;
         readyWalkHead[node] = id;
       }
     }
 
-    for (const agent of agents) {
-      const id = agent.id;
-      if (!agent.active || slotMode[id] !== MODE_LANE || dCount === 0) continue;
-      if (agent.kind === "vendor" || slotConnNode[id]! >= 0) continue;
+    let longWaiterCount = 0;
+    for (let li = 0; li < longWaiterCandidateCount; li++) {
+      const id = longWaiterCandidateIds[li]!;
+      const agent = agents[id]!;
       const waitTicks = slotWaitTicks[id]!;
-      if (waitTicks < 75) continue;
 
       const dId = slotDId[id]!;
       const kr = routing.forKind(agent.kind);
@@ -4783,14 +5335,65 @@ export function createLifeSimulation(
       const commitS = Math.max(0.1, planned.fromS - halfLength - 0.25);
       if (curS < commitS - 3.0) continue;
 
+      const plannedConn = routing.connectors[planned.connectorId]!;
+      const plannedSurface = resolveAgentSurface(
+        agent.kind,
+        MODE_LANE,
+        planned.toDId,
+        planned.entryS,
+        plannedConn.endX,
+        plannedConn.endZ,
+      );
+      const plannedExitY = plannedSurface.agentY;
+      const plannedExitDeckY = plannedSurface.deckY;
+      const plannedCrosswalkClear = !yieldsToReadyCrosswalk(agent, lane.toNode, planned);
+      // Reserve a shared exit lane for the longest-waiting vehicle head so shorter vehicles on other branches cannot cut ahead as exit room opens.
+      if (
+        !walker &&
+        plannedCrosswalkClear &&
+        isDownstreamSignalEntryClear(agent.kind, dId, planned) &&
+        safeAt(
+          plannedConn.endX,
+          plannedConn.endZ,
+          plannedConn.endAngle,
+          agent.kind,
+          plannedExitDeckY,
+        )
+      ) {
+        tryClaimExitLaneReservation(id, agent.kind, planned.toDId, waitTicks);
+      }
+      longWaiterIds[longWaiterCount] = id;
+      longWaiterLinkIdx[longWaiterCount] = linkIdx;
+      longWaiterCrosswalkClear[longWaiterCount] = plannedCrosswalkClear ? 1 : 0;
+      longWaiterExitY[longWaiterCount] = plannedExitY;
+      longWaiterCount++;
+    }
+
+    for (let wi = 0; wi < longWaiterCount; wi++) {
+      const id = longWaiterIds[wi]!;
+      const agent = agents[id]!;
+      const waitTicks = slotWaitTicks[id]!;
+      const dId = slotDId[id]!;
+      const kr = routing.forKind(agent.kind);
+      const lane = kr.lanes[dId]!;
+      const curS = slotS[id]!;
+      const walker = isWalkerKind(agent.kind);
+      const list = kr.transitions[dId]!;
+      const linkIdx = longWaiterLinkIdx[wi]!;
+      const planned = list[linkIdx]!;
+      const halfLength = LIFE_DIMENSIONS[agent.kind].halfLength;
+      const dryFallback = needsDryCrosswalkFallback(agent.kind, lane, list, walker, halfLength);
       const exitPad = walker ? 0.15 : 0.2;
       const plannedConn = routing.connectors[planned.connectorId]!;
+      const plannedExitY = longWaiterExitY[wi]!;
+      const plannedCrosswalkClear = longWaiterCrosswalkClear[wi] === 1;
       let waiterConnId = planned.connectorId;
       let feasible =
+        !isExitLaneReservedByOther(agent, planned) &&
         (!walker ||
           includeEstimatedSidewalks ||
           isWalkerTransitionSupported(agent.kind, planned)) &&
-        !yieldsToReadyCrosswalk(agent, lane.toNode, planned) &&
+        plannedCrosswalkClear &&
         isNextMedianClear(id, agent.kind, walker, dId, planned) &&
         roomAt(
           agent,
@@ -4800,19 +5403,15 @@ export function createLifeSimulation(
           plannedConn.endAngle,
           exitPad,
           true,
-          resolveAgentSurface(
-            agent.kind,
-            MODE_LANE,
-            planned.toDId,
-            planned.entryS,
-            plannedConn.endX,
-            plannedConn.endZ,
-          ).agentY,
+          plannedExitY,
         ) &&
         isCrossNodeClear(agent, lane.toNode, planned);
       if (!feasible && list.length > 1) {
         for (let alt = 1; alt < list.length; alt++) {
           const altLink = list[(linkIdx + alt) % list.length]!;
+          if (isExitLaneReservedByOther(agent, altLink)) {
+            continue;
+          }
           const altStopS = Math.max(
             0.1,
             Math.min(lane.stopLineS, altLink.fromS) - halfLength - 0.25,
@@ -4875,14 +5474,19 @@ export function createLifeSimulation(
         const prevBest = nodeBestWaiter[node]!;
         const prevTicks = nodeBestWaitTicks[node]!;
         if (prevBest < 0 || waitTicks > prevTicks || (waitTicks === prevTicks && id < prevBest)) {
+          if (prevBest < 0) {
+            dirtyNodeWaiters[dirtyNodeWaiterCount++] = node;
+          }
           nodeBestWaiter[node] = id;
           nodeBestWaitTicks[node] = waitTicks;
           nodeBestWaiterConn[node] = waiterConnId;
+          hasNodeBestWaiter = true;
         }
       }
     }
 
-    for (const agent of agents) {
+    for (let ai = 0; ai < agentCount; ai++) {
+      const agent = agents[ai]!;
       const id = agent.id;
       const mode = slotMode[id]!;
       const eligible = slotRosterRank[id]! < desired && schedule(agent, hour);
@@ -5062,11 +5666,14 @@ export function createLifeSimulation(
         const targetDId = slotTargetDId[id]!;
         const targetS = slotTargetS[id]!;
         if (walker && cNode >= 0) {
-          const liveRoadMask = walkerOnCarriagewayMask(agent, cNode);
-          slotConnOnRoad[id] = liveRoadMask;
-          if (liveRoadMask !== 0) {
-            slotConnTouchedRoad[id] = 1;
-            activeCrosswalkAxisMask[cNode] = activeCrosswalkAxisMask[cNode]! | liveRoadMask;
+          const liveRoadMask =
+            cId >= 0 ? slotConnOnRoad[id]! : walkerOnCarriagewayMask(agent, cNode);
+          if (cId < 0) {
+            slotConnOnRoad[id] = liveRoadMask;
+            if (liveRoadMask !== 0) {
+              slotConnTouchedRoad[id] = 1;
+              activeCrosswalkAxisMask[cNode] = activeCrosswalkAxisMask[cNode]! | liveRoadMask;
+            }
           }
           if (signalPhase && signalNode[cNode]) {
             const cw = crosswalkProfile(agent.kind, cId, cNode);
@@ -5809,23 +6416,34 @@ export function createLifeSimulation(
       const initialInfeasibleCrosswalk =
         curS >= initialStopS - 3.0 &&
         isInfeasibleSignalCrosswalk(agent.kind, initialStopS, lane.toNode, initialLink, walker);
+      const initialControlled = initialLink !== null && isControlledNode(lane.toNode);
+      const holdsInitialExitReservation =
+        hasExitLaneReservation &&
+        !walker &&
+        initialLink !== null &&
+        initialLink.toDId >= 0 &&
+        initialLink.toDId < dCount &&
+        exitLaneBestWaiter[initialLink.toDId] === id;
       if (
         !committed &&
         initialLink &&
         list.length > 1 &&
         (initialInfeasibleCrosswalk ||
-          (!isHeldBySignal(
-            agent.kind,
-            dId,
-            curS,
-            initialStopS,
-            lane.toNode,
-            initialLink,
-            walker,
-            agent.speed,
-            dryFallback,
-          ) &&
-            slotWaitTicks[id]! >= 30))
+          (slotWaitTicks[id]! >= 30 &&
+            !isHeldBySignal(
+              agent.kind,
+              dId,
+              curS,
+              initialStopS,
+              lane.toNode,
+              initialLink,
+              walker,
+              agent.speed,
+              dryFallback,
+            ) &&
+            (!holdsInitialExitReservation ||
+              !canEnterJunction(agent, lane.toNode, initialLink) ||
+              (initialControlled && yieldsToNodeWaiter(agent, lane.toNode, initialLink)))))
       ) {
         let switched = false;
         let fallbackFeasibleIdx = -1;
@@ -5868,9 +6486,39 @@ export function createLifeSimulation(
             diagnostics.altLinkSignalBlocks!++;
             continue;
           }
-          if (canEnterJunction(agent, lane.toNode, candLink)) {
+          if (
+            !isExitLaneReservedByOther(agent, candLink) &&
+            canEnterJunction(agent, lane.toNode, candLink) &&
+            (!holdsInitialExitReservation ||
+              !initialControlled ||
+              !yieldsToNodeWaiter(agent, lane.toNode, candLink))
+          ) {
             linkIdx = candIdx;
             setPlannedLink(agent, dId, candIdx);
+            if (hasNodeBestWaiter && nodeBestWaiter[lane.toNode] === id) {
+              nodeBestWaiterConn[lane.toNode] = candLink.connectorId;
+            }
+            if (!walker && initialLink.toDId !== candLink.toDId) {
+              if (
+                hasExitLaneReservation &&
+                initialLink.toDId >= 0 &&
+                initialLink.toDId < dCount &&
+                exitLaneBestWaiter[initialLink.toDId] === id
+              ) {
+                exitLaneBestWaiter[initialLink.toDId] = -1;
+                exitLaneBestWaitTicks[initialLink.toDId] = 0;
+              }
+              const waitTicks = slotWaitTicks[id]!;
+              const candCommitS = Math.max(0.1, candLink.fromS - dims.halfLength - 0.25);
+              if (
+                waitTicks >= 75 &&
+                initialControlled &&
+                curS >= candCommitS - 3.0 &&
+                !hasSameBandLeader(id, agent.kind, dId, curS)
+              ) {
+                tryClaimExitLaneReservation(id, agent.kind, candLink.toDId, waitTicks);
+              }
+            }
             diagnostics.altLinkSwitches!++;
             switched = true;
             break;

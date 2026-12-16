@@ -33,6 +33,7 @@ import { fetchOsmBuildingsSnapshot } from "./fetch-home-300m-inputs";
 import { normalizeGeoJsonSource, type GeoJsonFeature } from "./normalize";
 import { osmOverpassToGeoJson } from "./osm";
 import {
+  applyPartyWallTrim,
   assertKeepBothRulesRenderSeparately,
   assertNoFinalRenderedOverlaps,
   buildRoadStrips,
@@ -50,6 +51,7 @@ import {
   renderedVolumesOverlap,
   sweepTargetTempFiles,
   syncDirectory,
+  tryRecoverRoadClippedBuilding,
   withRebuildLock,
   writeExclusiveTempFile,
   writeFilesAtomically,
@@ -82,6 +84,7 @@ import type {
   PolygonGeometry,
   Position2,
   Provenance,
+  RoadSegment,
   WorldData,
   WorldOverrideDocument,
   WorldPackage,
@@ -6153,7 +6156,7 @@ test("rebuildHome300m keeps a pinned package that differs from this host's rebui
     syncEnrichmentBasePin(tmp, noisy.packageSha256);
     const kept = packageSummary(rebuildHome300m({ rootDir: tmp }));
     expect(kept.packageSha256).toBe(noisy.packageSha256);
-    expect(kept.conflation).toEqual({ resolvedCount: 180, unresolvedCount: 0 });
+    expect(kept.conflation).toEqual({ resolvedCount: 62, unresolvedCount: 0 });
     expect(readFileSync(pkgPath, "utf8")).toBe(noisy.text);
     // Asking for bit-exact floats turns the same difference back into drift.
     expect(() => rebuildHome300m({ rootDir: tmp, exactFloats: true })).toThrow(
@@ -12302,6 +12305,8 @@ test("rebuildHome300m reports raw feature counts separately from normalized buil
       features: { input: 4, belowMinConfidence: 1, normalizedInput: 3 },
       input: 1,
       kept: 1,
+      clippedRecovered: 0,
+      partyWallTrimmed: 0,
       dropped: {
         outside300m: 0,
         invalidGeometry: 0,
@@ -12324,4 +12329,172 @@ test("rejects unknown rebuild options without disclosing caller input", () => {
   expect(result.status).not.toBe(0);
   expect(result.stderr).toContain("Unknown rebuild option");
   expect(result.stdout + result.stderr).not.toContain(marker);
+});
+
+test("tryRecoverRoadClippedBuilding clips surface road encroachment without raising wallHeight or violating home/focal exclusion", () => {
+  const surfaceRoad: RoadSegment = {
+    localId: "road-surface-clip-test",
+    polylineENU: [
+      [40, -20],
+      [40, 40],
+    ],
+    connectorIds: [],
+    roadClass: "residential",
+    carriagewayWidth: 6,
+    elevationLayer: 0,
+    structure: "surface",
+    direction: "both",
+    provenance: { source: "osm", quality: "source_only", licence: "ODbL-1.0" },
+  };
+  const roadStrips = buildRoadStrips([surfaceRoad]);
+  const laneSamples = buildVehicleLaneSamples([surfaceRoad]);
+  const lFootprint: Building = {
+    localId: "building-clip-l",
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [42, 0],
+          [54, 0],
+          [54, 5],
+          [47, 5],
+          [47, 12],
+          [42, 12],
+          [42, 0],
+        ],
+      ],
+    },
+    footprintKind: "footprint",
+    wallHeight: 6,
+    roofType: "unknown",
+    provenance: { source: "osm", quality: "source_only", licence: "ODbL-1.0" },
+    attributes: { wallHeight: { source: "osm", quality: "unknown" } },
+  };
+  const recovered = tryRecoverRoadClippedBuilding(lFootprint, roadStrips, laneSamples, []);
+  expect(recovered).not.toBe(null);
+  expect(recovered!.provenance.quality).toBe("source_only");
+  expect(recovered!.attributes?.["geometry"]?.quality).toBe("inferred");
+  expect(recovered!.attributes?.["wallHeight"]?.quality).toBe("unknown");
+  expect(measureRoadIntrusion(recovered!, roadStrips).totalOverlapArea).toBeLessThan(1e-4);
+  expect(checkVehicleLaneIntrusion(recovered!, laneSamples).hitsAny).toBe(false);
+  expect(surfaceArea(recovered!.geometry)).toBeGreaterThan(60);
+
+  // Buildings encroaching within the 12 m #58 home exclusion or touching focal survey buildings remain rejected.
+  const homeNearRoad: RoadSegment = {
+    ...surfaceRoad,
+    localId: "road-near-home-test",
+    polylineENU: [
+      [8, -20],
+      [8, 20],
+    ],
+  };
+  const homeNearBuilding: Building = {
+    ...lFootprint,
+    localId: "building-near-home-58",
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [10, -4],
+          [18, -4],
+          [18, 4],
+          [10, 4],
+          [10, -4],
+        ],
+      ],
+    },
+  };
+  expect(
+    tryRecoverRoadClippedBuilding(
+      homeNearBuilding,
+      buildRoadStrips([homeNearRoad]),
+      buildVehicleLaneSamples([homeNearRoad]),
+      [],
+    ),
+  ).toBe(null);
+});
+
+test("applyPartyWallTrim prevents ghost-chips from suppressed intermediates and enforces cumulative area floor deterministically", () => {
+  const mkBox = (
+    localId: string,
+    source: "osm" | "open_buildings",
+    x0: number,
+    z0: number,
+    x1: number,
+    z1: number,
+  ): Building => ({
+    localId,
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [x0, z0],
+          [x1, z0],
+          [x1, z1],
+          [x0, z1],
+          [x0, z0],
+        ],
+      ],
+    },
+    footprintKind: "footprint",
+    wallHeight: 6,
+    roofType: "unknown",
+    provenance: {
+      source,
+      quality: "source_only",
+      licence: source === "osm" ? "ODbL-1.0" : "CC-BY-4.0",
+    },
+    attributes: { wallHeight: { source, quality: "unknown" } },
+  });
+
+  // A (OSM) heavily overlaps B (OB, >=50% -> suppressed); B grazes C (OB, 10%). C must stay untouched (zero ghost-chip).
+  const a = mkBox("b-osm-a", "osm", 50, 50, 60, 60);
+  const b = mkBox("b-ob-b", "open_buildings", 52, 50, 62, 60);
+  const c = mkBox("b-ob-c", "open_buildings", 61, 50, 71, 60);
+  // D (OB) grazes A (10% overlap) with Stage-1 area 100 m² and immutable origArea 100 m² -> trimmed cleanly.
+  const d = mkBox("b-ob-d", "open_buildings", 41, 50, 51, 60);
+  // E (OB) was already reduced in Stage 1 from origArea 100 m² down to 52 m²; trimming 6 m² drops below 50% cumulative -> rejected.
+  const e = mkBox("b-ob-e", "open_buildings", 50, 59, 58, 65.5);
+
+  const rawOrigArea = new Map<string, number>([
+    [a.localId, 100],
+    [b.localId, 100],
+    [c.localId, 100],
+    [d.localId, 100],
+    [e.localId, 100],
+  ]);
+  const emptyLanes = new Map();
+  const run1 = applyPartyWallTrim(
+    [[], [a], [], [b, c, d, e]],
+    rawOrigArea,
+    new Set([b.localId]),
+    new Set(),
+    [],
+    emptyLanes,
+    [],
+  );
+  const run2 = applyPartyWallTrim(
+    [[], [a], [], [e, d, c, b]],
+    rawOrigArea,
+    new Set([b.localId]),
+    new Set(),
+    [],
+    emptyLanes,
+    [],
+  );
+
+  const byId = new Map(run1.tiers[3]!.map((item) => [item.localId, item]));
+  // C is completely untouched by suppressed B.
+  expect(surfaceArea(byId.get(c.localId)!.geometry)).toBeCloseTo(100, 4);
+  expect(byId.get(c.localId)!.attributes?.["geometry"]).toBeUndefined();
+  // D is trimmed cleanly against finalized survivor A with inferred geometry provenance and unchanged wallHeight.
+  expect(surfaceArea(byId.get(d.localId)!.geometry)).toBeCloseTo(89.8, 1);
+  expect(byId.get(d.localId)!.attributes?.["geometry"]?.quality).toBe("inferred");
+  expect(byId.get(d.localId)!.attributes?.["wallHeight"]?.quality).toBe("unknown");
+  expect(surfaceIntersectionArea(byId.get(d.localId)!.geometry, a.geometry)).toBeLessThan(1e-4);
+  // E stays untrimmed because cumulative area would fall below 50% of immutable origArea (100 m²).
+  expect(byId.get(e.localId)!.attributes?.["geometry"]).toBeUndefined();
+  // Reversed input order yields byte-identical trimmed geometry for D.
+  const d2 = run2.tiers[3]!.find((item) => item.localId === d.localId)!;
+  expect(JSON.stringify(d2.geometry)).toBe(JSON.stringify(byId.get(d.localId)!.geometry));
 });
