@@ -229,7 +229,8 @@ function addPitchedPerimeterClosure(
   color: string,
   distant: boolean,
 ) {
-  const yBottom = distant ? roofBaseY : roofBaseY - 0.04;
+  // Start right at roofBaseY (above extruded wall top) with 0 mm outward offset so every closure vertex stays strictly within footprint.
+  const yBottom = roofBaseY;
   for (const ring of rings) {
     if (ring.length < 3) continue;
     const ccwSign = signedRingArea(ring) >= 0 ? 1 : -1;
@@ -237,8 +238,8 @@ function addPitchedPerimeterClosure(
     for (let i = 0; i < n; i += 1) {
       const a = ring[i]!;
       const b = ring[(i + 1) % n]!;
-      const onRidgeA = Math.abs(a[0] * px + a[1] * pz - midV) <= 1e-3;
-      const onRidgeB = Math.abs(b[0] * px + b[1] * pz - midV) <= 1e-3;
+      const onRidgeA = Math.abs(a[0] * px + a[1] * pz - midV) <= 1e-4;
+      const onRidgeB = Math.abs(b[0] * px + b[1] * pz - midV) <= 1e-4;
       if (onRidgeA && onRidgeB) continue;
       const dx = b[0] - a[0];
       const dz = b[1] - a[1];
@@ -250,13 +251,11 @@ function addPitchedPerimeterClosure(
       if (distant && Math.max(yA, yB) <= eaveY + 0.005) continue;
       const nx = (dz / len) * ccwSign;
       const nz = -(dx / len) * ccwSign;
-      const ox = nx * 0.004;
-      const oz = nz * 0.004;
       trim.addQuad(
-        [a[0] + ox, yBottom, a[1] + oz],
-        [b[0] + ox, yBottom, b[1] + oz],
-        [b[0] + ox, yB, b[1] + oz],
-        [a[0] + ox, yA, a[1] + oz],
+        [a[0], yBottom, a[1]],
+        [b[0], yBottom, b[1]],
+        [b[0], yB, b[1]],
+        [a[0], yA, a[1]],
         atlasUv("paint"),
         nx,
         0,

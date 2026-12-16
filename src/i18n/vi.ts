@@ -347,6 +347,7 @@ export const vi = {
     { keys: "H / R / Esc", action: "Về tâm Nhà mình, đóng chọn hoặc thoát POV" },
     { keys: "+ / -", action: "Phóng to hoặc thu nhỏ góc nhìn" },
   ],
+  aboutBuildTitle: "Phiên bản dựng",
   extras: {
     label: "Tùy chọn khác",
     sunset1745: "Hoàng hôn 17:45",

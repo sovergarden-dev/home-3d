@@ -1,6 +1,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { ArrowLeft } from "lucide-react";
 import { useEffect } from "react";
+import { BUILD_SHA, PUBLIC_BUILD_VERSION } from "@/config/buildInfo";
 import { SITE_CONFIG } from "@/config/site";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/state/appStore";
@@ -22,9 +23,12 @@ export const Route = createFileRoute("/gioi-thieu")({
   component: About,
 });
 
-function About() {
+export function About() {
   const t = useT();
   const lang = useAppStore((s) => s.language);
+  const fullBuildInfo = BUILD_SHA
+    ? `${PUBLIC_BUILD_VERSION} · SHA ${BUILD_SHA}`
+    : PUBLIC_BUILD_VERSION;
 
   useEffect(() => {
     document.documentElement.lang = lang;
@@ -63,6 +67,17 @@ function About() {
               </div>
             ))}
           </dl>
+        </section>
+        <section className="mt-6 border-t border-border pt-4">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-primary">
+            {t.aboutBuildTitle}
+          </h2>
+          <p
+            className="mt-1.5 break-all font-mono text-xs text-muted-foreground"
+            data-testid="about-build-info"
+          >
+            {fullBuildInfo}
+          </p>
         </section>
       </article>
     </main>
