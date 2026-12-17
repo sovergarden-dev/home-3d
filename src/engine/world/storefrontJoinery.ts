@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { isPlanCameraZenith } from "../view/planCamera";
-import { bakeStaticBoxes } from "./surroundingsMeshes";
+import { bakeStaticParts } from "./surroundingsMeshes";
 
 type Finish = { matrix: THREE.Matrix4; color: THREE.Color };
 
@@ -227,14 +227,8 @@ function fitLanterns(
   return { spills, spillMaterial };
 }
 
-function addLandmarkBoxes(
-  street: THREE.Group,
-  box: THREE.BufferGeometry,
-  parts: Finish[],
-  disposables: { dispose(): void }[],
-) {
-  const geometry = bakeStaticBoxes(box, parts);
-  if (!geometry) return;
+function limitPlanDrawRange(mesh: THREE.Mesh) {
+  const geometry = mesh.geometry;
   const indices = geometry.getIndex()!;
   const normals = geometry.getAttribute("normal");
   const order = indices.array.slice();
@@ -251,15 +245,52 @@ function addLandmarkBoxes(
     if (upward) topCount += 3;
   }
   indices.array.set(order);
+  mesh.onBeforeRender = (_renderer, _scene, camera) => {
+    const plan = camera instanceof THREE.OrthographicCamera && isPlanCameraZenith(camera);
+    geometry.setDrawRange(0, plan ? topCount : indices.count);
+  };
+}
+
+export function bakeStreetBatch(
+  source: THREE.Object3D | null | undefined,
+  disposables: { dispose(): void }[],
+) {
+  if (!(source instanceof THREE.InstancedMesh) || !source.parent || !source.instanceColor) return;
+  const parts: Finish[] = [];
+  for (let i = 0; i < source.count; i++) {
+    const matrix = new THREE.Matrix4();
+    const color = new THREE.Color();
+    source.getMatrixAt(i, matrix);
+    source.getColorAt(i, color);
+    parts.push({ matrix, color });
+  }
+  const geometry = bakeStaticParts(source.geometry, parts);
+  if (!geometry) return;
+  const mesh = new THREE.Mesh(geometry, source.material);
+  mesh.material.vertexColors = true;
+  mesh.name = source.name;
+  mesh.userData = source.userData;
+  mesh.raycast = () => {};
+  if (source.geometry instanceof THREE.BoxGeometry) limitPlanDrawRange(mesh);
+  source.parent.add(mesh);
+  source.removeFromParent();
+  disposables.push(geometry);
+}
+
+function addLandmarkBoxes(
+  street: THREE.Group,
+  box: THREE.BufferGeometry,
+  parts: Finish[],
+  disposables: { dispose(): void }[],
+) {
+  const geometry = bakeStaticParts(box, parts);
+  if (!geometry) return;
   const material = new THREE.MeshLambertMaterial({ vertexColors: true });
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = "focal-streetscape:landmark-boxes";
   mesh.userData["nonPickable"] = true;
   mesh.raycast = () => {};
-  mesh.onBeforeRender = (_renderer, _scene, camera) => {
-    const plan = camera instanceof THREE.OrthographicCamera && isPlanCameraZenith(camera);
-    geometry.setDrawRange(0, plan ? topCount : indices.count);
-  };
+  limitPlanDrawRange(mesh);
   street.add(mesh);
   disposables.push(geometry, material);
 }

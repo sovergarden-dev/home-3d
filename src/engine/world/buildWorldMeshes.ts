@@ -7,7 +7,7 @@ import {
 } from "./houseGeometry";
 import { createHouseMaterialSet } from "./houseMaterials";
 import { buildNeighborhoodHouses, saigonWallColorFor } from "./neighborhoodHouses";
-import { addStorefrontJoinery } from "./storefrontJoinery";
+import { addStorefrontJoinery, bakeStreetBatch } from "./storefrontJoinery";
 import type { TrafficSignalPhase } from "@/engine/life/simulation";
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
@@ -2491,6 +2491,7 @@ export function buildWorldMeshes(
   massingPlan?: MassingPlan | null,
   facadePlan?: MassingFacadePlan | null,
   infillPlan?: UrbanInfillPlan | null,
+  streetBatching: "instanced" | "baked" = "instanced",
 ): WorldMeshBundle {
   const disposables: Disposable[] = [];
   const group = new THREE.Group();
@@ -2919,6 +2920,7 @@ export function buildWorldMeshes(
       const facadeMesh = createMassingFacadesMesh(facadePlan.instances, disposables);
       if (facadeMesh) {
         estimatedMassingGroup.add(facadeMesh);
+        if (streetBatching === "baked") bakeStreetBatch(facadeMesh, disposables);
         estimatedMassingGroup.userData["facades"] = {
           origin: "estimated_procedural",
           balconyBuildingCount: facadePlan.balconyBuildingCount,
@@ -2992,6 +2994,18 @@ export function buildWorldMeshes(
     );
     layers.buildings.add(focalStreetscape.group);
     if (focalStreetscape.theatre) layers.buildings.add(focalStreetscape.theatre);
+  }
+  // Crossings adjust the lane dashes and remove paint from the facade batch before baking.
+  if (streetBatching === "baked") {
+    bakeStreetBatch(streetTrimBatch.mesh, disposables);
+    bakeStreetBatch(
+      focalStreetscape?.group.getObjectByName("focal-streetscape:details"),
+      disposables,
+    );
+    bakeStreetBatch(
+      focalStreetscape?.group.getObjectByName("focal-streetscape:joinery"),
+      disposables,
+    );
   }
   const nightWindows = createWorldNightWindows(
     world,

@@ -243,22 +243,16 @@ interface PackedBakedProps {
 
 const bakedPropsCache = new WeakMap<SurroundingsPlan, PackedBakedProps | null>();
 
-function unpackBakedProps(packed: PackedBakedProps): THREE.BufferGeometry {
+function unpackBakedProps(packed: PackedBakedProps, shared: boolean): THREE.BufferGeometry {
   const geometry = new THREE.BufferGeometry();
+  const { positions, normals, colors, indices } = packed;
   geometry.setAttribute(
     "position",
-    new THREE.BufferAttribute(new Float32Array(packed.positions), 3),
+    new THREE.BufferAttribute(shared ? positions.slice() : positions, 3),
   );
-  geometry.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(packed.normals), 3));
-  geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(packed.colors), 3));
-  geometry.setIndex(
-    new THREE.BufferAttribute(
-      packed.indices instanceof Uint16Array
-        ? new Uint16Array(packed.indices)
-        : new Uint32Array(packed.indices),
-      1,
-    ),
-  );
+  geometry.setAttribute("normal", new THREE.BufferAttribute(shared ? normals.slice() : normals, 3));
+  geometry.setAttribute("color", new THREE.BufferAttribute(shared ? colors.slice() : colors, 3));
+  geometry.setIndex(new THREE.BufferAttribute(shared ? indices.slice() : indices, 1));
   geometry.boundingBox = new THREE.Box3(
     new THREE.Vector3(...packed.boxMin),
     new THREE.Vector3(...packed.boxMax),
@@ -405,9 +399,9 @@ function packStaticPropParts(
   };
 }
 
-export function bakeStaticBoxes(box: THREE.BufferGeometry, parts: readonly Part[]) {
-  const packed = packStaticPropParts([{ geometry: box, parts }]);
-  return packed ? unpackBakedProps(packed) : null;
+export function bakeStaticParts(geometry: THREE.BufferGeometry, parts: readonly Part[]) {
+  const packed = packStaticPropParts([{ geometry, parts }]);
+  return packed ? unpackBakedProps(packed, false) : null;
 }
 
 export function createSurroundingsMeshes(plan: SurroundingsPlan): SurroundingsMeshes {
@@ -463,7 +457,7 @@ export function createSurroundingsMeshes(plan: SurroundingsPlan): SurroundingsMe
     propPrototypes.umbrella.dispose();
     bakedPropsCache.set(plan, packedProps);
   }
-  const bakedPropsGeometry = packedProps ? unpackBakedProps(packedProps) : null;
+  const bakedPropsGeometry = packedProps ? unpackBakedProps(packedProps, true) : null;
   const propPartCount = packedProps?.partCount ?? 0;
   if (bakedPropsGeometry) {
     const propsMesh = new THREE.InstancedMesh(bakedPropsGeometry, propMaterial, 1);

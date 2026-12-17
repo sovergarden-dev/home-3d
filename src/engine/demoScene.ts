@@ -1013,6 +1013,7 @@ export function createDemoScene(
       massingPlan,
       facadePlan,
       infillPlan,
+      "baked",
     );
     if (recordTelemetryHistory) {
       const infill = worldBundle.layers.buildings.getObjectByName("estimated-urban-infill");
