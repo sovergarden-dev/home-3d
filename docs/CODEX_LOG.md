@@ -1,6 +1,13 @@
 # Nhật ký Codex — Phố Nhà Mình
 
-## Hiện trạng (17/12/2026 — PR #60 hợp nhất tại `08415a6264625b4a5a4a1a60fa8d4ab9905dd816`)
+## Hiện trạng (17/12/2026 — PR #61 hợp nhất tại `9c20bfac1f75a045adfc65d81efa8b735b4a311b`)
+
+- [PR #61](https://github.com/sovergarden-dev/home-3d/pull/61) gộp chi tiết cố định sau khi xử lý vạch qua đường. Trên thiết bị báo 1–4 luồng, WebGL dùng một mẫu mỗi điểm ảnh, các cạnh chéo có thể kém mịn hơn. Đã kiểm tra 4 luồng mô phỏng và 16 luồng trên GPU thật. Điện thoại thật và hiện trạng rạp vẫn cần kiểm chứng.
+- [CI 50035839366](https://github.com/sovergarden-dev/home-3d/actions/runs/50035839366) qua 35 bài chức năng WebKit. Bài đo hiệu năng vượt trần ở cả hai lượt. Lý do chạy lại là thời gian của bản đối chiếu biến động mạnh trên cùng mẫu CPU. Bản tiếp theo điều chỉnh khử răng cưa theo thiết bị.
+- Head `a307d1a32315f8d394f0fed8aa99fc50d1f11bb4` đạt [CI 50042913337](https://github.com/sovergarden-dev/home-3d/actions/runs/50042913337) **4/4**. [CI 50045270304 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50045270304) đạt **4/4** ngay lượt đầu. WebKit đổi góc nhìn 20 lần trong 11.816 ms, nhanh hơn 34,99% so với mốc 18.176 ms trên cùng máy. Bài chuyển mức chi tiết đạt 31,6 giây.
+- Cục bộ đạt 814 bài Vitest và 281 bài pipeline, bỏ qua 2 bài quyền tệp POSIX trên Windows. Trên Linux, pipeline đạt 283 bài, Chromium đạt 36 bài và PWA đạt 5 bài. Firefox và WebKit mỗi trình duyệt đạt 35 bài, bỏ qua bài đo bộ nhớ dành riêng cho Chromium.
+
+## PR #60 (17/12/2026 — hợp nhất tại `08415a6264625b4a5a4a1a60fa8d4ab9905dd816`)
 
 - [PR #60](https://github.com/sovergarden-dev/home-3d/pull/60) thêm rạp Đại Quang, các mặt tiền quanh ngã tư, vùng tránh va chạm và sửa khôi phục camera. Kích thước và hiện trạng công trình minh họa cần khảo sát thực địa. Xem [quyết định kiến trúc](DECISIONS.md).
 - Head `bb1821fb2f3940c862f5158e259d82b28394c8bf` đạt [CI 50018553860](https://github.com/sovergarden-dev/home-3d/actions/runs/50018553860) **4/4** sau khi gộp hình học tĩnh. Bài WebKit 20 lần đổi góc nhìn đạt 18.004 ms so với mốc 21.643 ms. Chromium đạt 36 bài và 5 bài PWA. Firefox và WebKit mỗi trình duyệt đạt 35 bài, bỏ qua 1 bài đo bộ nhớ dành cho Chromium. Trên Windows, 813 bài Vitest đạt, pipeline đạt 281 bài và bỏ qua 2 bài quyền tệp POSIX. Trên Linux, pipeline đạt 283 bài.

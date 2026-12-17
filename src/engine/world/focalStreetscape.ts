@@ -6,6 +6,12 @@ import type { FocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import type { UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
 import { addDaiQuangTheatre } from "./daiQuangTheatre";
 import { addIntersectionFacades } from "./intersectionFacades";
+import {
+  addEasternFrontages,
+  EAST_BANK_FRONT,
+  EAST_BANK_REAR,
+  EAST_GLASS_FRONT,
+} from "./easternFrontages";
 import { addLandmarkSigns, type LandmarkSign } from "./landmarkSigns";
 import {
   createSignCanvasTexture,
@@ -27,11 +33,20 @@ export const HANDCRAFTED_FOCAL_BUILDING_IDS = new Set([
   "building-focal-corner-nw",
   "building-focal-south-838e6ff5",
   "building-focal-south-2ce8d238",
-  "building-focal-north-66871f17",
-  "building-focal-north-d017af94",
-  "building-focal-north-0c10a948",
+  EAST_BANK_REAR,
+  EAST_GLASS_FRONT,
+  EAST_BANK_FRONT,
   "building-focal-east-a093f2f1",
   "building-focal-east-c10f630e",
+]);
+
+const CUSTOM_PERIMETER_FRONTS = new Set([
+  "building-focal-corner-sw",
+  "building-focal-corner-nw",
+  "building-focal-corner-se-red",
+  EAST_BANK_FRONT,
+  EAST_BANK_REAR,
+  EAST_GLASS_FRONT,
 ]);
 
 type Disposable = { dispose: () => void };
@@ -585,10 +600,11 @@ export function createFocalStreetscape(
           step * 0.94,
           0.08,
           i % 2 === 0 ? "#2d8a59" : "#e9efeb",
-          0.26,
+          landmarks ? -0.26 : 0.26,
         );
       }
-      pushFaceBox(details, face, 0, 1.85, 0.01, 0.07, face.length * 0.96, 3.6, "#7b837f");
+      if (!landmarks)
+        pushFaceBox(details, face, 0, 1.85, 0.01, 0.07, face.length * 0.96, 3.6, "#7b837f");
       for (let i = -12; i <= 12; i++) {
         const post = i % 6 === 0;
         pushFaceBox(
@@ -632,9 +648,20 @@ export function createFocalStreetscape(
       const w = Math.min(face.length * 0.94, 3.6);
       pushFaceBox(details, face, 0, 1.32, 0.01, 0.08, w * 0.92, 2.52, "#4f8f74");
       pushFaceBox(details, face, 0, 2.95, 0.02, 0.62, w * 1.02, 0.56, "#de682a");
-      pushFaceBox(details, face, 0, 4.75, 0.01, 0.14, w * 0.85, 1.25, "#676c63");
-      const [rx, rz] = surfaceCentroid(orangeGeo);
-      details.push({ x: rx, y: 6.75, z: rz, sx: 1.5, sy: 0.72, sz: 1.6, yaw: 0, color: "#4a7748" });
+      if (!landmarks) {
+        pushFaceBox(details, face, 0, 4.75, 0.01, 0.14, w * 0.85, 1.25, "#676c63");
+        const [rx, rz] = surfaceCentroid(orangeGeo);
+        details.push({
+          x: rx,
+          y: 6.75,
+          z: rz,
+          sx: 1.5,
+          sy: 0.72,
+          sz: 1.6,
+          yaw: 0,
+          color: "#4a7748",
+        });
+      }
       for (let i = 0; i < 4; i += 1) {
         const along = -w * 0.34 + (i * w * 0.68) / 3;
         lanterns.push({
@@ -662,7 +689,7 @@ export function createFocalStreetscape(
       const w = Math.min(face.length * 0.88, 6.8);
       const stripCount = 10;
       const step = w / stripCount;
-      pushFaceBox(details, face, 0, 1.25, 0.01, 0.08, w * 0.92, 2.4, "#252927");
+      if (!landmarks) pushFaceBox(details, face, 0, 1.25, 0.01, 0.08, w * 0.92, 2.4, "#252927");
       pushFaceBox(details, face, 0, 3.25, 0.01, 0.14, w * 0.96, 0.72, "#8f6142");
       for (let i = 0; i < stripCount; i += 1) {
         const along = -w * 0.5 + (i + 0.5) * step;
@@ -676,7 +703,7 @@ export function createFocalStreetscape(
           step * 0.94,
           0.09,
           i % 2 === 0 ? "#2e5d93" : "#ebf0f4",
-          0.32,
+          landmarks ? -0.32 : 0.32,
         );
       }
     }
@@ -705,7 +732,7 @@ export function createFocalStreetscape(
         addWallAcUnit(details, westUpper, -2.5, 4.65);
         addWallAcUnit(details, westUpper, 2.5, 7.55);
       }
-      const southUpper = resolveOutwardFace(awningRearPart.geometry, 0, 1);
+      const southUpper = landmarks ? null : resolveOutwardFace(awningRearPart.geometry, 0, 1);
       if (southUpper) {
         const span = southUpper.length * 0.82;
         pushFaceBox(details, southUpper, 0, 9.55, 0.01, 0.16, span * 1.02, 0.24, "#cfd7d2");
@@ -816,10 +843,12 @@ export function createFocalStreetscape(
     ],
     [
       "building-focal-south-2ce8d238",
-      [
-        [0, 1],
-        [-1, 0],
-      ],
+      landmarks
+        ? [[0, 1]]
+        : [
+            [0, 1],
+            [-1, 0],
+          ],
       {
         shopColor: "#4a3225",
         fasciaColor: "#c95c38",
@@ -829,7 +858,7 @@ export function createFocalStreetscape(
       },
     ],
     [
-      "building-focal-north-66871f17",
+      EAST_BANK_REAR,
       [[-1, 0]],
       {
         shopColor: "#2c5178",
@@ -840,7 +869,7 @@ export function createFocalStreetscape(
       },
     ],
     [
-      "building-focal-north-d017af94",
+      EAST_GLASS_FRONT,
       [[-1, 0]],
       {
         shopColor: "#266057",
@@ -851,7 +880,7 @@ export function createFocalStreetscape(
       },
     ],
     [
-      "building-focal-north-0c10a948",
+      EAST_BANK_FRONT,
       [
         [-1, 0],
         [0, 1],
@@ -895,8 +924,7 @@ export function createFocalStreetscape(
     ],
   ];
   for (const [id, dirs, style] of shophouseSpecs) {
-    if (landmarks && (id === "building-focal-corner-sw" || id === "building-focal-corner-nw"))
-      continue;
+    if (landmarks && CUSTOM_PERIMETER_FRONTS.has(id)) continue;
     const b = byId.get(id);
     if (!b || b.hidden) continue;
     addMultiStoryShophouse(details, b.parts?.[0]?.geometry ?? b.geometry, dirs, style);
@@ -909,7 +937,7 @@ export function createFocalStreetscape(
     ["building-focal-south-838e6ff5", null, 0],
     ["building-focal-corner-se-red", null, Math.PI * 0.5],
     ["building-focal-corner-nw", null, 0],
-    ["building-focal-north-0c10a948", null, 0],
+    [EAST_BANK_FRONT, null, 0],
   ];
   for (const [id, partIndex, yaw] of flatRoofTargets) {
     const b = byId.get(id);
@@ -1014,6 +1042,7 @@ export function createFocalStreetscape(
     addDoubleFaceSign("focal-streetscape:sign-tran-hung-dao", 1.4, 3.15, 14.1, 0, 0.0, 0.5);
   }
 
+  const foliage: DetailBox[] = [];
   // Planted median strip along South Châu Văn Liêm (strictly South of z = 44.5 to clear junction & alley link)
   for (let i = 0; i < 6; i += 1) {
     const z0 = 46 + i * 14.5;
@@ -1039,13 +1068,29 @@ export function createFocalStreetscape(
       yaw,
       color: "#4d7845",
     });
+    if (landmarks && i < 2) {
+      for (let j = -6; j <= 6; j++) {
+        foliage.push({
+          x: midX + (j * dx) / 14,
+          y: 0.35,
+          z: midZ + (j * dz) / 14,
+          sx: 1.45,
+          sy: 0.58 + 0.13 * Math.sin(j * 3.7),
+          sz: 1.55,
+          yaw,
+          color: j % 2 ? "#638d48" : "#577e37",
+        });
+      }
+    }
   }
 
   // Zebra crosswalks around Châu Văn Liêm × Trần Hưng Đạo intersection
   addZebraCrosswalk(details, 2.8, 18.7, 0.9998, -0.015, 7.6, 6);
   addZebraCrosswalk(details, -35.6, 19.3, -0.9998, 0.018, 7.6, 6);
-  addZebraCrosswalk(details, -7.8, 1.5, -0.178, -0.984, 10.2, 7);
-  addZebraCrosswalk(details, -19.8, 2.4, -0.189, -0.982, 10.2, 7);
+  // The northern arm spans three adjacent carriageways in the home street network.
+  if (!landmarks) addZebraCrosswalk(details, -7.8, 1.5, -0.178, -0.984, 10.2, 7);
+  const spans = landmarks ? 3 : 1;
+  addZebraCrosswalk(details, -19.8, 2.4, -0.189, -0.982, spans * 10.2, spans * 7);
   addZebraCrosswalk(details, -6.2, 28.4, 0.181, 0.983, 10.2, 7);
   addZebraCrosswalk(details, -25.2, 29.8, 0.15, 0.989, 10.2, 7);
 
@@ -1055,7 +1100,15 @@ export function createFocalStreetscape(
   const theatre = landmarks
     ? addDaiQuangTheatre(landmarks, infill, details, signs, bulbs, disposables)
     : null;
-  if (landmarks) addIntersectionFacades(landmarks, byId, details, signs);
+  if (landmarks) {
+    addEasternFrontages(byId, details, signs, foliage);
+    addIntersectionFacades(landmarks, byId, details, signs, foliage);
+    const leaves = new THREE.IcosahedronGeometry(0.5);
+    const green = new THREE.MeshLambertMaterial({ flatShading: true });
+    const plants = buildDetailInstancedMesh("focal-streetscape:planters", leaves, green, foliage);
+    group.add(plants);
+    disposables.push(leaves, green, plants);
+  }
   const setLandmarkNight = addLandmarkSigns(signs, group, disposables);
   const unitBox = new THREE.BoxGeometry(1, 1, 1);
   const detailMaterial = new THREE.MeshLambertMaterial();

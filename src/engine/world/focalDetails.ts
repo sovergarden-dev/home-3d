@@ -70,6 +70,131 @@ export function pushFaceBox(
   });
 }
 
+export function addShopDisplay(
+  details: DetailBox[],
+  face: FaceFrame,
+  along: number,
+  offset: number,
+  width: number,
+) {
+  const frame = "#5d4c3c";
+  const finishes = ["#b66c4e", "#779387", "#cfab75", "#e2d4af", "#8f4841"];
+  const bay = width / 3;
+  const front = offset + 0.15;
+  pushFaceBox(details, face, along, 1.25, offset, front, width, 2.46, "#2a4149");
+  pushFaceBox(details, face, along, 0.32, front, front + 0.09, width, 0.55, frame);
+  for (const y of [0.61, 1.11, 1.61, 2.13]) {
+    pushFaceBox(details, face, along, y, front, front + 0.12, width, 0.055, "#b6966e");
+  }
+  for (let i = 0; i < 3; i++) {
+    const x = along + (i - 1) * bay;
+    pushFaceBox(details, face, x, 2.33, front, front + 0.03, bay * 0.9, 0.19, "#dbc99b");
+    for (let row = 0; row < 3; row++) {
+      const height = 0.19 + ((i + row) % 3) * 0.075;
+      const color = finishes[(i * 2 + row) % finishes.length]!;
+      pushFaceBox(
+        details,
+        face,
+        x,
+        0.64 + row * 0.5 + height / 2,
+        front,
+        front + 0.08,
+        bay * 0.65,
+        height,
+        color,
+      );
+    }
+  }
+  for (let i = 0; i <= 3; i++) {
+    pushFaceBox(
+      details,
+      face,
+      along + (i - 1.5) * bay,
+      1.25,
+      front + 0.05,
+      front + 0.14,
+      0.055,
+      2.46,
+      frame,
+    );
+  }
+}
+
+export function addWindowBox(
+  details: DetailBox[],
+  foliage: DetailBox[],
+  face: FaceFrame,
+  along: number,
+  base: number,
+  offset: number,
+  span: number,
+) {
+  pushFaceBox(
+    details,
+    face,
+    along,
+    base + 0.13,
+    offset - 0.16,
+    offset + 0.16,
+    span,
+    0.26,
+    "#974f36",
+  );
+  pushFaceBox(
+    details,
+    face,
+    along,
+    base + 0.24,
+    offset - 0.18,
+    offset + 0.18,
+    span + 0.06,
+    0.07,
+    "#c38358",
+  );
+  const count = Math.ceil(span / 0.33);
+  const pitch = span / count;
+  const colors = ["#3e6339", "#608336", "#457348", "#89a44a"];
+  for (let i = 0; i < count; i++) {
+    const x = along + (i - (count - 1) / 2) * pitch;
+    const rise = 0.28 + 0.16 * Math.sin(i * 4.2 + base);
+    pushFaceBox(
+      foliage,
+      face,
+      x,
+      base + 0.27 + rise * 0.25,
+      offset - 0.22,
+      offset + 0.26,
+      pitch * 1.75,
+      rise + 0.15,
+      colors[i % colors.length]!,
+    );
+    if (i % 3 === 0) {
+      pushFaceBox(
+        foliage,
+        face,
+        x,
+        base + 0.18,
+        offset + 0.1,
+        offset + 0.36,
+        0.24,
+        0.46,
+        "#527538",
+      );
+      pushFaceBox(
+        foliage,
+        face,
+        x + 0.07,
+        base + 0.36,
+        offset + 0.24,
+        offset + 0.38,
+        0.18,
+        0.15,
+        "#d95a68",
+      );
+    }
+  }
+}
+
 export function createSignCanvasTexture(
   width: number,
   height: number,
