@@ -27,6 +27,7 @@ export interface RoofBuildTarget {
   detailed?: boolean;
   distant?: boolean;
   farHorizon?: boolean;
+  roofBays?: number;
 }
 
 export interface RoofBuilders {
@@ -383,7 +384,21 @@ function addCorrugatedOrClayRoof(
     }
   }
   if (!pitchedEmitted) {
-    surface.addMetricRoofPolygon(polygon, () => roofBaseY + 0.08, ex, ez, tileW, tileH, color);
+    // Split the shop row in its roof plane so the corrugated depth bias cannot mask the bay colours.
+    const bays = target.roofBays ?? 1;
+    const deckHeight = () => roofBaseY + 0.08;
+    if (bays > 1 && !hasHoles) {
+      const pitch = spanU / bays;
+      for (let i = 0; i < bays; i++) {
+        const left = clipConvexRingByHalfPlane(outer, ex, ez, minU + pitch * i, 1);
+        const band = clipConvexRingByHalfPlane(left, ex, ez, minU + pitch * (i + 1), -1);
+        const panel: PolygonGeometry = { type: "Polygon", coordinates: [[...band, band[0]!]] };
+        const tint = CORRUGATED_PALETTE[(i * 3) % CORRUGATED_PALETTE.length]!;
+        surface.addMetricRoofPolygon(panel, deckHeight, ex, ez, tileW, tileH, tint);
+      }
+    } else {
+      surface.addMetricRoofPolygon(polygon, deckHeight, ex, ez, tileW, tileH, color);
+    }
     const area = polygonArea2d(polygon);
     if (
       target.detailed !== false &&

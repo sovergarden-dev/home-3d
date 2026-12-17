@@ -88,6 +88,14 @@ export const ROAD_DISPLAY_NAMES: Record<string, LocalizedLabel> = {
   "road-osm-300m-primary-way-720251506-8017895477": { vi: "Đ. Nguyễn Trãi", en: "Nguyen Trai St" },
 };
 
+export const THEATRE_LABEL = {
+  name: { vi: "Rạp Đại Quang", en: "Dai Quang Cinema" },
+  subtitle: {
+    vi: "Mặt tiền vàng và khán phòng mái vòm",
+    en: "Gold frontage and vaulted auditorium",
+  },
+};
+
 export const BUILDING_DISPLAY_NAMES: Record<string, LocalizedLabel> = {
   "building-neighbour-west": { vi: "Nhà ống 3 tầng", en: "3F Townhouse" },
   "building-neighbour-east": { vi: "Nhà phố 4 tầng", en: "4F Townhouse" },
@@ -119,12 +127,12 @@ export const BUILDING_DISPLAY_NAMES: Record<string, LocalizedLabel> = {
     en: "SE Corner Tran Hung Dao Building",
   },
   "building-focal-corner-sw": {
-    vi: "Nhà góc Tây Nam Trần Hưng Đạo",
-    en: "SW Corner Tran Hung Dao Building",
+    vi: "Sik Dak Fook · góc Tây Nam",
+    en: "Sik Dak Fook · SW corner",
   },
   "building-focal-corner-nw": {
-    vi: "Khối góc Tây Bắc ngã tư",
-    en: "NW Intersection Corner Block",
+    vi: "Sacombank · góc Tây Bắc",
+    en: "Sacombank · NW corner",
   },
   "building-focal-south-838e6ff5": {
     vi: "Nhà mặt tiền Trần Hưng Đạo",

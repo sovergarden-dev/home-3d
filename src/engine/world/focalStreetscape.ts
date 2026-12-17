@@ -1,7 +1,19 @@
 import * as THREE from "three";
 import { resolveTrafficSignalPhase, type TrafficSignalPhase } from "@/engine/life/simulation";
-import { polygonsOf, ringWithoutClosure, signedRingArea, surfaceCentroid } from "@/world/geometry";
-import type { Position2, SurfaceGeometry, WorldData } from "@/world/schema";
+import { surfaceCentroid } from "@/world/geometry";
+import type { SurfaceGeometry, WorldData } from "@/world/schema";
+import type { FocalLandmarks } from "@/world/enrichment/focalLandmarks";
+import type { UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
+import { addDaiQuangTheatre } from "./daiQuangTheatre";
+import { addIntersectionFacades } from "./intersectionFacades";
+import { addLandmarkSigns, type LandmarkSign } from "./landmarkSigns";
+import {
+  createSignCanvasTexture,
+  pushFaceBox,
+  resolveOutwardFace,
+  type DetailBox,
+  type FaceFrame,
+} from "./focalDetails";
 import { assessWallHeight } from "@/world/wallHeight";
 
 export const HANDCRAFTED_FOCAL_BUILDING_IDS = new Set([
@@ -24,18 +36,6 @@ export const HANDCRAFTED_FOCAL_BUILDING_IDS = new Set([
 
 type Disposable = { dispose: () => void };
 
-interface DetailBox {
-  x: number;
-  y: number;
-  z: number;
-  sx: number;
-  sy: number;
-  sz: number;
-  yaw: number;
-  tiltX?: number;
-  color: string;
-}
-
 interface LanternItem {
   x: number;
   y: number;
@@ -48,90 +48,10 @@ interface LanternItem {
 
 export interface FocalStreetscapeBundle {
   group: THREE.Group;
+  theatre: THREE.Mesh | null;
   setNight: (night: boolean) => void;
   setInspecting: (inspecting: boolean) => void;
   setTrafficSignal: (phase: TrafficSignalPhase) => void;
-}
-
-interface FaceFrame {
-  midX: number;
-  midZ: number;
-  ex: number;
-  ez: number;
-  nx: number;
-  nz: number;
-  length: number;
-  yaw: number;
-}
-
-function resolveOutwardFace(
-  geometry: SurfaceGeometry,
-  targetNormalX: number,
-  targetNormalZ: number,
-): FaceFrame | null {
-  const polygon = polygonsOf(geometry)[0];
-  const outer = polygon?.coordinates[0];
-  if (!outer) return null;
-  const raw = ringWithoutClosure(outer);
-  if (raw.length < 3) return null;
-  const ccwSign = signedRingArea(raw) >= 0 ? 1 : -1;
-
-  let best: { dot: number; frame: FaceFrame } | null = null;
-  for (let i = 0; i < raw.length; i += 1) {
-    const a = raw[i]!;
-    const b = raw[(i + 1) % raw.length]!;
-    const dx = b[0] - a[0];
-    const dz = b[1] - a[1];
-    const length = Math.hypot(dx, dz);
-    if (length < 1.5) continue;
-    const ex = dx / length;
-    const ez = dz / length;
-    const nx = ez * ccwSign;
-    const nz = -ex * ccwSign;
-    const dot = nx * targetNormalX + nz * targetNormalZ;
-    if (!best || dot > best.dot) {
-      best = {
-        dot,
-        frame: {
-          midX: (a[0] + b[0]) * 0.5,
-          midZ: (a[1] + b[1]) * 0.5,
-          ex,
-          ez,
-          nx,
-          nz,
-          length,
-          yaw: -Math.atan2(ez, ex),
-        },
-      };
-    }
-  }
-  return best && best.dot > 0.4 ? best.frame : null;
-}
-
-function pushFaceBox(
-  list: DetailBox[],
-  face: FaceFrame,
-  along: number,
-  yCenter: number,
-  outStart: number,
-  outEnd: number,
-  sx: number,
-  sy: number,
-  color: string,
-  tiltX?: number,
-) {
-  const outMid = (outStart + outEnd) * 0.5;
-  list.push({
-    x: face.midX + face.ex * along + face.nx * outMid,
-    y: yCenter,
-    z: face.midZ + face.ez * along + face.nz * outMid,
-    sx,
-    sy,
-    sz: Math.abs(outEnd - outStart),
-    yaw: face.yaw,
-    ...(tiltX !== undefined ? { tiltX } : {}),
-    color,
-  });
 }
 
 function buildDetailInstancedMesh(
@@ -308,32 +228,6 @@ interface ShophouseStyle {
   floors: number;
 }
 
-function createSignCanvasTexture(
-  width: number,
-  height: number,
-  draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void,
-  disposables: Disposable[],
-): THREE.CanvasTexture | null {
-  if (
-    typeof document === "undefined" ||
-    (typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent))
-  ) {
-    return null;
-  }
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return null;
-  draw(ctx, width, height);
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 4;
-  texture.needsUpdate = true;
-  disposables.push(texture);
-  return texture;
-}
-
 function buildLensInstancedMesh(items: readonly LensItem[], disposables: Disposable[]) {
   const geo = new THREE.SphereGeometry(0.11, 6, 4);
   const material = new THREE.MeshBasicMaterial({ color: "#ffffff" });
@@ -507,6 +401,8 @@ function addTrafficSignalPole(
 export function createFocalStreetscape(
   world: WorldData,
   disposables: Disposable[],
+  landmarks: FocalLandmarks | null = null,
+  infill?: UrbanInfillPlan | null,
 ): FocalStreetscapeBundle | null {
   const byId = new Map(world.buildings.map((building) => [building.localId, building]));
   const home = byId.get("building-focal-home");
@@ -693,6 +589,21 @@ export function createFocalStreetscape(
         );
       }
       pushFaceBox(details, face, 0, 1.85, 0.01, 0.07, face.length * 0.96, 3.6, "#7b837f");
+      for (let i = -12; i <= 12; i++) {
+        const post = i % 6 === 0;
+        pushFaceBox(
+          details,
+          face,
+          (i * face.length) / 26,
+          1.53,
+          0.1,
+          post ? 0.23 : 0.14,
+          post ? 0.12 : 0.045,
+          3.06,
+          post ? "#45524f" : "#9a9e92",
+        );
+      }
+      pushFaceBox(details, face, 0, 3.13, 0.01, 0.25, face.length, 0.14, "#545e57");
       addWallAcUnit(details, face, -3.35, 2.65);
     }
     const cornerNePart0 = cornerNe.parts?.[0];
@@ -810,7 +721,7 @@ export function createFocalStreetscape(
 
   // 5. 5F Teal Corner Apartment (SE corner across Trần Hưng Đạo)
   const cornerSeTeal = byId.get("building-focal-corner-se-teal");
-  if (cornerSeTeal) {
+  if (cornerSeTeal && !landmarks) {
     const northFace = resolveOutwardFace(cornerSeTeal.geometry, 0, -1);
     const westFace = resolveOutwardFace(cornerSeTeal.geometry, -1, 0);
     for (const face of [northFace, westFace]) {
@@ -984,8 +895,10 @@ export function createFocalStreetscape(
     ],
   ];
   for (const [id, dirs, style] of shophouseSpecs) {
+    if (landmarks && (id === "building-focal-corner-sw" || id === "building-focal-corner-nw"))
+      continue;
     const b = byId.get(id);
-    if (!b) continue;
+    if (!b || b.hidden) continue;
     addMultiStoryShophouse(details, b.parts?.[0]?.geometry ?? b.geometry, dirs, style);
   }
 
@@ -1136,9 +1049,23 @@ export function createFocalStreetscape(
   addZebraCrosswalk(details, -6.2, 28.4, 0.181, 0.983, 10.2, 7);
   addZebraCrosswalk(details, -25.2, 29.8, 0.15, 0.989, 10.2, 7);
 
+  const sourceDetailCount = details.length;
+  const signs: LandmarkSign[] = [];
+  const bulbs: DetailBox[] = [];
+  const theatre = landmarks
+    ? addDaiQuangTheatre(landmarks, infill, details, signs, bulbs, disposables)
+    : null;
+  if (landmarks) addIntersectionFacades(landmarks, byId, details, signs);
+  const setLandmarkNight = addLandmarkSigns(signs, group, disposables);
   const unitBox = new THREE.BoxGeometry(1, 1, 1);
   const detailMaterial = new THREE.MeshLambertMaterial();
   disposables.push(unitBox, detailMaterial);
+  if (bulbs.length) {
+    const brass = new THREE.MeshBasicMaterial({ toneMapped: false });
+    const marquee = buildDetailInstancedMesh("dai-quang:marquee-lights", unitBox, brass, bulbs);
+    group.add(marquee);
+    disposables.push(brass, marquee);
+  }
   if (details.length > 0) {
     const detailMesh = buildDetailInstancedMesh(
       "focal-streetscape:details",
@@ -1146,6 +1073,7 @@ export function createFocalStreetscape(
       detailMaterial,
       details,
     );
+    detailMesh.userData["sourceDetailCount"] = sourceDetailCount;
     disposables.push(detailMesh);
     group.add(detailMesh);
   }
@@ -1188,6 +1116,7 @@ export function createFocalStreetscape(
 
   return {
     group,
+    theatre,
     setNight(night: boolean) {
       if (lanternMaterial) {
         lanternMaterial.emissiveIntensity = night ? 2.2 : 0.4;
@@ -1195,6 +1124,7 @@ export function createFocalStreetscape(
       if (signMaterial) {
         signMaterial.emissiveIntensity = night ? 0.85 : 0.16;
       }
+      setLandmarkNight?.(night);
       if (showroomGlowMat) {
         showroomGlowMat.opacity = night ? 0.78 : 0.24;
       }
@@ -1204,6 +1134,7 @@ export function createFocalStreetscape(
     },
     setInspecting(inspecting: boolean) {
       group.visible = !inspecting;
+      if (theatre) theatre.visible = !inspecting;
     },
     setTrafficSignal,
   };

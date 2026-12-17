@@ -227,15 +227,19 @@ function fitLanterns(
 
 export function addStorefrontJoinery(street: THREE.Group, disposables: { dispose(): void }[]) {
   const panels = street.getObjectByName("focal-streetscape:details");
-  if (!(panels instanceof THREE.InstancedMesh)) return { panes: [], setNight: () => {} };
+  if (!(panels instanceof THREE.InstancedMesh))
+    return { panes: [], sourcePaneCount: 0, setNight: () => {} };
   const pieces: Finish[] = [];
   const panes: THREE.Matrix4[] = [];
   const matrix = new THREE.Matrix4();
   const paint = new THREE.Color();
+  const sourceDetailCount = panels.userData["sourceDetailCount"] ?? panels.count;
+  let sourcePaneCount = 0;
   for (let i = 0; i < panels.count; i++) {
     panels.getMatrixAt(i, matrix);
     panels.getColorAt(i, paint);
     trimOpening(panes, pieces, matrix, paint);
+    if (i < sourceDetailCount) sourcePaneCount = panes.length;
   }
   const lanterns = street.getObjectByName("focal-streetscape:lanterns");
   const { spills, spillMaterial } =
@@ -246,7 +250,7 @@ export function addStorefrontJoinery(street: THREE.Group, disposables: { dispose
     if (spillMaterial) spillMaterial.opacity = night ? 0.24 : 0;
     for (const spill of spills) spill.visible = night;
   };
-  if (!pieces.length) return { panes, setNight };
+  if (!pieces.length) return { panes, sourcePaneCount, setNight };
 
   const geometry = new THREE.BoxGeometry();
   const material = new THREE.MeshLambertMaterial();
@@ -259,5 +263,5 @@ export function addStorefrontJoinery(street: THREE.Group, disposables: { dispose
   trim.computeBoundingSphere();
   street.add(trim);
   disposables.push(trim, geometry, material);
-  return { panes, setNight };
+  return { panes, sourcePaneCount, setNight };
 }

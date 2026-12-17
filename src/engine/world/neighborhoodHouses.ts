@@ -5,6 +5,7 @@ import type {
   PlannedFacadeInstance,
 } from "@/world/enrichment/planMassingFacades";
 import { hash01 } from "@/world/enrichment/planSurroundings";
+import { planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import { infillItemFrame, type UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
 import {
   polygonsOf,
@@ -840,6 +841,7 @@ function computeNeighborhoodLayout(
     );
   };
 
+  const landmarks = planFocalLandmarks(world, massingPlan);
   // 4. Build roofs and facades for every target building.
   for (const target of targets) {
     if (!target.skipRoof) {
@@ -856,6 +858,7 @@ function computeNeighborhoodLayout(
           detailed: target.isCore,
           distant: target.isDistant,
           farHorizon: target.isFarPeriphery,
+          roofBays: landmarks && target.id === landmarks.row.localId ? landmarks.shopCount : 1,
         },
         builders,
       );

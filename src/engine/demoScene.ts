@@ -24,6 +24,7 @@ import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing, type MassingPlan } from "@/world/enrichment/planMassing";
 import { planMassingFacades, type MassingFacadePlan } from "@/world/enrichment/planMassingFacades";
 import { planUrbanInfill, type UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
+import { planFocalLandmarks, THEATRE_ID } from "@/world/enrichment/focalLandmarks";
 import {
   createPlacementContext,
   planSurroundings,
@@ -57,6 +58,7 @@ import { bindCameraPoseReader, type CameraFlyTarget } from "@/world/cameraPreset
 import { clampCameraPose, interpolateCameraPose, type CameraPose } from "@/memories/camera";
 import {
   FOCAL_BUILDING_SUBTITLES,
+  THEATRE_LABEL,
   resolveBuildingDisplayName,
   resolveRoadDisplayName,
 } from "@/world/neighborhoodLabels";
@@ -296,6 +298,8 @@ export function deriveShadowCameraBounds(
     }
   }
 
+  const landmarks = planFocalLandmarks(world, massingPlan);
+  if (landmarks) maxBuildingHeight = Math.max(maxBuildingHeight, landmarks.tower.roofTop);
   const effectiveHeight = Math.max(maxBuildingHeight, 4);
   const shadowThrow = Math.ceil(effectiveHeight * 2);
   const coveredHorizontal = Math.max(60, maxHorizontalRadius + shadowThrow);
@@ -473,6 +477,21 @@ export function buildSelectedFeatureInfo(
       selection.featureType === "building-part" && selection.parentFeatureId
         ? selection.parentFeatureId
         : selection.featureId;
+    if (
+      targetId === THEATRE_ID &&
+      world === HOME_NEIGHBORHOOD &&
+      selection.estimatedOrigin === "estimated_procedural"
+    ) {
+      return {
+        id: targetId,
+        kind: "building",
+        nameVi: THEATRE_LABEL.name.vi,
+        nameEn: THEATRE_LABEL.name.en,
+        subtitleVi: THEATRE_LABEL.subtitle.vi,
+        subtitleEn: THEATRE_LABEL.subtitle.en,
+        estimated: true,
+      };
+    }
     const building = world.buildings.find((item) => item.localId === targetId);
     if (!building) return null;
     const assessed = assessWallHeight(building, world.manifest.isSynthetic);
@@ -2184,7 +2203,22 @@ export function createDemoScene(
 
   const unsubscribeConfidence = subscribeConfidenceVisibility(() => {
     if (disposed) return;
-    worldBundle?.setConfidenceVisible(isConfidenceVisible());
+    const inspecting = isConfidenceVisible();
+    worldBundle?.setConfidenceVisible(inspecting);
+    const { selectedFeature, setSelectedFeature } = useAppStore.getState();
+    if (
+      selectedFeature?.kind === "building" &&
+      "world" in currentWorld &&
+      currentWorld.world === HOME_NEIGHBORHOOD
+    ) {
+      const tower = planFocalLandmarks(currentWorld.world, getHomeMassingPlan())?.tower;
+      if (tower && selectedFeature.id === tower.corner.localId) {
+        const source = { featureId: selectedFeature.id, featureType: "building" } as const;
+        setSelectedFeature(resolveSelectedFeatureInfo(inspecting ? source : tower.selection));
+      } else if (inspecting && selectedFeature.estimated) {
+        setSelectedFeature(null);
+      }
+    }
     syncInfillTelemetry();
     life?.configure();
     life?.update(0);
