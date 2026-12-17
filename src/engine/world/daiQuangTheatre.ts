@@ -206,9 +206,6 @@ function addMarquee(
   if (!portal) return null;
   const face = resolveOutwardFace(portal.geometry, 1, 0)!;
   const rear = resolveOutwardFace(portal.geometry, -1, 0)!;
-  const connectorWidth = lobby.depth * 0.85;
-  const reach = (rear.midX - end + (Math.abs(rear.ex) * connectorWidth) / 2) / -rear.nx;
-  pushFaceBox(details, rear, 0, lobby.height - 0.17, 0, reach, connectorWidth, 0.32, "#748486");
   addAdjacentShops(portal, infill, details);
 
   const span = face.length;
@@ -292,7 +289,7 @@ function addMarquee(
     ink: "#5c3628",
     ground: "#f5d987",
   });
-  return face;
+  return { face, rear };
 }
 
 export function addDaiQuangTheatre(
@@ -306,16 +303,6 @@ export function addDaiQuangTheatre(
   const profile = addAuditorium(plan, details);
   for (const wing of [plan.lobby, plan.service]) {
     const { x, z, width, depth, height } = wing;
-    details.push({
-      x,
-      y: height + 0.08,
-      z,
-      sx: width + 0.16,
-      sy: 0.16,
-      sz: depth + 0.3,
-      yaw: 0,
-      color: "#748486",
-    });
     const south = resolveOutwardFace(wing.footprint, 0, 1)!;
     const bays = Math.max(1, Math.floor(width / 3.5));
     const bayWidth = width / bays;

@@ -99,7 +99,7 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
   it("identifies the illustrated cinema at its entrance and vaulted hall only in street presentation", () => {
     const { factory, dispose } = sharedMaterials();
     const { massingPlan, facadePlan, infillPlan } = canonicalPlans();
-    const { hall, lobby } = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
+    const { hall, lobby, service } = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
     const bundle = buildWorldMeshes(
       HOME_NEIGHBORHOOD,
       factory,
@@ -138,6 +138,22 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       ).toMatchObject(cinema);
       const canopy = new THREE.Vector3(x + nx * 1.3, 3.7, z + nz * 1.3);
       expect(pickAt(canopy, new THREE.Vector3(0, 8, 0))).toMatchObject(cinema);
+      const rearX = x - nx * entrance.depth;
+      const rearZ = z - nz * entrance.depth;
+      const connector = new THREE.Vector3(
+        (lobby.x + lobby.width / 2 + rearX) / 2,
+        lobby.height,
+        rearZ,
+      );
+      const eave = new THREE.Vector3(
+        service.x,
+        service.height,
+        service.z + service.depth / 2 + 0.12,
+      );
+      expect([
+        pickAt(connector, new THREE.Vector3(0, 12, 0)),
+        pickAt(eave, new THREE.Vector3(0, 12, 0)),
+      ]).toMatchObject([cinema, cinema]);
       bundle.setConfidenceVisible(true);
       expect(roof()?.featureId).not.toBe(cinema.featureId);
       bundle.setConfidenceVisible(false);

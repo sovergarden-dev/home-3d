@@ -40,8 +40,9 @@ function wrapCorner(
 ) {
   // Follow the local street axes, including the slight skew of the two footprints.
   const inset = 1.15;
-  const cx = east.midX + side * east.ex * (east.length / 2 - inset) - east.nx * inset;
-  const cz = east.midZ + side * east.ez * (east.length / 2 - inset) - east.nz * inset;
+  const along = side * (east.length / 2 - inset);
+  const cx = east.midX - east.nz * along - east.nx * inset;
+  const cz = east.midZ + east.nx * along - east.nz * inset;
   const step = Math.PI / 16;
   const radius = 2.12;
   const panelWidth = 2 * radius * Math.tan(step / 2);

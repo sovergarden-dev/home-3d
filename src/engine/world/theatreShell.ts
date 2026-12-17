@@ -53,7 +53,7 @@ function entranceGeometry(face: FaceFrame) {
 export function createTheatreShell(
   plan: FocalLandmarks,
   profile: THREE.Shape,
-  entrance: FaceFrame | null,
+  entrance: { face: FaceFrame; rear: FaceFrame } | null,
   disposables: { dispose(): void }[],
 ) {
   const { hall, lobby, service } = plan;
@@ -76,9 +76,21 @@ export function createTheatreShell(
   for (const wing of [lobby, service]) {
     const body = new THREE.BoxGeometry(wing.width, wing.height, wing.depth);
     body.translate(wing.x, wing.height / 2, wing.z);
-    parts.push(paint(body, "#c6b598", wing.height));
+    const cap = new THREE.BoxGeometry(wing.width + 0.16, 0.16, wing.depth + 0.3);
+    cap.translate(wing.x, wing.height + 0.08, wing.z);
+    parts.push(paint(body, "#c6b598", wing.height), paint(cap, "#748486", wing.height + 0.16));
   }
-  if (entrance) parts.push(...entranceGeometry(entrance));
+  if (entrance) {
+    const { face, rear } = entrance;
+    const width = lobby.depth * 0.85;
+    const end = lobby.x + lobby.width / 2;
+    const reach = (rear.midX - end + (Math.abs(rear.ex) * width) / 2) / -rear.nx;
+    const connector = new THREE.BoxGeometry(width, 0.32, reach);
+    connector.translate(0, lobby.height - 0.17, reach / 2);
+    connector.rotateY(Math.atan2(rear.nx, rear.nz));
+    connector.translate(rear.midX, 0, rear.midZ);
+    parts.push(...entranceGeometry(face), paint(connector, "#748486", lobby.height));
+  }
 
   // One draw and one pick target for the complete illustration, separate from the infill shells.
   const geometry = mergeGeometries(parts);
