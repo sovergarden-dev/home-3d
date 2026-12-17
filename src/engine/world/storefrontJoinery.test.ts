@@ -34,6 +34,57 @@ function visibleInScene(root: THREE.Object3D, target: THREE.Object3D): boolean {
 }
 
 describe("surveyed street openings", () => {
+  it("bakes trimmed lane markings and window frames without changing their positions or colors", () => {
+    const factory = (color: string) => new THREE.MeshStandardMaterial({ color });
+    const source = buildWorldMeshes(HOME_NEIGHBORHOOD, factory);
+    const scene = buildWorldMeshes(HOME_NEIGHBORHOOD, factory, "vi", null, null, null, "baked");
+    try {
+      for (const name of [
+        "street-trim:instanced",
+        "focal-streetscape:joinery",
+        "focal-streetscape:details",
+      ]) {
+        const instances = source.group.getObjectByName(name) as THREE.InstancedMesh;
+        const mesh = scene.group.getObjectByName(name) as THREE.Mesh;
+        expect(instances.count).toBeGreaterThan(0);
+        expect(mesh).toBeInstanceOf(THREE.Mesh);
+        expect(mesh).not.toBeInstanceOf(THREE.InstancedMesh);
+        expect(mesh.material).toMatchObject({ vertexColors: true });
+        const template = instances.geometry.getAttribute("position");
+        const positions = mesh.geometry.getAttribute("position");
+        const colors = mesh.geometry.getAttribute("color");
+        expect(positions.count).toBe(template.count * instances.count);
+        const transform = new THREE.Matrix4();
+        const color = new THREE.Color();
+        const original = new THREE.Vector3();
+        const baked = new THREE.Vector3();
+        let maxError = 0;
+        let maxColorError = 0;
+        for (let i = 0; i < instances.count; i++) {
+          instances.getMatrixAt(i, transform);
+          instances.getColorAt(i, color);
+          const start = i * template.count;
+          for (let j = 0; j < template.count; j++) {
+            original.fromBufferAttribute(template, j).applyMatrix4(transform);
+            baked.fromBufferAttribute(positions, start + j);
+            maxError = Math.max(maxError, original.distanceTo(baked));
+            maxColorError = Math.max(
+              maxColorError,
+              Math.abs(colors.getX(start + j) - color.r),
+              Math.abs(colors.getY(start + j) - color.g),
+              Math.abs(colors.getZ(start + j) - color.b),
+            );
+          }
+        }
+        expect(maxError).toBeLessThan(0.0001);
+        expect(maxColorError).toBe(0);
+      }
+    } finally {
+      source.dispose();
+      scene.dispose();
+    }
+  });
+
   it("keeps all zebra stripes on the road paint layer and separates the lane dashes", () => {
     const world = buildWorldMeshes(
       HOME_NEIGHBORHOOD,
