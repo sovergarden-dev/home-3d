@@ -1,6 +1,12 @@
 # Nhật ký Codex — Phố Nhà Mình
 
-## Hiện trạng (17/12/2026 — PR #58 hợp nhất tại `e4e55451c66d4f3bf14c974dafac1ec1aa58d748`)
+## Hiện trạng (17/12/2026 — PR #60 hợp nhất tại `08415a6264625b4a5a4a1a60fa8d4ab9905dd816`)
+
+- [PR #60](https://github.com/sovergarden-dev/home-3d/pull/60) thêm rạp Đại Quang, các mặt tiền quanh ngã tư, vùng tránh va chạm và sửa khôi phục camera. Kích thước và hiện trạng công trình minh họa cần khảo sát thực địa. Xem [quyết định kiến trúc](DECISIONS.md).
+- Head `bb1821fb2f3940c862f5158e259d82b28394c8bf` đạt [CI 50018553860](https://github.com/sovergarden-dev/home-3d/actions/runs/50018553860) **4/4** sau khi gộp hình học tĩnh. Bài WebKit 20 lần đổi góc nhìn đạt 18.004 ms so với mốc 21.643 ms. Chromium đạt 36 bài và 5 bài PWA. Firefox và WebKit mỗi trình duyệt đạt 35 bài, bỏ qua 1 bài đo bộ nhớ dành cho Chromium. Trên Windows, 813 bài Vitest đạt, pipeline đạt 281 bài và bỏ qua 2 bài quyền tệp POSIX. Trên Linux, pipeline đạt 283 bài.
+- [CI 50021853257 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50021853257) **3/4**. WebKit hết 90 giây khi đo chuyển mức chi tiết. Chạy lại riêng WebKit vì thời gian các bài trên máy CI tăng đồng loạt với cùng cây mã. Lần hai qua 35 bài chức năng, bài hiệu năng mất 19.026 ms so với mốc 14.731 ms, vượt trần 10%. Giữ nguyên các ngưỡng và chuyển sang tối ưu chi phí vẽ chi tiết tĩnh.
+
+## Mốc kiểm chứng trước PR #60 (17/12/2026 — PR #58 hợp nhất tại `e4e55451c66d4f3bf14c974dafac1ec1aa58d748`)
 
 - **Gói khu phố chuẩn bán kính `300 m` (`datasetRevision: "h6-osm-overture-focal-300m-2026-12-02"`, mã băm gói `3b02f761…19c7`):** gồm **`138` tuyến đường OSM** và **`931` công trình nguồn** = **`15` công trình khảo sát cụm tâm** + **`368` OpenStreetMap** + **`7` Overture Maps (`ODbL 1.0`)** + **`541` Google Open Buildings (`CC BY 4.0`)**, kèm **`916` khối dựng cao ước lượng (`estimated_procedural`)**, **`116` khối lấp nền minh hoạ (`estimated_infill`, không chọn được)** và **`413` đoạn vỉa hè nổi suy luận**. Tuyến POV `43` đoạn (`16d5114b…`), `origin` trong `homeNeighborhood.georef.json` và trạng thái `verificationStatus: "REAL_WORLD_NOT_VERIFIED"` giữ nguyên vẹn; [Bảng kê nguồn và phạm vi trích xuất](../pipeline/data/home-300m/manifest.json).
 - **Chuỗi PR #54 → #58 trên `origin/main`:**
