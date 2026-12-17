@@ -1,6 +1,9 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
+import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
+import { planMassing } from "@/world/enrichment/planMassing";
+import { segmentsIntersect, surfaceBounds, surfaceCentroid } from "@/world/geometry";
 import { buildWorldMeshes } from "./buildWorldMeshes";
 
 function paintFootprint(bounds: THREE.Box3, matrix: THREE.Matrix4) {
@@ -85,11 +88,16 @@ describe("surveyed street openings", () => {
     }
   });
 
-  it("keeps all zebra stripes on the road paint layer and separates the lane dashes", () => {
+  it.each([
+    { view: "source", illustrated: false, count: 40 },
+    { view: "illustrated", illustrated: true, count: 47 },
+  ])("separates $view crossings from dashes", ({ illustrated, count }) => {
     const world = buildWorldMeshes(
       HOME_NEIGHBORHOOD,
       (color, roughness = 1, metalness = 0) =>
         new THREE.MeshStandardMaterial({ color, roughness, metalness }),
+      "vi",
+      illustrated ? planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!) : null,
     );
     try {
       const stripes = world.group.getObjectByName("focal-streetscape:crossings");
@@ -97,7 +105,7 @@ describe("surveyed street openings", () => {
       if (!(stripes instanceof THREE.InstancedMesh) || !(dashes instanceof THREE.InstancedMesh)) {
         throw new Error("Missing crossing or lane markings");
       }
-      expect(stripes.count).toBe(40);
+      expect(stripes.count).toBe(count);
       const roads: THREE.Mesh[] = [];
       world.layers.roads.traverseVisible((object) => {
         if (
@@ -132,6 +140,37 @@ describe("surveyed street openings", () => {
         const gap = stripe.point.y - surface.point.y;
         expect(gap).toBeGreaterThanOrEqual(-1e-6);
         expect(gap).toBeLessThan(0.05);
+      }
+      if (illustrated) {
+        const bank = HOME_NEIGHBORHOOD.buildings.find(
+          (b) => b.localId === "building-focal-corner-nw",
+        )!;
+        const [cx, cz] = surfaceCentroid(bank.geometry);
+        const eastWall = surfaceBounds(bank.geometry).maxX;
+        const north = stripeFootprints.filter(({ center }) => center.x > cx && center.y < cz);
+        expect(north).toHaveLength(21);
+        const nearest = Math.min(...north.map(({ center }) => center.x - eastWall));
+        expect(nearest).toBeGreaterThan(0.6);
+        expect(nearest).toBeLessThan(2.5);
+        const crossed = new Set<string>();
+        for (const { center, halfX } of north) {
+          const left = center.clone().sub(halfX).toArray();
+          const right = center.clone().add(halfX).toArray();
+          for (const { localId, polylineENU } of HOME_NEIGHBORHOOD.roads) {
+            for (let i = 1; i < polylineENU.length; i++) {
+              if (segmentsIntersect(left, right, polylineENU[i - 1]!, polylineENU[i]!)) {
+                crossed.add(localId);
+              }
+            }
+          }
+        }
+        expect(crossed).toEqual(
+          new Set([
+            "road-osm-300m-primary-way-326848001-b1ab121f47",
+            "road-osm-300m-primary-way-1539068826-4fcded68d1",
+            "road-osm-300m-primary-way-466671836-ff4216d06e",
+          ]),
+        );
       }
       const dash = new THREE.Matrix4();
       const point = new THREE.Vector3();

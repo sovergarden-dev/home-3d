@@ -3,6 +3,8 @@ import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js
 import { createSignCanvasTexture, type FaceFrame } from "./focalDetails";
 import { createLightPoolTexture } from "./nightIllumination";
 
+type Poster = "sunset" | "moon" | "lanterns";
+
 export type LandmarkSign = {
   face: FaceFrame;
   height: number;
@@ -10,16 +12,48 @@ export type LandmarkSign = {
   width: number;
   rise: number;
   lightEntrance?: boolean;
-} & ({ title: string; ink: string; ground: string } | { poster: "sunset" | "moon" });
+  radius?: number;
+} & ({ title: string; ink: string; ground: string } | { poster: Poster });
 
-function paintPoster(
-  ctx: CanvasRenderingContext2D,
-  width: number,
-  height: number,
-  poster: "sunset" | "moon",
-) {
+function paintPoster(ctx: CanvasRenderingContext2D, width: number, height: number, poster: Poster) {
   ctx.save();
   ctx.scale(width / 80, height / 120);
+  if (poster === "lanterns") {
+    const sky = ctx.createLinearGradient(0, 0, 0, 120);
+    sky.addColorStop(0, "#182737");
+    sky.addColorStop(1, "#773632");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, 80, 120);
+    ctx.strokeStyle = "#f7b856";
+    ctx.lineWidth = 0.9;
+    for (let row = 0; row < 4; row++) {
+      const y = 88 + row * 6;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.bezierCurveTo(28, y - 17, 49, y + 31, 80, y - 3);
+      ctx.stroke();
+    }
+    for (const [x, y, r] of [
+      [13, 25, 9],
+      [58, 30, 17],
+      [29, 57, 13],
+    ] as const) {
+      ctx.fillStyle = "#ffcd76";
+      ctx.fillRect(x - 0.6, 0, 1.2, y);
+      ctx.fillRect(x - 1, y + r, 2, r * 0.75);
+      ctx.fillStyle = "#dc422b";
+      ctx.beginPath();
+      ctx.ellipse(x, y, r, r * 1.1, 0, 0, Math.PI * 2);
+      ctx.fill();
+      for (const size of [0.36, 0.74, 1]) {
+        ctx.beginPath();
+        ctx.ellipse(x, y, r * size, r * 1.1, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+    return;
+  }
   ctx.fillStyle = poster === "moon" ? "#173853" : "#bd5034";
   ctx.fillRect(0, 0, 80, 120);
   ctx.fillStyle = "#ffdc84";
@@ -89,16 +123,22 @@ export function addLandmarkSigns(
   disposables: { dispose(): void }[],
 ) {
   if (!signs.length) return null;
+  const width = 768;
   const slotHeight = 128;
+  const columns = Math.ceil((signs.length * slotHeight) / 2048);
+  const rows = Math.ceil(signs.length / columns);
   const atlas = createSignCanvasTexture(
-    768,
-    slotHeight * signs.length,
-    (ctx, width) => {
+    width * columns,
+    slotHeight * rows,
+    (ctx) => {
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       signs.forEach((sign, index) => {
         ctx.save();
-        ctx.translate(0, slotHeight * index);
+        ctx.translate((index % columns) * width, Math.floor(index / columns) * slotHeight);
+        ctx.beginPath();
+        ctx.rect(0, 0, width, slotHeight);
+        ctx.clip();
         if ("poster" in sign) {
           paintPoster(ctx, width, slotHeight, sign.poster);
           ctx.restore();
@@ -126,11 +166,22 @@ export function addLandmarkSigns(
   );
   if (!atlas) return null;
 
-  const planes = signs.map(({ face, width, rise, offset, height }, index) => {
-    const plane = new THREE.PlaneGeometry(width, rise);
+  const planes = signs.map(({ face, width, rise, offset, height, radius }, index) => {
+    const plane = new THREE.PlaneGeometry(width, rise, radius ? 12 : 1);
+    if (radius) {
+      const position = plane.getAttribute("position");
+      const normal = plane.getAttribute("normal");
+      for (let i = 0; i < position.count; i++) {
+        const arc = position.getX(i) / radius;
+        position.setX(i, Math.sin(arc) * radius);
+        position.setZ(i, (Math.cos(arc) - 1) * radius);
+        normal.setXYZ(i, Math.sin(arc), 0, Math.cos(arc));
+      }
+    }
     const uv = plane.getAttribute("uv");
     for (let i = 0; i < uv.count; i++) {
-      uv.setY(i, 1 - (index + 0.96 - 0.92 * uv.getY(i)) / signs.length);
+      uv.setX(i, ((index % columns) + 0.005 + 0.99 * uv.getX(i)) / columns);
+      uv.setY(i, 1 - (Math.floor(index / columns) + 0.96 - 0.92 * uv.getY(i)) / rows);
     }
     plane.rotateY(Math.atan2(face.nx, face.nz));
     plane.translate(face.midX + face.nx * offset, height, face.midZ + face.nz * offset);
