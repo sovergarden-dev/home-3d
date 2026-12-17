@@ -1,4 +1,6 @@
 import * as THREE from "three";
+import { isPlanCameraZenith } from "../view/planCamera";
+import { bakeStaticBoxes } from "./surroundingsMeshes";
 
 type Finish = { matrix: THREE.Matrix4; color: THREE.Color };
 
@@ -225,6 +227,43 @@ function fitLanterns(
   return { spills, spillMaterial };
 }
 
+function addLandmarkBoxes(
+  street: THREE.Group,
+  box: THREE.BufferGeometry,
+  parts: Finish[],
+  disposables: { dispose(): void }[],
+) {
+  const geometry = bakeStaticBoxes(box, parts);
+  if (!geometry) return;
+  const indices = geometry.getIndex()!;
+  const normals = geometry.getAttribute("normal");
+  const order = indices.array.slice();
+  let topCount = 0;
+  let end = order.length;
+  // Each box triangle has a single flat normal, including the sloped awnings and vaulted roof.
+  for (let i = 0; i < indices.count; i += 3) {
+    const upward = normals.getY(indices.getX(i)) > 0;
+    if (!upward) end -= 3;
+    const offset = upward ? topCount : end;
+    order[offset] = indices.getX(i);
+    order[offset + 1] = indices.getX(i + 1);
+    order[offset + 2] = indices.getX(i + 2);
+    if (upward) topCount += 3;
+  }
+  indices.array.set(order);
+  const material = new THREE.MeshLambertMaterial({ vertexColors: true });
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.name = "focal-streetscape:landmark-boxes";
+  mesh.userData["nonPickable"] = true;
+  mesh.raycast = () => {};
+  mesh.onBeforeRender = (_renderer, _scene, camera) => {
+    const plan = camera instanceof THREE.OrthographicCamera && isPlanCameraZenith(camera);
+    geometry.setDrawRange(0, plan ? topCount : indices.count);
+  };
+  street.add(mesh);
+  disposables.push(geometry, material);
+}
+
 export function addStorefrontJoinery(street: THREE.Group, disposables: { dispose(): void }[]) {
   const panels = street.getObjectByName("focal-streetscape:details");
   if (!(panels instanceof THREE.InstancedMesh))
@@ -234,13 +273,21 @@ export function addStorefrontJoinery(street: THREE.Group, disposables: { dispose
   const matrix = new THREE.Matrix4();
   const paint = new THREE.Color();
   const sourceDetailCount = panels.userData["sourceDetailCount"] ?? panels.count;
+  const landmarkBoxes: Finish[] = [];
   let sourcePaneCount = 0;
   for (let i = 0; i < panels.count; i++) {
     panels.getMatrixAt(i, matrix);
     panels.getColorAt(i, paint);
-    trimOpening(panes, pieces, matrix, paint);
-    if (i < sourceDetailCount) sourcePaneCount = panes.length;
+    if (i < sourceDetailCount) {
+      trimOpening(panes, pieces, matrix, paint);
+      sourcePaneCount = panes.length;
+    } else {
+      landmarkBoxes.push({ matrix: matrix.clone(), color: paint.clone() });
+      trimOpening(panes, landmarkBoxes, matrix, paint);
+    }
   }
+  panels.count = sourceDetailCount;
+  addLandmarkBoxes(street, panels.geometry, landmarkBoxes, disposables);
   const lanterns = street.getObjectByName("focal-streetscape:lanterns");
   const { spills, spillMaterial } =
     lanterns instanceof THREE.InstancedMesh
