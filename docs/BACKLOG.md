@@ -18,7 +18,7 @@
   - **Vòng đời bộ nhớ SPA 20 chu kỳ (`8296d3c`):** **PASS** (`Documents: 0`, `Nodes: 0`, `JSEventListeners: 0`, `JSHeapUsedSize +1,63 MB ≤ 4,0 MB`).
 - **Danh sách Tier 3 chờ chủ dự án quyết định / cung cấp (`NOT_VERIFIED` / `REAL_WORLD_NOT_VERIFIED` / `NOT_DONE`):**
   - Kiểm tra bản Preview trên Lovable và bấm **Publish** cập nhật `nhacvl.lovable.app` sau khi merge PR #58/#59 (đồng bộ SHA đang phục vụ công khai).
-  - Khảo sát thực địa, ảnh/video đối chiếu (gồm công năng khoảng sân Tây Bắc đang giữ trống và xác nhận hiển thị công trình tâm `#58`), ranh lô, cao độ đo đạc, model kiến trúc sư (P6) và bản quét khi xây xong (P11) để gỡ `REAL_WORLD_NOT_VERIFIED`.
+  - Khảo sát thực địa, ảnh/video đối chiếu (gồm vị trí, kích thước và công năng hiện tại của cụm rạp Đại Quang ở phía Tây Bắc và xác nhận hiển thị công trình tâm `#58`), ranh lô, cao độ đo đạc, model kiến trúc sư (P6) và bản quét khi xây xong (P11) để gỡ `REAL_WORLD_NOT_VERIFIED`.
   - Đo thực tế trên thiết bị thật iPhone Safari / Android, Firefox GPU thật, `DPR > 1`, và chạy lại soak liên tục 30 phút trên gói `300 m` (`931` nhà) nếu cần nâng mức chứng nhận ngoài mốc M3 lịch sử.
   - Deploy riêng tư Cloudflare Workers + Access + R2 (theo `docs/PRIVATE_DEPLOY_RUNBOOK.md`) và chọn giấy phép mã nguồn (`LICENSE`).
 
