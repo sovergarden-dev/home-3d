@@ -1,6 +1,12 @@
 # Nhật ký Codex — Phố Nhà Mình
 
-## Hiện trạng (17/12/2026 — PR #61 hợp nhất tại `9c20bfac1f75a045adfc65d81efa8b735b4a311b`)
+## Hiện trạng (17/12/2026 — PR #62 hợp nhất tại `773a66f1a4e86e150b78e8000dd3db461e5ec8bf`)
+
+- [PR #62](https://github.com/sovergarden-dev/home-3d/pull/62) hoàn thiện mặt tiền và vạch qua đường phía bắc. Review độc lập đã xác nhận sửa lỗi hai thanh cửa trùng mặt và kiểm tra đủ ba trục đường. Vị trí biển, ranh công trình và hiện trạng lô Đông Bắc cần xác minh thực địa. [Phạm vi minh họa](DECISIONS.md)
+- Head `949f4c6ace3651d246083ce5bd35c637528cc901` đạt [CI 50071664255](https://github.com/sovergarden-dev/home-3d/actions/runs/50071664255) **4/4**. [CI 50074891708 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50074891708) đạt **4/4**. Cả hai lượt đều xanh ngay lần đầu. Trên main, WebKit đổi góc nhìn 20 lần trong 11.914 ms, mốc đối chiếu trên cùng máy là 20.882 ms.
+- Hai lượt CI đạt 815 bài Vitest, 283 bài pipeline, 4 nhóm kiểm tra Worker, 36 bài Chromium và 5 bài PWA mỗi lượt. Firefox và WebKit mỗi trình duyệt đạt 35 bài, bỏ qua bài đo bộ nhớ riêng của Chromium. Gitleaks sạch. Trên Windows, pipeline đạt 281 bài và bỏ qua 2 bài quyền tệp POSIX.
+
+## PR #61 (17/12/2026 — hợp nhất tại `9c20bfac1f75a045adfc65d81efa8b735b4a311b`)
 
 - [PR #61](https://github.com/sovergarden-dev/home-3d/pull/61) gộp chi tiết cố định sau khi xử lý vạch qua đường. Trên thiết bị báo 1–4 luồng, WebGL dùng một mẫu mỗi điểm ảnh, các cạnh chéo có thể kém mịn hơn. Đã kiểm tra 4 luồng mô phỏng và 16 luồng trên GPU thật. Điện thoại thật và hiện trạng rạp vẫn cần kiểm chứng.
 - [CI 50035839366](https://github.com/sovergarden-dev/home-3d/actions/runs/50035839366) qua 35 bài chức năng WebKit. Bài đo hiệu năng vượt trần ở cả hai lượt. Lý do chạy lại là thời gian của bản đối chiếu biến động mạnh trên cùng mẫu CPU. Bản tiếp theo điều chỉnh khử răng cưa theo thiết bị.
