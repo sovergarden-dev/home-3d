@@ -22,7 +22,7 @@ export interface SurroundingsMeshes {
 
 interface Part {
   matrix: THREE.Matrix4;
-  color: number;
+  color: number | THREE.Color;
 }
 
 const GREENS = [0x2f6341, 0x3e6e4d, 0x4e8249, 0x416b43];
@@ -182,7 +182,7 @@ function instanced(
   const color = new THREE.Color();
   parts.forEach((part, index) => {
     mesh.setMatrixAt(index, part.matrix);
-    mesh.setColorAt(index, color.setHex(part.color));
+    mesh.setColorAt(index, color.set(part.color));
   });
   mesh.instanceMatrix.needsUpdate = true;
   if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
@@ -339,7 +339,7 @@ function packStaticPropParts(
         n6 = nm[6]!,
         n7 = nm[7]!,
         n8 = nm[8]!;
-      color.setHex(part.color);
+      color.set(part.color);
       const cr = color.r;
       const cg = color.g;
       const cb = color.b;
@@ -403,6 +403,11 @@ function packStaticPropParts(
     sphereRadius: Math.hypot(maxX - cx, maxY - cy, maxZ - cz),
     partCount,
   };
+}
+
+export function bakeStaticBoxes(box: THREE.BufferGeometry, parts: readonly Part[]) {
+  const packed = packStaticPropParts([{ geometry: box, parts }]);
+  return packed ? unpackBakedProps(packed) : null;
 }
 
 export function createSurroundingsMeshes(plan: SurroundingsPlan): SurroundingsMeshes {

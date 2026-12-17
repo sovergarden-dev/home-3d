@@ -2,8 +2,17 @@ import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import { confidenceColor } from "@/engine/confidence/wallConfidence";
 import { createLifeRenderer } from "@/engine/life/rendering";
-import { createLifeSimulation } from "@/engine/life/simulation";
-import { pointInPolygon, polygonsOf, ringWithoutClosure, signedRingArea } from "@/world/geometry";
+import { createLifeSimulation, createWorldSafePose } from "@/engine/life/simulation";
+import { pickFeature } from "@/engine/interaction/featurePicking";
+import { planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
+import {
+  pointInPolygon,
+  polygonsOf,
+  ringWithoutClosure,
+  signedRingArea,
+  surfaceAreaIntersects,
+  surfaceCentroid,
+} from "@/world/geometry";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing } from "@/world/enrichment/planMassing";
 import { planMassingFacades } from "@/world/enrichment/planMassingFacades";
@@ -69,6 +78,146 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     }
     return cachedPlans;
   }
+
+  it("keeps the theatre clear of existing buildings and protects its interior from moving actors", () => {
+    const { massingPlan, infillPlan } = canonicalPlans();
+    const plan = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
+    const canStand = createWorldSafePose(HOME_NEIGHBORHOOD, massingPlan);
+    const existing = [...HOME_NEIGHBORHOOD.buildings, ...infillPlan.items];
+    for (const wing of [plan.hall, plan.lobby, plan.service]) {
+      const overlap = existing.filter((item) =>
+        surfaceAreaIntersects(item.geometry, wing.footprint),
+      );
+      expect(overlap.map((item) => item.localId)).toEqual([]);
+      expect(canStand(wing.x, wing.z, 0, "pedestrian")).toBe(false);
+    }
+    expect(planFocalLandmarks(HOME_NEIGHBORHOOD, null)).toBeNull();
+    expect(planFocalLandmarks(SYNTHETIC_NEIGHBORHOOD, massingPlan)).toBeNull();
+    expect(planFocalLandmarks(structuredClone(HOME_NEIGHBORHOOD), massingPlan)).toBeNull();
+  });
+
+  it("identifies the illustrated cinema at its entrance and vaulted hall only in street presentation", () => {
+    const { factory, dispose } = sharedMaterials();
+    const { massingPlan, facadePlan, infillPlan } = canonicalPlans();
+    const { hall, lobby, service } = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
+    const bundle = buildWorldMeshes(
+      HOME_NEIGHBORHOOD,
+      factory,
+      "vi",
+      massingPlan,
+      facadePlan,
+      infillPlan,
+    );
+    try {
+      const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 70);
+      const pickAt = (target: THREE.Vector3, offset: THREE.Vector3) => {
+        camera.position.copy(target).add(offset);
+        camera.lookAt(target);
+        camera.updateMatrixWorld(true);
+        bundle.group.updateMatrixWorld(true);
+        return pickFeature(new THREE.Raycaster(), new THREE.Vector2(), camera, bundle.group);
+      };
+      const roof = () =>
+        pickAt(new THREE.Vector3(hall.x, hall.height, hall.z), new THREE.Vector3(0, 35, 1));
+      const cinema = {
+        featureId: "illustration-dai-quang",
+        featureType: "building",
+        estimatedOrigin: "estimated_procedural",
+      };
+      expect(roof()).toMatchObject(cinema);
+      const entrance = infillPlan.items.find(
+        (item) =>
+          item.outwardNormal[0] > 0.9 &&
+          Math.abs(item.center[1] - lobby.z) < item.width / 2 &&
+          Math.abs(item.center[0] - lobby.x) < 20,
+      )!;
+      const [x, z] = entrance.facadeFrontCenter;
+      const [nx, nz] = entrance.outwardNormal;
+      expect(
+        pickAt(new THREE.Vector3(x, 5, z), new THREE.Vector3(8 * nx, 0, 8 * nz)),
+      ).toMatchObject(cinema);
+      const canopy = new THREE.Vector3(x + nx * 1.3, 3.7, z + nz * 1.3);
+      expect(pickAt(canopy, new THREE.Vector3(0, 8, 0))).toMatchObject(cinema);
+      const rearX = x - nx * entrance.depth;
+      const rearZ = z - nz * entrance.depth;
+      const connector = new THREE.Vector3(
+        (lobby.x + lobby.width / 2 + rearX) / 2,
+        lobby.height,
+        rearZ,
+      );
+      const eave = new THREE.Vector3(
+        service.x,
+        service.height,
+        service.z + service.depth / 2 + 0.12,
+      );
+      expect([
+        pickAt(connector, new THREE.Vector3(0, 12, 0)),
+        pickAt(eave, new THREE.Vector3(0, 12, 0)),
+      ]).toMatchObject([cinema, cinema]);
+      bundle.setConfidenceVisible(true);
+      expect(roof()?.featureId).not.toBe(cinema.featureId);
+      bundle.setConfidenceVisible(false);
+      expect(roof()).toMatchObject(cinema);
+    } finally {
+      bundle.dispose();
+      dispose();
+    }
+  }, 20000);
+
+  it("picks one estimated tower from both levels and restores the surveyed corner on inspection", () => {
+    const { factory, dispose } = sharedMaterials();
+    const { massingPlan, facadePlan, infillPlan } = canonicalPlans();
+    const bundle = buildWorldMeshes(
+      HOME_NEIGHBORHOOD,
+      factory,
+      "vi",
+      massingPlan,
+      facadePlan,
+      infillPlan,
+    );
+    try {
+      const theatre = bundle.group.getObjectByName("dai-quang:auditorium")!;
+      const visible = () => {
+        let found = false;
+        bundle.group.traverseVisible((obj) => {
+          if (obj === theatre) found = true;
+        });
+        return found;
+      };
+      const { corner } = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!.tower;
+      const [x, z] = surfaceCentroid(corner.geometry);
+      const pick = (height: number) => {
+        const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+        camera.position.set(x + 20, height, z);
+        camera.lookAt(x, height, z);
+        camera.updateMatrixWorld(true);
+        bundle.group.updateMatrixWorld(true);
+        return pickFeature(new THREE.Raycaster(), new THREE.Vector2(), camera, bundle.group);
+      };
+      const tower = {
+        featureId: "building-focal-corner-sw",
+        estimatedOrigin: "estimated_procedural",
+        confidence: "inferred",
+        estimatedLevels: 10,
+      };
+      expect(visible()).toBe(true);
+      expect(pick(24)).toMatchObject(tower);
+      expect(pick(5)).toMatchObject(tower);
+      bundle.setConfidenceVisible(true);
+      expect(visible()).toBe(false);
+      expect(pick(24)?.featureId).not.toBe(tower.featureId);
+      const source = pick(5);
+      expect(source?.featureId).toBe(tower.featureId);
+      expect(source?.estimatedOrigin).toBeUndefined();
+      expect(source?.confidence).toBe("known");
+      bundle.setConfidenceVisible(false);
+      expect(pick(5)).toMatchObject(tower);
+      expect(visible()).toBe(true);
+    } finally {
+      bundle.dispose();
+      dispose();
+    }
+  }, 20000);
 
   it("highlights a selected massing building via single overlay proxy without exploding layer-0 meshes", () => {
     const { factory, dispose } = sharedMaterials();
@@ -581,6 +730,7 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     // 3. All 916 canonical massing items: <= 0.01 m² overflow, 0 neighbor overhangs, full footprint coverage.
     const { massingPlan } = canonicalPlans();
     expect(massingPlan.items).toHaveLength(916);
+    const landmarks = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
     const neighborBounds = massingPlan.items.map((item) => {
       const polys = polygonsOf(item.footprint);
       let minX = Infinity,
@@ -622,6 +772,7 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
           roofType: item.roofType,
           wallColor: "#dfd3be",
           levels: item.levels,
+          roofBays: item === landmarks.row ? landmarks.shopCount : 1,
           detailed: true,
         },
         builders,

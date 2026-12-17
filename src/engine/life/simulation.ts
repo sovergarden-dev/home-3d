@@ -1,5 +1,6 @@
 import type { SurfaceGeometry, WorldData } from "@/world/schema";
 import type { MassingPlan, PlannedMassingItem } from "@/world/enrichment/planMassing";
+import { planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import {
   createPitchedRoofPrism,
   pitchedRoofSliceAt,
@@ -722,6 +723,14 @@ export function createWorldSafePose(
         : undefined;
       pushSolidWithRoof(el.geometry, baseY, topY, eaveY, roofPrism);
     }
+  }
+  const landmarks = planFocalLandmarks(world, massingPlan);
+  if (landmarks) {
+    const { hall, lobby, service, vaultRise, tower } = landmarks;
+    pushSolid(hall.footprint, 0, hall.height + vaultRise + 0.65);
+    pushSolid(lobby.footprint, 0, lobby.height + 0.22);
+    pushSolid(service.footprint, 0, service.height + 0.22);
+    pushSolid(tower.corner.geometry, tower.start, tower.roofTop);
   }
   const lotMaxY =
     WORLD_GROUND_SURFACE_Y +

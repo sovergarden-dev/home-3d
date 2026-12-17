@@ -1,5 +1,11 @@
 # Quyết định — Codex hiện hành, các pha trước giữ làm lịch sử
 
+## Kiến trúc minh họa quanh giao lộ và rạp Đại Quang (17/12/2026)
+
+- Lớp minh họa đặt khán phòng, sảnh và khối phụ của rạp trong khoảng giữa dãy phố OSM và công trình Open Buildings phía bắc. Cổng rạp dùng một mặt tiền của lớp nhà nền ước lượng. Hình dáng mái vòm và mặt tiền vàng dựa trên mô tả kiến trúc công khai. Vị trí từng khối, kích thước, lối nối và công năng hiện tại cần khảo sát. [Ghi chép kiến trúc Đại Quang](https://spectralcodex.com/hcmc-dai-quang-theater/) · [Tư liệu về rạp cũ](https://tuoitre.vn/xac-rap-hat-hon-khong-lien-quan-674064.htm)
+- Cảnh phố minh họa Sik Dak Fook theo phương án 10 tầng và sân thượng, lấy nhịp tầng từ khối góc đã có. Các nguồn đếm tầng khác nhau nên bảng chọn nhà gắn nhãn ước lượng. Khối kính ngân hàng, ban công chung cư và các cửa hàng dùng cạnh của đa giác gốc để bố trí chi tiết. [TopGo](https://topgo.vn/ho-chi-minh/to-hop-sik-dak-fook-nha-hang-va-dia-diem-giai-tri-hang-dau/) · [Mô tả 9 tầng và rooftop](https://congchungnguyenvietcuong.com/tin-tuc/thong-tin-dia-chi-nha-hang-sik-dak-fook-buffet-lau-nuong-phong-cach-chau-a-189-1825.html)
+- `planFocalLandmarks` cấp hình khối cho cảnh, vùng tránh va chạm và giới hạn bóng đổ. Khi bật “Hiện độ tin cậy hình học”, cảnh ẩn rạp và hiển thị khối 4 tầng của Sik Dak Fook theo dữ liệu nguồn. Dữ liệu 931 công trình vẫn mang trạng thái `REAL_WORLD_NOT_VERIFIED`.
+
 ## PR #58 — Nền bê tông Sài Gòn bằng màu đỉnh, chân tường AO, quầng sáng phố đêm, xoay tán cây theo ID và gọn HUD/Walk (`8296d3c` → merge `e4e5545`, 17/12/2026)
 
 - **Nền bê tông đô thị Sài Gòn không dùng texture mẫu (`src/engine/demoScene.ts`).** Thay mặt nền phẳng `1×1` `#a8aaa7` bằng `createUrbanGroundMesh(groundSize)` dùng `MeshLambertMaterial({ vertexColors: true })` chia lưới không đều (`16×16` trong lõi `±150 m`, 4 vòng `150–320 m` và vành nền xa tới biên) — tổng `1.352` tam giác, `0` `map` texture, `0` draw call tăng thêm, `receiveShadow = true`, `renderOrder = 5`. Tránh hoàn toàn chi phí lấy mẫu `SRGB8_ALPHA8` toàn màn hình trên `llvmpipe` (EPYC/Xeon), tạo sắc độ bê tông cũ ấm/lạnh tất định cho các khoảng sân mở (giữ nguyên khoảng sân Tây Bắc hoàn toàn trống, không bịa công trình hay ranh lô).

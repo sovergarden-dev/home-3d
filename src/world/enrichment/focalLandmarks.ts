@@ -1,0 +1,84 @@
+import { surfaceBounds } from "@/world/geometry";
+import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
+import type { PolygonGeometry, WorldData } from "@/world/schema";
+import type { MassingPlan } from "./planMassing";
+
+const SHOP_ROW = "building-osm-300m-primary-way-1587327901-088235559b";
+const NORTH_WALL =
+  "building-overture-2026-11-18-open-buildin-46a48dcd-d7f8f94e-213e-45d0-9614-d5edd8ae86fc";
+const RESTAURANT = "building-focal-corner-sw";
+export const THEATRE_ID = "illustration-dai-quang";
+
+function wing(x: number, z: number, width: number, depth: number, height: number) {
+  const west = x - width / 2;
+  const east = x + width / 2;
+  const north = z - depth / 2;
+  const south = z + depth / 2;
+  const footprint: PolygonGeometry = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [west, north],
+        [east, north],
+        [east, south],
+        [west, south],
+        [west, north],
+      ],
+    ],
+  };
+  return { x, z, width, depth, height, footprint };
+}
+
+// Illustrative dimensions in the gap between pinned open footprints, never survey data.
+export function planFocalLandmarks(world: WorldData, massing?: MassingPlan | null) {
+  if (!massing || world !== HOME_NEIGHBORHOOD) return null;
+  const row = massing.items.find((item) => item.sourceBuildingId === SHOP_ROW);
+  const north = world.buildings.find((b) => b.localId === NORTH_WALL && !b.hidden);
+  const corner = world.buildings.find((b) => b.localId === RESTAURANT && !b.hidden);
+  if (!row || !north || !corner?.levels) return null;
+
+  const frontage = surfaceBounds(row.footprint);
+  const back = surfaceBounds(north.geometry).maxZ;
+  const span = frontage.minZ - back;
+  const axis = (frontage.minZ + back) / 2;
+  const shopCount = Math.round((frontage.maxX - frontage.minX) / 4.6);
+  const center = (frontage.minX + frontage.maxX) / 2;
+  const hall = wing(center, axis, (frontage.maxX - frontage.minX) * 0.56, span * 0.68, 7.6);
+  const hallEnd = center + hall.width / 2;
+  const lobbyEnd = frontage.maxX + 3;
+  const lobby = wing((hallEnd + lobbyEnd) / 2, axis + 2, lobbyEnd - hallEnd, 4.2, 4.5);
+  const serviceDepth = 3.3;
+  const service = wing(
+    center,
+    axis + (hall.depth + serviceDepth) / 2,
+    hall.width * 0.8,
+    serviceDepth,
+    3.8,
+  );
+  const vaultRise = hall.depth * 0.15;
+  const levels = 10;
+  const floorHeight = corner.wallHeight / corner.levels;
+  const base = corner.baseElevation ?? 0;
+  const top = base + levels * floorHeight;
+  const tower = {
+    corner,
+    levels,
+    selection: {
+      featureId: corner.localId,
+      featureType: "building",
+      estimatedOrigin: "estimated_procedural",
+      estimatedLevels: levels,
+      estimatedWallHeight: top - base,
+      estimatedRoofType: "terrace_tum",
+      confidence: "inferred",
+    } as const,
+    sourceLevels: corner.levels,
+    floorHeight,
+    start: base + corner.wallHeight + (corner.roofColor ? 0.16 : 0),
+    top,
+    roofTop: top + 3,
+  };
+  return { row, shopCount, hall, lobby, service, vaultRise, tower };
+}
+
+export type FocalLandmarks = NonNullable<ReturnType<typeof planFocalLandmarks>>;

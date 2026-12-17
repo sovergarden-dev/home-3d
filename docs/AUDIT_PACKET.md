@@ -179,8 +179,8 @@
 
 | Hỏi                                                 | Mặc định hiện hành                                                                                                  | Trạng thái                                |
 | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| Dùng gói khu phố `300 m` + companion G1 mặc định?   | Đã bật (`138` đường, `931` công trình nguồn, `15` khảo sát cụm tâm, khoảng sân Tây Bắc giữ trống)                   | Đã áp dụng; giữ `REAL_WORLD_NOT_VERIFIED` |
-| Xác nhận hiện trạng `#58`, sân Tây Bắc và model P6? | `#58` hiển thị khối đại diện cụm tâm chờ P6/P11; sân Tây Bắc giữ trống vì không có footprint mở                     | Chờ chủ dự án cung cấp số đo/ảnh/bản vẽ   |
+| Dùng gói khu phố `300 m` + companion G1 mặc định?   | Đã bật (`138` đường, `931` công trình nguồn, `15` khảo sát cụm tâm) và lớp minh họa rạp Đại Quang                   | Đã áp dụng; giữ `REAL_WORLD_NOT_VERIFIED` |
+| Xác nhận hiện trạng `#58`, sân Tây Bắc và model P6? | `#58` dùng khối đại diện chờ P6/P11. Hình khối cụm rạp Đại Quang ở sân Tây Bắc là ước lượng, cần khảo sát thực địa. | Chờ chủ dự án cung cấp số đo/ảnh/bản vẽ   |
 | Kiểm trên iPhone, native Safari hoặc Android?       | Không thay bằng giả lập; giữ nhãn chưa đo                                                                           | `NOT_VERIFIED`                            |
 | Chọn giấy phép mã nguồn (`LICENSE`)?                | Chưa thêm                                                                                                           | Chủ dự án quyết định                      |
 | Analytics không cookie cho bản riêng tư?            | Tắt                                                                                                                 | Chủ dự án quyết định khi vận hành         |

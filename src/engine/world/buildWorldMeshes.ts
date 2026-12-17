@@ -12,6 +12,7 @@ import type { TrafficSignalPhase } from "@/engine/life/simulation";
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { FEATURE_PICK_LAYER } from "@/engine/interaction/featurePicking";
+import { planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import type { MassingPlan, PlannedMassingItem } from "@/world/enrichment/planMassing";
 import type {
   MassingFacadePlan,
@@ -2949,7 +2950,36 @@ export function buildWorldMeshes(
   rebuildLabels(currentLabelLanguage);
   addTrees(world, layers.trees, materialFactory, disposables);
   addProps(world, layers.props, materialFactory, disposables);
-  focalStreetscape = createFocalStreetscape(world, disposables);
+  const landmarks = planFocalLandmarks(world, massingPlan);
+  let inspectTower: ((inspecting: boolean) => void) | undefined;
+  if (landmarks) {
+    const { corner, start, top, selection } = landmarks.tower;
+    const wall = plasteredWallMaterial(corner.facadeColor ?? "#e7dbc8", 0.82, 0.04);
+    const upperStoreys = createSurfaceMeshes(
+      corner.geometry,
+      top - start,
+      start,
+      wall.material,
+      disposables,
+      wall.vertexColorHex,
+    );
+    upperStoreys.name = "estimated-storeys:" + corner.localId;
+    upperStoreys.userData = {
+      ...selection,
+      origin: selection.estimatedOrigin,
+      estimated: true,
+    };
+    layers.buildings.add(upperStoreys);
+    const podium = layers.buildings.getObjectByName(`building-part:${corner.localId}`);
+    const source = podium?.userData;
+    const illustration = { ...source, ...upperStoreys.userData, wallHeightStatus: "inferred" };
+    inspectTower = (inspecting) => {
+      upperStoreys.visible = !inspecting;
+      if (podium && source) podium.userData = inspecting ? source : illustration;
+    };
+    inspectTower(false);
+  }
+  focalStreetscape = createFocalStreetscape(world, disposables, landmarks, infillPlan);
   const storefront = focalStreetscape
     ? addStorefrontJoinery(focalStreetscape.group, disposables)
     : null;
@@ -2961,13 +2991,18 @@ export function buildWorldMeshes(
       disposables,
     );
     layers.buildings.add(focalStreetscape.group);
+    if (focalStreetscape.theatre) layers.buildings.add(focalStreetscape.theatre);
   }
   const nightWindows = createWorldNightWindows(
     world,
     massingPlan ?? null,
     disposables,
     storefront
-      ? { buildingIds: HANDCRAFTED_FOCAL_BUILDING_IDS, panes: storefront.panes }
+      ? {
+          buildingIds: HANDCRAFTED_FOCAL_BUILDING_IDS,
+          panes: storefront.panes,
+          sourcePaneCount: storefront.sourcePaneCount,
+        }
       : undefined,
     neighborhoodHouses?.nightPanes,
   );
@@ -3673,6 +3708,7 @@ export function buildWorldMeshes(
       proxy.layers.set(isSelectedProxy ? 0 : FEATURE_PICK_LAYER);
     });
     focalStreetscape?.setInspecting(confidenceVisible);
+    inspectTower?.(confidenceVisible);
     if (estimatedUrbanInfillGroup) {
       estimatedUrbanInfillGroup.visible = !confidenceVisible;
     }

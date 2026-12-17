@@ -171,7 +171,11 @@ export function createWorldNightWindows(
   world: WorldData,
   massingPlan: MassingPlan | null,
   disposables: Disposable[],
-  framed?: { buildingIds: ReadonlySet<string>; panes: readonly THREE.Matrix4[] },
+  framed?: {
+    buildingIds: ReadonlySet<string>;
+    panes: readonly THREE.Matrix4[];
+    sourcePaneCount: number;
+  },
   neighborhoodPanes?: readonly NightWindowPane[],
 ): NightIlluminationLayer {
   const group = new THREE.Group();
@@ -201,7 +205,13 @@ export function createWorldNightWindows(
     );
   }
   const sourcedCount = items.length;
-  const litPanes = framed?.panes.filter((_, index) => hash01(`pane:${index}`) < 0.44) ?? [];
+  let sourceWindowCount = sourcedCount;
+  const litPanes =
+    framed?.panes.filter((_, index) => {
+      const lit = hash01(`pane:${index}`) < 0.44;
+      if (lit && index < framed.sourcePaneCount) sourceWindowCount++;
+      return lit;
+    }) ?? [];
   const fixedCount = Math.min(MAX_TOTAL_WINDOW_INSTANCES, sourcedCount + litPanes.length);
   const clampedFramedCount = Math.max(0, fixedCount - sourcedCount);
   const remainingSlots = Math.max(0, MAX_TOTAL_WINDOW_INSTANCES - fixedCount);
@@ -297,7 +307,7 @@ export function createWorldNightWindows(
       group.visible = active;
     },
     setMassingVisible(visible: boolean) {
-      if (windows) windows.count = visible ? count : fixedCount;
+      if (windows) windows.count = visible ? count : Math.min(sourceWindowCount, fixedCount);
     },
   };
 }
@@ -609,7 +619,7 @@ function createCoreNightStreetGlowMesh(
   return mesh;
 }
 
-function createLightPoolTexture(): THREE.CanvasTexture | null {
+export function createLightPoolTexture(): THREE.CanvasTexture | null {
   if (
     typeof document === "undefined" ||
     (typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent))
