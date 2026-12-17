@@ -1184,7 +1184,7 @@ export function createDemoScene(
   }
 
   function applyView(force = false) {
-    if (disposed || !host.clientWidth || !host.clientHeight) return;
+    if (disposed) return;
     const state = useAppStore.getState();
     if (state.viewMode === "topdown") {
       life?.setMode(null);
@@ -1771,7 +1771,8 @@ export function createDemoScene(
     perspectiveCamera.updateProjectionMatrix();
     syncDetailTier();
     renderer.setSize(host.clientWidth, host.clientHeight, false);
-    applyView();
+    // Rebuilding the orbit here would discard the target and pitch restored from a shared view.
+    if (useAppStore.getState().viewMode === "topdown") applyPlan();
     render();
   }
 
@@ -2091,6 +2092,7 @@ export function createDemoScene(
       restorePovCamera = true;
     if (state.viewReset !== previous.viewReset) {
       flyAnim = null;
+      appliedFlyId = 0;
       resetPlanCentre();
       planPanRevision += 1;
       host.dataset["planPanRevision"] = String(planPanRevision);

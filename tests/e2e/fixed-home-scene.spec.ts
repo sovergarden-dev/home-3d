@@ -1408,6 +1408,29 @@ async function pauseAnimationClock(page: Page) {
   await page.clock.pauseAt(new Date(now + 1_000));
 }
 
+test("restores the perspective camera when reset while collapsed", async ({ page }) => {
+  const { scene } = await waitForRenderedHome(page);
+  await page.getByRole("radio", { name: "Mặt bằng", exact: true }).click();
+  await expect(scene).toHaveAttribute("data-camera-type", "OrthographicCamera");
+  await scene.evaluate(async (host) => {
+    const path = "/src/state/appStore.ts";
+    const source = performance
+      .getEntriesByType("resource")
+      .find((entry) => new URL(entry.name).pathname === path);
+    const { useAppStore }: typeof import("../../src/state/appStore") = await import(
+      source?.name ?? path
+    );
+    host.style.display = "none";
+    try {
+      if (host.clientWidth) throw new Error("Viewport still has width");
+      useAppStore.getState().resetView();
+    } finally {
+      host.style.removeProperty("display");
+    }
+  });
+  await expect(scene).toHaveAttribute("data-camera-type", "PerspectiveCamera");
+});
+
 async function observeReducedMotion(page: Page) {
   const scene = page.getByTestId("demo-scene");
   const before = Number(await scene.getAttribute("data-render-frame-seq"));
