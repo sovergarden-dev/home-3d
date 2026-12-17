@@ -682,11 +682,13 @@ export function createDemoScene(
 
   clearCameraTelemetry();
   const canvas = document.createElement("canvas");
-  const context = canvas.getContext("webgl2", { antialias: true, alpha: false });
+  // MSAA is fixed for the lifetime of the context and multiplies raster work on small CPUs.
+  const antialias = !(navigator.hardwareConcurrency > 0 && navigator.hardwareConcurrency <= 4);
+  const context = canvas.getContext("webgl2", { antialias, alpha: false });
   if (!context) throw new Error("WEBGL_UNAVAILABLE");
   const softwareRenderer = isSoftwareWebGLContext(context);
 
-  const renderer = new THREE.WebGLRenderer({ canvas, context, antialias: true });
+  const renderer = new THREE.WebGLRenderer({ canvas, context, antialias });
   const frameFence = createFrameFence(renderer.getContext());
   const currentDetailTier = (state = useAppStore.getState()): DetailTier =>
     resolveSceneDetailTier(
