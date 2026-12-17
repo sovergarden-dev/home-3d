@@ -2,13 +2,19 @@ import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import { confidenceColor } from "@/engine/confidence/wallConfidence";
 import { createLifeRenderer } from "@/engine/life/rendering";
+import { buildLifeGraph } from "@/engine/life/graph";
+import { buildPovRoute } from "@/engine/life/pov";
+import { buildRoutingNetwork } from "@/engine/life/routing";
+import { buildCollisionBvh, resolveMovement } from "@/engine/life/collision";
 import { createLifeSimulation, createWorldSafePose } from "@/engine/life/simulation";
 import { pickFeature } from "@/engine/interaction/featurePicking";
 import { planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import {
   pointInPolygon,
   polygonsOf,
+  ringEdges,
   ringWithoutClosure,
+  segmentsIntersect,
   signedRingArea,
   surfaceAreaIntersects,
   surfaceCentroid,
@@ -22,7 +28,12 @@ import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import { SYNTHETIC_NEIGHBORHOOD } from "@/world/fixtures/syntheticNeighborhood";
 import type { Building, PolygonGeometry, WorldData } from "@/world/schema";
 import { buildWorldMeshes } from "./buildWorldMeshes";
-import { HouseGeometry, paintExtrudedShellColors, rotatedRectFitsPolygon } from "./houseGeometry";
+import {
+  footprintWalls,
+  HouseGeometry,
+  paintExtrudedShellColors,
+  rotatedRectFitsPolygon,
+} from "./houseGeometry";
 import { createHouseMaterialSet } from "./houseMaterials";
 import { addHouseRoof } from "./houseRoofs";
 import { buildNeighborhoodHouses } from "./neighborhoodHouses";
@@ -158,6 +169,180 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       expect(roof()?.featureId).not.toBe(cinema.featureId);
       bundle.setConfidenceVisible(false);
       expect(roof()).toMatchObject(cinema);
+    } finally {
+      bundle.dispose();
+      dispose();
+    }
+  }, 20000);
+
+  it("keeps the central carriageway for cars and buses while retaining the sidewalk links", () => {
+    const { massingPlan } = canonicalPlans();
+    const world = HOME_NEIGHBORHOOD;
+    const graph = buildLifeGraph(world);
+    const routing = buildRoutingNetwork(
+      graph,
+      createWorldSafePose(world, massingPlan),
+      null,
+      world,
+    );
+    const { boulevard } = planFocalLandmarks(world, massingPlan)!;
+    const central = "road-osm-300m-primary-way-1539068826-4fcded68d1";
+    const pedestrians = routing.forKind("pedestrian");
+    const sidewalks = pedestrians.lanes.filter(
+      (lane) => pedestrians.suitableDir[lane.dId] && graph.edges[lane.edgeId]!.roadId === central,
+    );
+    expect(sidewalks.map((lane) => lane.dir).sort()).toEqual([-1, 1]);
+    for (const lane of sidewalks) {
+      expect(Math.abs(lane.offset)).toBeGreaterThan(graph.edges[lane.edgeId]!.width / 2);
+    }
+    for (const kind of ["motorbike", "bicycle", "tricycle", "car", "bus"] as const) {
+      const { lanes, suitableDir } = routing.forKind(kind);
+      const accepted = new Set(
+        lanes
+          .filter((lane) => suitableDir[lane.dId])
+          .map((lane) => graph.edges[lane.edgeId]!.roadId),
+      );
+      expect(accepted.has(central), kind).toBe(kind === "car" || kind === "bus");
+      for (const { sideRoadId } of boulevard) expect(accepted.has(sideRoadId), kind).toBe(true);
+    }
+  });
+
+  it("keeps both bus platforms walkable in front of the benches and clear of the ride route", () => {
+    const { massingPlan } = canonicalPlans();
+    const { boulevard } = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
+    const safe = createWorldSafePose(HOME_NEIGHBORHOOD, massingPlan);
+    const footprint = boulevard.flatMap((island) => island.obstacles);
+    const route = buildPovRoute(HOME_NEIGHBORHOOD);
+    const bvh = buildCollisionBvh(HOME_NEIGHBORHOOD, [], footprint);
+    expect(boulevard).toHaveLength(2);
+    for (const { face, stop } of boulevard) {
+      const x = face.midX + face.ex * stop;
+      const z = face.midZ + face.ez * stop;
+      const angle = Math.atan2(face.ez, face.ex);
+      expect(safe(x - 0.5 * face.nx, z - 0.5 * face.nz, angle, "pedestrian")).toBe(false);
+      expect(safe(x + 0.67 * face.nx, z + 0.67 * face.nz, angle, "pedestrian")).toBe(true);
+      const walk = resolveMovement(
+        bvh,
+        { x: x + face.nx, z: z + face.nz },
+        { x: -2 * face.nx, z: -2 * face.nz },
+      );
+      expect(walk.collisions).toBeGreaterThan(0);
+      expect((walk.position.x - x) * face.nx + (walk.position.z - z) * face.nz).toBeGreaterThan(
+        0.3,
+      );
+    }
+    expect(route.length).toBeGreaterThan(0);
+    for (const segment of route) {
+      for (const poly of footprint) {
+        for (const [a, b] of ringEdges(poly.coordinates[0]!)) {
+          expect(segmentsIntersect([segment.ax, segment.az], [segment.bx, segment.bz], a, b)).toBe(
+            false,
+          );
+        }
+      }
+    }
+  });
+
+  it("restores the two northeast source buildings only during confidence inspection", () => {
+    const { factory, dispose } = sharedMaterials();
+    const { massingPlan, facadePlan, infillPlan } = canonicalPlans();
+    const bundle = buildWorldMeshes(
+      HOME_NEIGHBORHOOD,
+      factory,
+      "vi",
+      massingPlan,
+      facadePlan,
+      infillPlan,
+      "baked",
+    );
+    const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 80);
+    const pickRoof = (id: string, partIndex?: number) => {
+      const source = HOME_NEIGHBORHOOD.buildings.find((b) => b.localId === id)!;
+      const geometry =
+        partIndex === undefined ? source.geometry : source.parts![partIndex]!.geometry;
+      const [x, z] = surfaceCentroid(geometry);
+      camera.position.set(x, 25, z);
+      camera.lookAt(x, 0, z);
+      camera.updateMatrixWorld(true);
+      bundle.group.updateMatrixWorld(true);
+      return pickFeature(new THREE.Raycaster(), new THREE.Vector2(), camera, bundle.group);
+    };
+    try {
+      for (const id of ["building-focal-south-2ce8d238", "building-focal-south-838e6ff5"]) {
+        expect(pickRoof(id)?.featureId).not.toBe(id);
+        bundle.setConfidenceVisible(true);
+        expect(pickRoof(id)).toMatchObject({ featureId: id, confidence: "known" });
+        bundle.setSelectedFeature(id);
+        bundle.setConfidenceVisible(false);
+        expect(pickRoof(id)?.featureId).not.toBe(id);
+        bundle.setSelectedFeature(null);
+      }
+      const corner = "building-focal-corner-ne";
+      expect(pickRoof(corner, 0)?.featureId).not.toBe("building-focal-corner-ne-yard");
+      expect(pickRoof(corner, 1)).toMatchObject({
+        featureId: "building-focal-corner-ne-shop",
+        parentFeatureId: corner,
+      });
+      bundle.setConfidenceVisible(true);
+      expect(pickRoof(corner, 0)?.featureId).toBe("building-focal-corner-ne-yard");
+      bundle.setConfidenceVisible(false);
+      expect(pickRoof(corner, 0)?.featureId).not.toBe("building-focal-corner-ne-yard");
+      expect(pickRoof("building-focal-home")?.parentFeatureId).toBe("building-focal-home");
+    } finally {
+      bundle.dispose();
+      dispose();
+    }
+  }, 20000);
+
+  it("fits the pitched roof behind the striped awning to the source eaves and ridge", () => {
+    const { massingPlan, facadePlan, infillPlan } = canonicalPlans();
+    const { factory, dispose } = sharedMaterials();
+    const bundle = buildWorldMeshes(
+      HOME_NEIGHBORHOOD,
+      factory,
+      "vi",
+      massingPlan,
+      facadePlan,
+      infillPlan,
+    );
+    try {
+      const house = HOME_NEIGHBORHOOD.buildings.find(
+        (b) => b.localId === "building-focal-north-awning",
+      )!;
+      const rear = house.parts![1]!;
+      const [footprint] = polygonsOf(rear.geometry);
+      const glazedHouse = HOME_NEIGHBORHOOD.buildings.find(
+        (b) => b.localId === "building-focal-north-d017af94",
+      )!;
+      const [glazedFootprint] = polygonsOf(glazedHouse.geometry);
+      const terrace = footprintWalls(glazedHouse.geometry).find((wall) => wall.nx < -0.9)!;
+      let setback = Infinity;
+      const roofs = bundle.group.getObjectByName("neighborhood-roofs:corrugated") as THREE.Mesh;
+      const position = roofs.geometry.getAttribute("position");
+      let area = 0;
+      let crown = 0;
+      for (let i = 0; i < position.count; i += 3) {
+        const a = new THREE.Vector3().fromBufferAttribute(position, i);
+        const b = new THREE.Vector3().fromBufferAttribute(position, i + 1);
+        const c = new THREE.Vector3().fromBufferAttribute(position, i + 2);
+        const center: [number, number] = [(a.x + b.x + c.x) / 3, (a.z + b.z + c.z) / 3];
+        if (pointInPolygon(center, glazedFootprint!)) {
+          for (const vertex of [a, b, c]) {
+            const depth =
+              (terrace.midX - vertex.x) * terrace.nx + (terrace.midZ - vertex.z) * terrace.nz;
+            setback = Math.min(setback, depth);
+          }
+        }
+        if (!pointInPolygon(center, footprint!)) continue;
+        for (const vertex of [a, b, c]) {
+          expect(pointInPolygon([vertex.x, vertex.z], footprint!, 1e-4)).toBe(true);
+          crown = Math.max(crown, vertex.y);
+        }
+        area += Math.abs((b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z)) / 2;
+      }
+      expect(area).toBeCloseTo(Math.abs(signedRingArea(footprint!.coordinates[0]!)), 3);
+      expect(crown).toBeCloseTo(rear.wallHeight + rear.roofHeight!, 4);
+      expect(setback).toBeCloseTo(2.4, 3);
     } finally {
       bundle.dispose();
       dispose();

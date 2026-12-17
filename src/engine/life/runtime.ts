@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import type { MassingPlan } from "@/world/enrichment/planMassing";
+import { planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import type { WorldData } from "@/world/schema";
 import { useAppStore } from "@/state/appStore";
 import {
@@ -70,6 +71,9 @@ export function createLifeRuntime(options: {
       options.invalidate();
     },
   });
+  const streetObstacles = planFocalLandmarks(options.world, options.massingPlan)?.boulevard.flatMap(
+    (island) => island.obstacles,
+  );
   const settings: LifeSettings = {};
   const cpu = new Float64Array(600);
   const sortedCpu = new Float64Array(600);
@@ -97,7 +101,11 @@ export function createLifeRuntime(options: {
       state.realWeatherEnabled && state.realWeatherKind ? state.realWeatherKind : state.weather;
     settings.festival = state.festival;
     settings.floodLevel = state.floodLevel;
-    settings.hideEstimatedSidewalks = isConfidenceVisible();
+    const inspecting = isConfidenceVisible();
+    if (streetObstacles && settings.hideEstimatedSidewalks !== inspecting) {
+      pov.setObstacles([], inspecting ? [] : streetObstacles);
+    }
+    settings.hideEstimatedSidewalks = inspecting;
     // The same density setting is presentation-only and never edits the package.
     (settings as LifeSettings & { density: number }).density = state.lifeDensity;
     rendering.setDiorama(state.viewMode === "diorama");

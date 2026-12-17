@@ -1,5 +1,9 @@
 # Backlog — Codex tiếp quản
 
+## Hiệu năng khi kiểm tra độ tin cậy (18/12/2026)
+
+- [ ] Giảm số lệnh vẽ khi bật “Hiện độ tin cậy hình học”. Tại hai góc nhìn dọc đường trước rạp và sát sân Đông Bắc, bản `773a66f` và bản có hai nhà chờ đều cần 294 và 359 lệnh mỗi khung, đỉnh khi cập nhật bóng là 1.236 và 1.301. Đo ở mức `mid`, 1.490 × 880, DPR 1, Chrome 159.0.8154.59, GTX 1660 Ti, driver 32.0.16.1074. Kiểm tra lại giới hạn 200 lệnh ở cả hai góc, khả năng chọn từng công trình gốc và màu độ tin cậy.
+
 ## Hiện hành từ 17/12/2026 — Khu phố `300 m` (`931` công trình nguồn), mỹ thuật Sài Gòn và hoàn thiện UX (PR #50 → #58)
 
 - **Trạng thái `main`:** đã hợp nhất **PR #58** tại `e4e55451c66d4f3bf14c974dafac1ec1aa58d748` (PR CI `49856300062` **4/4 PASS** WebKit H6 `+3,24 %`; `main` CI `49859536306` **4/4 PASS** WebKit H6 `17.209 / 20.943 ms` = **`−17,83 %`**). Gói khu phố chuẩn bán kính `300 m` (`3b02f761…19c7`) gồm **`138` tuyến đường OSM** và **`931` công trình nguồn** = **`15` khảo sát cụm tâm** + **`368` OSM** + **`7` Overture (`ODbL 1.0`)** + **`541` Google Open Buildings (`CC BY 4.0`)**, kèm **`916` khối dựng cao ước lượng**, **`116` khối lấp nền (`estimated_infill`)** và **`413` đoạn vỉa hè nổi suy luận**. Toàn bộ tag lịch sử (`audit/2026-11-09`, `audit/2026-11-10`, `audit/2026-11-11`, `audit/2026-11-11-receipts`, `baseline/p10-published`, `handoff/2026-11-11-grok`, `handoff/2026-11-12-grok`) và bất biến tuyến POV `43` đoạn (`16d5114b…`) đều giữ nguyên.

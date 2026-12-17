@@ -9,6 +9,10 @@
 
 [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Dữ liệu OpenStreetMap được cấp phép theo ODbL 1.0.
 
+## Khu vực trước rạp Đại Quang
+
+Ngày 18/12/2026, dự án đối chiếu thuộc tính khu đất, số làn, hướng lưu thông, phương tiện và tiện ích trạm xe buýt qua OpenStreetMap API 0.6. Dữ liệu thuộc [© OpenStreetMap contributors, ODbL 1.0](https://www.openstreetmap.org/copyright). Hình dáng nhà chờ, dải cây, cổng và hàng rào do mã dựng cảnh tạo ra. [Danh sách đối tượng OSM và cách sử dụng](DECISIONS.md#sân-đông-bắc-và-đường-trước-rạp-đại-quang-18122026)
+
 ## Snapshot OSM ban đầu (trước gói 300 m)
 
 Snapshot OSM ban đầu do chủ dự án cung cấp. Gói gốc có SHA-256 `cd4f0146fd3399d0995111bd19a46751c86e0347a56d3e2a770a4832852a7ce3`, 138 đoạn đường và 317 footprints; không có lots, cây hoặc props. Các footprints chỉ có chiều cao tường mặc định suy luận; không có số tầng/cao độ khảo sát đáng tin. `src/world/data/homeNeighborhood.georef.json` giữ companion G1 khớp chính xác với byte gói nguồn. Tâm được chủ nhà chấp nhận tạm thời; ranh lô và hiện trạng vẫn `REAL_WORLD_NOT_VERIFIED`.

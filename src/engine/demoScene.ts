@@ -2204,9 +2204,11 @@ export function createDemoScene(
     if (atmosphere.rainVisible || atmosphere.transitionActive || lifeActive()) scheduleFrame();
   });
 
+  let previousConfidence = isConfidenceVisible();
   const unsubscribeConfidence = subscribeConfidenceVisibility(() => {
-    if (disposed) return;
     const inspecting = isConfidenceVisible();
+    if (disposed || inspecting === previousConfidence) return;
+    previousConfidence = inspecting;
     worldBundle?.setConfidenceVisible(inspecting);
     const { selectedFeature, setSelectedFeature } = useAppStore.getState();
     if (
@@ -2214,8 +2216,14 @@ export function createDemoScene(
       "world" in currentWorld &&
       currentWorld.world === HOME_NEIGHBORHOOD
     ) {
-      const tower = planFocalLandmarks(currentWorld.world, getHomeMassingPlan())?.tower;
-      if (tower && selectedFeature.id === tower.corner.localId) {
+      const landmarks = planFocalLandmarks(currentWorld.world, getHomeMassingPlan());
+      const tower = landmarks?.tower;
+      if (
+        selectedFeature.id === landmarks?.northeast.localId ||
+        (!inspecting && landmarks?.yardFrontages.has(selectedFeature.id))
+      ) {
+        setSelectedFeature(null);
+      } else if (tower && selectedFeature.id === tower.corner.localId) {
         const source = { featureId: selectedFeature.id, featureType: "building" } as const;
         setSelectedFeature(resolveSelectedFeatureInfo(inspecting ? source : tower.selection));
       } else if (inspecting && selectedFeature.estimated) {

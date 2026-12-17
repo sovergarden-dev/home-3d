@@ -731,6 +731,9 @@ export function createWorldSafePose(
     pushSolid(lobby.footprint, 0, lobby.height + 0.22);
     pushSolid(service.footprint, 0, service.height + 0.22);
     pushSolid(tower.corner.geometry, tower.start, tower.roofTop);
+    for (const island of landmarks.boulevard) {
+      for (const footprint of island.obstacles) pushSolid(footprint, 0, 3);
+    }
   }
   const lotMaxY =
     WORLD_GROUND_SURFACE_Y +

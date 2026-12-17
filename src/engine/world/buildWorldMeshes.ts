@@ -1,4 +1,5 @@
 import { addFocalCrossings } from "./focalCrossings";
+import { boulevardMarkings } from "./boulevardMeshes";
 import {
   createMetricExtrudeUVGenerator,
   paintExtrudedShellColors,
@@ -2574,6 +2575,9 @@ export function buildWorldMeshes(
   let selectedFeatureId: string | null = null;
   const labelDisposables: Disposable[] = [];
   let currentLabelLanguage = labelLanguage;
+  const landmarks = planFocalLandmarks(world, massingPlan);
+  const showBuildingLabel = (building: Building) =>
+    !building.hidden && (confidenceVisible || !landmarks?.yardFrontages.has(building.localId));
 
   function clearLabels() {
     labelDisposables.forEach((d) => d.dispose());
@@ -2586,7 +2590,7 @@ export function buildWorldMeshes(
     if (!lang) {
       const buildingLabels: Array<{ text: string; position: Position2 }> = [];
       world.buildings.forEach((building) => {
-        if (!building.hidden) {
+        if (showBuildingLabel(building)) {
           buildingLabels.push({
             text: building.localId,
             position: surfaceCentroid(building.geometry),
@@ -2633,12 +2637,16 @@ export function buildWorldMeshes(
       });
     });
     world.buildings.forEach((building) => {
-      if (building.hidden) return;
+      if (!showBuildingLabel(building)) return;
       const mapped = BUILDING_DISPLAY_NAMES[building.localId]?.[lang];
       if (!mapped) return;
       planLabels.push({
         text: mapped,
-        position: surfaceCentroid(building.geometry),
+        position: surfaceCentroid(
+          !confidenceVisible && building === landmarks?.northeast
+            ? landmarks.kiosk.geometry
+            : building.geometry,
+        ),
       });
     });
 
@@ -2700,7 +2708,9 @@ export function buildWorldMeshes(
     if (mesh) roadMeshes.set(road, mesh);
   });
   const roadJunctionHulls = addRoadJunctionCoverage(world.roads, roadMeshes);
-  const massingCoveredIds = new Set<string>();
+  // Reuse inspection-only proxies for the source buildings beneath the yard illustration.
+  const massingCoveredIds = new Set(landmarks?.yardFrontages);
+  if (landmarks) massingCoveredIds.add(landmarks.northeast.localId);
   if (massingPlan && massingPlan.items.length > 0) {
     const canonicalById = new Map(world.buildings.map((building) => [building.localId, building]));
     for (const item of massingPlan.items) {
@@ -2785,7 +2795,10 @@ export function buildWorldMeshes(
     layers.roads.add(estimatedStructureSidewalkGroup);
   }
   const streetTrimPlan = getStreetTrimPlan(world);
-  const streetTrimBatch = createStreetTrimGroup(streetTrimPlan.quads, disposables);
+  const streetQuads = landmarks
+    ? boulevardMarkings(streetTrimPlan.quads, landmarks.boulevard)
+    : streetTrimPlan.quads;
+  const streetTrimBatch = createStreetTrimGroup(streetQuads, disposables);
   const estimatedStreetStylingGroup = streetTrimBatch.group;
   if (estimatedStreetStylingGroup) {
     layers.roads.add(estimatedStreetStylingGroup);
@@ -2808,7 +2821,12 @@ export function buildWorldMeshes(
     origin: "estimated_procedural",
     styleClasses: activeStyleClasses,
     styledRoadCounts: streetTrimPlan.styledRoadCounts,
-    countsByKind: streetTrimPlan.countsByKind,
+    countsByKind: {
+      ...streetTrimPlan.countsByKind,
+      lane_marking:
+        streetTrimPlan.countsByKind.lane_marking -
+        (streetTrimPlan.quads.length - streetQuads.length),
+    },
     trimMeshCount: streetTrimBatch.mesh ? 1 : 0,
     raisedSidewalkMeshCount:
       (raisedSidewalkBatches.sourceMesh ? 1 : 0) + (raisedSidewalkBatches.estimatedMesh ? 1 : 0),
@@ -2952,9 +2970,32 @@ export function buildWorldMeshes(
   rebuildLabels(currentLabelLanguage);
   addTrees(world, layers.trees, materialFactory, disposables);
   addProps(world, layers.props, materialFactory, disposables);
-  const landmarks = planFocalLandmarks(world, massingPlan);
-  let inspectTower: ((inspecting: boolean) => void) | undefined;
+  let inspectLandmarks: ((inspecting: boolean) => void) | undefined;
   if (landmarks) {
+    const { kiosk, northeast } = landmarks;
+    const kioskWall = plasteredWallMaterial(
+      kiosk.facadeColor ?? northeast.facadeColor!,
+      0.82,
+      0.04,
+    );
+    const shop = createSurfaceMeshes(
+      kiosk.geometry,
+      kiosk.wallHeight,
+      kiosk.baseElevation ?? northeast.baseElevation ?? 0,
+      kioskWall.material,
+      disposables,
+      kioskWall.vertexColorHex,
+    );
+    shop.name = "illustrated-kiosk";
+    shop.userData = {
+      featureId: kiosk.localId,
+      featureType: "building-part",
+      parentFeatureId: northeast.localId,
+      confidence: "inferred",
+      origin: "estimated_procedural",
+      estimated: true,
+    };
+    layers.buildings.add(shop);
     const { corner, start, top, selection } = landmarks.tower;
     const wall = plasteredWallMaterial(corner.facadeColor ?? "#e7dbc8", 0.82, 0.04);
     const upperStoreys = createSurfaceMeshes(
@@ -2975,25 +3016,22 @@ export function buildWorldMeshes(
     const podium = layers.buildings.getObjectByName(`building-part:${corner.localId}`);
     const source = podium?.userData;
     const illustration = { ...source, ...upperStoreys.userData, wallHeightStatus: "inferred" };
-    inspectTower = (inspecting) => {
+    inspectLandmarks = (inspecting) => {
+      shop.visible = !inspecting;
       upperStoreys.visible = !inspecting;
       if (podium && source) podium.userData = inspecting ? source : illustration;
     };
-    inspectTower(false);
+    inspectLandmarks(false);
   }
   focalStreetscape = createFocalStreetscape(world, disposables, landmarks, infillPlan);
   const storefront = focalStreetscape
     ? addStorefrontJoinery(focalStreetscape.group, disposables)
     : null;
   if (focalStreetscape) {
-    addFocalCrossings(
-      focalStreetscape.group,
-      streetTrimBatch.mesh,
-      streetTrimPlan.quads,
-      disposables,
-    );
+    addFocalCrossings(focalStreetscape.group, streetTrimBatch.mesh, streetQuads, disposables);
     layers.buildings.add(focalStreetscape.group);
     if (focalStreetscape.theatre) layers.buildings.add(focalStreetscape.theatre);
+    if (focalStreetscape.streetTrees) layers.trees.add(focalStreetscape.streetTrees);
   }
   // Crossings adjust the lane dashes and remove paint from the facade batch before baking.
   if (streetBatching === "baked") {
@@ -3722,7 +3760,7 @@ export function buildWorldMeshes(
       proxy.layers.set(isSelectedProxy ? 0 : FEATURE_PICK_LAYER);
     });
     focalStreetscape?.setInspecting(confidenceVisible);
-    inspectTower?.(confidenceVisible);
+    inspectLandmarks?.(confidenceVisible);
     if (estimatedUrbanInfillGroup) {
       estimatedUrbanInfillGroup.visible = !confidenceVisible;
     }
@@ -3883,7 +3921,9 @@ export function buildWorldMeshes(
       nightWindows.setNight(night);
     },
     setConfidenceVisible(visible) {
+      const labelsChanged = landmarks && confidenceVisible !== visible;
       confidenceVisible = visible;
+      if (labelsChanged) rebuildLabels(currentLabelLanguage);
       updatePresentation();
     },
     setSelectedFeature(featureId) {

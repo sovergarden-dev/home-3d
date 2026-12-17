@@ -32,7 +32,9 @@ import {
   type WallSegment,
 } from "./houseGeometry";
 import { type AtlasTileName, type HouseMaterialSet } from "./houseMaterials";
-import { addHouseRoof, type RoofBuilders } from "./houseRoofs";
+import { addFocalRoof, addHouseRoof, type RoofBuilders } from "./houseRoofs";
+import { EAST_BANK_REAR, EAST_GLASS_FRONT, terraceDepth } from "./easternFrontages";
+import { resolveOutwardFace } from "./focalDetails";
 import type { NightWindowPane } from "./nightIllumination";
 import { isDeeplyImmutableWorld } from "./streetStyling";
 
@@ -842,6 +844,19 @@ function computeNeighborhoodLayout(
   };
 
   const landmarks = planFocalLandmarks(world, massingPlan);
+  if (landmarks) {
+    const awning = world.buildings.find((b) => b.localId === "building-focal-north-awning")!;
+    addFocalRoof(awning.parts![1]!, builders);
+    const glass = world.buildings.find((b) => b.localId === EAST_GLASS_FRONT)!;
+    const face = resolveOutwardFace(glass.geometry, -1, 0)!;
+    addFocalRoof(glass, builders, { face, depth: terraceDepth(face) });
+    for (const id of [EAST_BANK_REAR, "building-focal-east-c10f630e"]) {
+      addFocalRoof(
+        world.buildings.find((b) => b.localId === id)!,
+        builders,
+      );
+    }
+  }
   // 4. Build roofs and facades for every target building.
   for (const target of targets) {
     if (!target.skipRoof) {
