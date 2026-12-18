@@ -386,11 +386,13 @@ function kiosk(part: BuildingPart, details: DetailBox[]) {
   const rise = part.roofHeight!;
   const slope = Math.atan2(rise, depth);
   const run = Math.hypot(depth, rise);
+  const start = (-depth - run) / 2;
+  const end = (run - depth) / 2;
   for (let i = -5; i <= 5; i++) {
     const x = (i * width) / 11;
     const mid = height + rise / 2;
-    pushFaceBox(details, front, x, mid, -run, 0, width / 11, 0.06, part.roofColor!, slope);
-    pushFaceBox(details, front, x, mid + 0.04, -run, 0, 0.05, 0.05, "#c1c8ba", slope);
+    pushFaceBox(details, front, x, mid, start, end, width / 11, 0.06, part.roofColor!, slope);
+    pushFaceBox(details, front, x, mid + 0.04, start, end, 0.05, 0.05, "#c1c8ba", slope);
   }
   pushFaceBox(details, front, 0, height + rise / 2, 0, 0.14, width, rise, part.roofColor!);
   pushFaceBox(details, front, 0, height + rise, -0.16, 0.21, width, 0.09, "#c6ccbd");

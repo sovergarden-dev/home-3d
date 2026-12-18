@@ -7,6 +7,12 @@ const SINGLE_LANE_ROADS = [
 ];
 export const PLATFORM_HALF_WIDTH = 2.7;
 export const BED_HALF_WIDTH = 1;
+export const SHELTER = {
+  bench: { center: -0.69, width: 3.04, back: -0.73, front: -0.13 },
+  board: { center: 1.56, width: 1.39, back: -0.94, front: -0.61 },
+  post: { offset: 2.34, width: 0.34, back: -0.99, front: -0.61 },
+  rail: { width: 4.65, back: -0.84, front: -0.75 },
+} as const;
 
 interface IslandFrame {
   midX: number;
@@ -43,8 +49,25 @@ export function planBoulevard(roads: readonly RoadSegment[]) {
     const obstacles = beds.map(({ start, end }) =>
       islandFootprint(face, start, end, -BED_HALF_WIDTH, BED_HALF_WIDTH),
     );
-    const support = PLATFORM_HALF_WIDTH - 0.18;
-    obstacles.push(islandFootprint(face, stop - support, stop + support, -0.99, 0.02));
+    const { bench, board, post, rail } = SHELTER;
+    for (const part of [
+      bench,
+      board,
+      { ...rail, center: 0 },
+      { ...post, center: -post.offset },
+      { ...post, center: post.offset },
+    ]) {
+      const center = stop + part.center;
+      obstacles.push(
+        islandFootprint(
+          face,
+          center - part.width / 2,
+          center + part.width / 2,
+          part.back,
+          part.front,
+        ),
+      );
+    }
     return { face, stop, beds, width, obstacles, sideRoadId: SINGLE_LANE_ROADS[index]!, span };
   });
 }

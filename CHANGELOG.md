@@ -15,3 +15,4 @@
 
 - Extend the northern crossing across all three carriageways in the illustrated scene and keep the lane markings clear of the zebra stripes.
 - Remove extra lane markings on the one-way approaches and route motorbikes, bicycles and tricycles along the side roads while keeping the sidewalk connections open.
+- Batch confidence colors by material and keep the individual picking meshes available for selection. Align the kiosk roof and the collision boundaries around the benches and timetables.

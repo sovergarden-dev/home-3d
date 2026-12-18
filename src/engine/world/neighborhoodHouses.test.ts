@@ -194,16 +194,42 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     expect(sidewalks.map((lane) => lane.dir).sort()).toEqual([-1, 1]);
     for (const lane of sidewalks) {
       expect(Math.abs(lane.offset)).toBeGreaterThan(graph.edges[lane.edgeId]!.width / 2);
+      const arrives = pedestrians.transitions.some(
+        (links, from) =>
+          graph.edges[pedestrians.lanes[from]!.edgeId]!.roadId !== central &&
+          links.some((link) => link.toDId === lane.dId),
+      );
+      const leaves = pedestrians.transitions[lane.dId]!.some(
+        (link) => graph.edges[pedestrians.lanes[link.toDId]!.edgeId]!.roadId !== central,
+      );
+      expect(arrives && leaves).toBe(true);
     }
     for (const kind of ["motorbike", "bicycle", "tricycle", "car", "bus"] as const) {
-      const { lanes, suitableDir } = routing.forKind(kind);
+      const { lanes, suitableDir, transitions } = routing.forKind(kind);
       const accepted = new Set(
         lanes
           .filter((lane) => suitableDir[lane.dId])
           .map((lane) => graph.edges[lane.edgeId]!.roadId),
       );
       expect(accepted.has(central), kind).toBe(kind === "car" || kind === "bus");
-      for (const { sideRoadId } of boulevard) expect(accepted.has(sideRoadId), kind).toBe(true);
+      const links = transitions.flat();
+      const roadId = (laneId: number) => graph.edges[lanes[laneId]!.edgeId]!.roadId;
+      for (const { sideRoadId } of boulevard) {
+        expect(accepted.has(sideRoadId), kind).toBe(true);
+        if (kind === "car" || kind === "bus") continue;
+        expect(
+          links.some(
+            ({ fromDId, toDId }) => roadId(fromDId) !== sideRoadId && roadId(toDId) === sideRoadId,
+          ),
+          kind,
+        ).toBe(true);
+        expect(
+          links.some(
+            ({ fromDId, toDId }) => roadId(fromDId) === sideRoadId && roadId(toDId) !== sideRoadId,
+          ),
+          kind,
+        ).toBe(true);
+      }
     }
   });
 
@@ -221,14 +247,29 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       const angle = Math.atan2(face.ez, face.ex);
       expect(safe(x - 0.5 * face.nx, z - 0.5 * face.nz, angle, "pedestrian")).toBe(false);
       expect(safe(x + 0.67 * face.nx, z + 0.67 * face.nz, angle, "pedestrian")).toBe(true);
+      const boardX = x + 1.56 * face.ex;
+      const boardZ = z + 1.56 * face.ez;
+      expect(safe(boardX, boardZ, angle, "pedestrian")).toBe(true);
+      const approach = resolveMovement(
+        bvh,
+        { x: boardX + face.nx, z: boardZ + face.nz },
+        { x: -face.nx, z: -face.nz },
+      );
+      expect(approach.collisions).toBe(0);
+      const blocked = resolveMovement(bvh, approach.position, { x: -face.nx, z: -face.nz });
+      expect(blocked.collisions).toBeGreaterThan(0);
+      const boardContact =
+        (blocked.position.x - boardX) * face.nx + (blocked.position.z - boardZ) * face.nz;
+      expect(boardContact).toBeCloseTo(-0.26, 2);
       const walk = resolveMovement(
         bvh,
         { x: x + face.nx, z: z + face.nz },
         { x: -2 * face.nx, z: -2 * face.nz },
       );
       expect(walk.collisions).toBeGreaterThan(0);
-      expect((walk.position.x - x) * face.nx + (walk.position.z - z) * face.nz).toBeGreaterThan(
-        0.3,
+      expect((walk.position.x - x) * face.nx + (walk.position.z - z) * face.nz).toBeCloseTo(
+        0.22,
+        2,
       );
     }
     expect(route.length).toBeGreaterThan(0);
@@ -268,11 +309,40 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       return pickFeature(new THREE.Raycaster(), new THREE.Vector2(), camera, bundle.group);
     };
     try {
+      const trees = bundle.layers.trees.getObjectByName("focal-streetscape:street-trees")!;
+      bundle.setLayerVisible("buildings", false);
+      expect(trees.visible).toBe(false);
+      bundle.setLayerVisible("buildings", true);
+      expect(trees.visible).toBe(true);
       for (const id of ["building-focal-south-2ce8d238", "building-focal-south-838e6ff5"]) {
         expect(pickRoof(id)?.featureId).not.toBe(id);
         bundle.setConfidenceVisible(true);
         expect(pickRoof(id)).toMatchObject({ featureId: id, confidence: "known" });
+        expect(countVisibleLayer0Meshes(bundle.group)).toBeLessThanOrEqual(120);
+        const ray = new THREE.Raycaster();
+        ray.setFromCamera(new THREE.Vector2(), camera);
+        const colors = new Set<string>();
+        bundle.layers.buildings.traverseVisible((mesh) => {
+          if (
+            !(mesh instanceof THREE.Mesh) ||
+            !mesh.userData["mergedStatic"] ||
+            !mesh.layers.isEnabled(0)
+          )
+            return;
+          const hits: THREE.Intersection[] = [];
+          THREE.Mesh.prototype.raycast.call(mesh, ray, hits);
+          if (hits.some((hit) => hit.point.y > 9))
+            colors.add("#" + mesh.material.color.getHexString());
+        });
+        expect(colors).toEqual(new Set([confidenceColor("known")]));
         bundle.setSelectedFeature(id);
+        const selected = bundle.layers.buildings
+          .getObjectByName("building:" + id)!
+          .getObjectByProperty("isMesh", true) as THREE.Mesh;
+        expect(selected.layers.isEnabled(0)).toBe(true);
+        expect((selected.material as THREE.MeshStandardMaterial).emissiveIntensity).toBeCloseTo(
+          0.4,
+        );
         bundle.setConfidenceVisible(false);
         expect(pickRoof(id)?.featureId).not.toBe(id);
         bundle.setSelectedFeature(null);
@@ -321,6 +391,8 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       const position = roofs.geometry.getAttribute("position");
       let area = 0;
       let crown = 0;
+      let eave = Infinity;
+      const slopes = new Set<number>();
       for (let i = 0; i < position.count; i += 3) {
         const a = new THREE.Vector3().fromBufferAttribute(position, i);
         const b = new THREE.Vector3().fromBufferAttribute(position, i + 1);
@@ -337,11 +409,16 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
         for (const vertex of [a, b, c]) {
           expect(pointInPolygon([vertex.x, vertex.z], footprint!, 1e-4)).toBe(true);
           crown = Math.max(crown, vertex.y);
+          eave = Math.min(eave, vertex.y);
         }
+        const normal = new THREE.Triangle(a, b, c).getNormal(new THREE.Vector3());
+        if (Math.abs(normal.z) > 0.01) slopes.add(Math.sign(normal.z));
         area += Math.abs((b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z)) / 2;
       }
       expect(area).toBeCloseTo(Math.abs(signedRingArea(footprint!.coordinates[0]!)), 3);
       expect(crown).toBeCloseTo(rear.wallHeight + rear.roofHeight!, 4);
+      expect(eave).toBeCloseTo(rear.wallHeight + 0.04, 4);
+      expect(slopes).toEqual(new Set([-1, 1]));
       expect(setback).toBeCloseTo(2.4, 3);
     } finally {
       bundle.dispose();

@@ -1,6 +1,7 @@
 import {
   BED_HALF_WIDTH,
   PLATFORM_HALF_WIDTH,
+  SHELTER,
   type TrafficIsland,
 } from "@/world/enrichment/boulevard";
 import type { StreetTrimQuad } from "./streetStyling";
@@ -34,7 +35,8 @@ function addShelter(
   const { face, stop } = island;
   const width = PLATFORM_HALF_WIDTH * 2;
   const roof = deck + 2.82;
-  const postSpacing = 2.34;
+  const { post, rail } = SHELTER;
+  const postSpacing = post.offset;
   const frame = {
     ...face,
     midX: face.midX + face.ex * stop,
@@ -43,13 +45,23 @@ function addShelter(
   };
   for (const side of [-1, 1]) {
     const at = side * postSpacing;
-    pushFaceBox(details, frame, at, deck + 0.12, -0.99, -0.61, 0.34, 0.24, "#465c5a");
+    pushFaceBox(
+      details,
+      frame,
+      at,
+      deck + 0.12,
+      post.back,
+      post.front,
+      post.width,
+      0.24,
+      "#465c5a",
+    );
     pushFaceBox(details, frame, at, (deck + roof) / 2, -0.88, -0.72, 0.14, roof - deck, enamel);
     pushFaceBox(details, frame, at, roof - 0.14, -1.06, 1.02, 0.12, 0.18, metal);
     pushFaceBox(details, frame, at, roof - 0.43, -0.79, 0.39, 0.09, 0.11, enamel, -0.39);
   }
   for (const y of [deck + 0.6, roof - 0.36]) {
-    pushFaceBox(details, frame, 0, y, -0.84, -0.75, 4.65, 0.07, metal);
+    pushFaceBox(details, frame, 0, y, rail.back, rail.front, rail.width, 0.07, metal);
   }
   for (const at of [-0.85, 0.75]) {
     pushFaceBox(details, frame, at, deck + 1.53, -0.84, -0.76, 0.07, 1.88, metal);
@@ -84,27 +96,47 @@ function addShelter(
     lightEntrance: true,
   });
 
-  const bench = -0.69;
+  const bench = SHELTER.bench.center;
   for (const side of [-1, 1]) {
     pushFaceBox(details, frame, bench + side * 1.16, deck + 0.2, -0.55, -0.27, 0.14, 0.4, metal);
   }
   for (let i = 0; i < 4; i++) {
-    const edge = -0.67 + i * 0.14;
-    pushFaceBox(details, frame, bench, deck + 0.46, edge, edge + 0.12, 3.04, 0.1, "#bb824a");
+    const edge = SHELTER.bench.front - i * 0.14;
+    pushFaceBox(
+      details,
+      frame,
+      bench,
+      deck + 0.46,
+      edge - 0.12,
+      edge,
+      SHELTER.bench.width,
+      0.1,
+      "#bb824a",
+    );
   }
   for (const y of [0.69, 0.89]) {
-    pushFaceBox(details, frame, bench, deck + y, -0.73, -0.65, 3.04, 0.15, "#bc8954");
+    pushFaceBox(
+      details,
+      frame,
+      bench,
+      deck + y,
+      SHELTER.bench.back,
+      -0.65,
+      SHELTER.bench.width,
+      0.15,
+      "#bc8954",
+    );
   }
   for (const at of [-2.05, -0.53, 0.66]) {
     pushFaceBox(details, frame, at, deck + 0.7, -0.72, -0.57, 0.06, 0.55, metal);
     pushFaceBox(details, frame, at, deck + 0.68, -0.62, -0.16, 0.055, 0.055, metal);
   }
 
-  const board = 1.56;
+  const board = SHELTER.board.center;
   const yellow = "#e2b348";
   pushFaceBox(details, frame, 0, deck + 0.005, 0.95, 1.06, width + 1.2, 0.01, yellow);
   pushFaceBox(details, frame, 0, roof - 0.15, -1.2, -1.18, width, 0.045, yellow);
-  pushFaceBox(details, frame, board, 1.64, -0.88, -0.69, 1.39, 1.84, enamel);
+  pushFaceBox(details, frame, board, 1.64, -0.88, -0.69, SHELTER.board.width, 1.84, enamel);
   pushFaceBox(details, frame, board, 1.64, -0.69, -0.65, 1.25, 1.72, "#e6ebd8");
   const white = "#edf2ed";
   pushFaceBox(details, frame, board, 1.64, -0.91, -0.88, 1.29, 1.74, "#255679");
@@ -112,14 +144,24 @@ function addShelter(
   pushFaceBox(details, frame, board, 1.77, -0.95, -0.935, 0.73, 0.46, "#255679");
   pushFaceBox(details, frame, board, 2.095, -0.95, -0.935, 0.42, 0.08, "#255679");
   for (const side of [-1, 1]) {
-    pushFaceBox(details, frame, board + side * 0.29, 1.14, -0.94, -0.91, 0.14, 0.16, white);
+    pushFaceBox(
+      details,
+      frame,
+      board + side * 0.29,
+      1.14,
+      SHELTER.board.back,
+      -0.91,
+      0.14,
+      0.16,
+      white,
+    );
     pushFaceBox(details, frame, board + side * 0.28, 1.36, -0.95, -0.935, 0.15, 0.09, yellow);
   }
   for (const [index, ink] of ["#b34a30", "#2c6987", "#699355"].entries()) {
     const y = 2.23 - index * 0.5;
     pushFaceBox(details, frame, board, y, -0.65, -0.63, 1.02, 0.045, ink);
     for (let i = -2; i <= 2; i++) {
-      pushFaceBox(details, frame, board + i * 0.24, y, -0.63, -0.61, 0.08, 0.09, ink);
+      pushFaceBox(details, frame, board + i * 0.24, y, -0.63, SHELTER.board.front, 0.08, 0.09, ink);
     }
     pushFaceBox(details, frame, board, y - 0.17, -0.65, -0.63, 0.9, 0.07, metal);
   }

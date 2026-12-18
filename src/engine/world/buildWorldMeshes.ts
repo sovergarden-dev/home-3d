@@ -587,12 +587,7 @@ function mergeNonPickableGroup(group: THREE.Group, disposables: Disposable[], me
     merged.castShadow = meshes[0]!.castShadow;
     merged.receiveShadow = meshes[0]!.receiveShadow;
     merged.raycast = () => {};
-    merged.userData = {
-      mergedStatic: true,
-      origin: "estimated_procedural",
-      estimated: true,
-      nonPickable: true,
-    };
+    merged.userData = { ...group.userData, mergedStatic: true, nonPickable: true };
     for (const mesh of meshes) {
       mesh.removeFromParent();
       mesh.geometry.dispose();
@@ -2579,6 +2574,13 @@ export function buildWorldMeshes(
   const showBuildingLabel = (building: Building) =>
     !building.hidden && (confidenceVisible || !landmarks?.yardFrontages.has(building.localId));
 
+  const buildingLabelPosition = (building: Building) =>
+    surfaceCentroid(
+      !confidenceVisible && building === landmarks?.northeast
+        ? landmarks.kiosk.geometry
+        : building.geometry,
+    );
+
   function clearLabels() {
     labelDisposables.forEach((d) => d.dispose());
     labelDisposables.length = 0;
@@ -2593,7 +2595,7 @@ export function buildWorldMeshes(
         if (showBuildingLabel(building)) {
           buildingLabels.push({
             text: building.localId,
-            position: surfaceCentroid(building.geometry),
+            position: buildingLabelPosition(building),
           });
         }
       });
@@ -2642,11 +2644,7 @@ export function buildWorldMeshes(
       if (!mapped) return;
       planLabels.push({
         text: mapped,
-        position: surfaceCentroid(
-          !confidenceVisible && building === landmarks?.northeast
-            ? landmarks.kiosk.geometry
-            : building.geometry,
-        ),
+        position: buildingLabelPosition(building),
       });
     });
 
@@ -2762,6 +2760,7 @@ export function buildWorldMeshes(
         }
       : undefined,
   );
+  const mergedRoads = new Set(mergedStaticMeshes);
   if (deferPickProxies) {
     for (const d of roadTempDisposables) {
       if (!disposedEarly.has(d)) disposables.push(d);
@@ -3707,6 +3706,60 @@ export function buildWorldMeshes(
     return { status, selected };
   }
 
+  function confidenceMaterial(status: Parameters<typeof confidenceColor>[0], selected: boolean) {
+    const key = `flat-confidence:${status}:${selected}`;
+    let variant = confidenceVariants.get(key);
+    if (!variant) {
+      variant = new THREE.MeshStandardMaterial({
+        color: confidenceColor(status),
+        roughness: 0.85,
+        metalness: 0,
+        vertexColors: false,
+        ...(selected
+          ? {
+              emissive: "#c99422",
+              emissiveIntensity: 0.4,
+              polygonOffset: true,
+              polygonOffsetFactor: -2,
+              polygonOffsetUnits: -2,
+            }
+          : {}),
+      });
+      confidenceVariants.set(key, variant);
+    }
+    return variant;
+  }
+
+  const batchInspection = streetBatching === "baked" && landmarks !== null;
+  let inspectionGroup: THREE.Group | undefined;
+
+  function buildInspectionGroup() {
+    const batch = new THREE.Group();
+    batch.name = "confidence-buildings";
+    batch.userData["nonPickable"] = true;
+    layers.buildings.updateWorldMatrix(true, false);
+    const local = layers.buildings.matrixWorld.clone().invert();
+    for (const mesh of pickProxies) {
+      if (!topLevelChildInLayer(layers.buildings, mesh)) continue;
+      const { status } = meshFeatureMeta(mesh);
+      if (!status) continue;
+      mesh.updateWorldMatrix(true, false);
+      const copy = new THREE.Mesh(mesh.geometry.clone(), confidenceMaterial(status, false));
+      copy.matrixAutoUpdate = false;
+      copy.matrix.multiplyMatrices(local, mesh.matrixWorld);
+      copy.castShadow = mesh.castShadow;
+      copy.receiveShadow = mesh.receiveShadow;
+      copy.userData["nonPickable"] = true;
+      batch.add(copy);
+    }
+    mergeNonPickableGroup(batch, disposables, "confidence-buildings:mesh");
+    return batch;
+  }
+
+  function syncFocalVisibility() {
+    focalStreetscape?.setInspecting(confidenceVisible || !layers.buildings.visible);
+  }
+
   function updatePresentation() {
     const inspecting = confidenceVisible || selectedFeatureId !== null;
     group.userData["skipCoveredPick"] = isMassingCovering();
@@ -3718,7 +3771,7 @@ export function buildWorldMeshes(
     syncDetachedPickBuckets();
     mergedStaticMeshes.forEach((mesh) => {
       const covered = Boolean(mesh.userData["coveredByMassing"]) && estimatedMassingGroup !== null;
-      mesh.visible = !confidenceVisible && !covered;
+      mesh.visible = (!confidenceVisible || (batchInspection && mergedRoads.has(mesh))) && !covered;
     });
     pickProxies.forEach((mesh) => {
       const covered =
@@ -3730,7 +3783,8 @@ export function buildWorldMeshes(
         return;
       }
       const showOnLayer0 =
-        confidenceVisible || (selectedFeatureId !== null && meshFeatureMeta(mesh).selected);
+        (confidenceVisible && !batchInspection) ||
+        (selectedFeatureId !== null && meshFeatureMeta(mesh).selected);
       mesh.layers.set(showOnLayer0 ? 0 : FEATURE_PICK_LAYER);
     });
     if (estimatedStreetStylingGroup) {
@@ -3759,8 +3813,14 @@ export function buildWorldMeshes(
         selectedFeatureId !== null && proxy.userData["featureId"] === selectedFeatureId;
       proxy.layers.set(isSelectedProxy ? 0 : FEATURE_PICK_LAYER);
     });
-    focalStreetscape?.setInspecting(confidenceVisible);
+    syncFocalVisibility();
     inspectLandmarks?.(confidenceVisible);
+    if (batchInspection && confidenceVisible) {
+      inspectionGroup ??= buildInspectionGroup();
+      if (!inspectionGroup.parent) layers.buildings.add(inspectionGroup);
+    } else {
+      inspectionGroup?.removeFromParent();
+    }
     if (estimatedUrbanInfillGroup) {
       estimatedUrbanInfillGroup.visible = !confidenceVisible;
     }
@@ -3787,27 +3847,7 @@ export function buildWorldMeshes(
         return;
       }
       if (confidenceVisible && status) {
-        const key = `flat-confidence:${status}:${selected}`;
-        let variant = confidenceVariants.get(key);
-        if (!variant) {
-          variant = new THREE.MeshStandardMaterial({
-            color: confidenceColor(status),
-            roughness: 0.85,
-            metalness: 0,
-            vertexColors: false,
-            ...(selected
-              ? {
-                  emissive: "#c99422",
-                  emissiveIntensity: 0.4,
-                  polygonOffset: true,
-                  polygonOffsetFactor: -2,
-                  polygonOffsetUnits: -2,
-                }
-              : {}),
-          });
-          confidenceVariants.set(key, variant);
-        }
-        mesh.material = variant;
+        mesh.material = confidenceMaterial(status, selected);
         return;
       }
       const isOverlayProxy = pickProxies.has(mesh) || estimatedPickProxies.has(mesh);
@@ -3863,7 +3903,10 @@ export function buildWorldMeshes(
     setLayerVisible(layer, visible) {
       layers[layer].visible = visible;
       if (layer === "roads") pickRoads.visible = visible;
-      if (layer === "buildings") pickBuildings.visible = visible;
+      if (layer === "buildings") {
+        pickBuildings.visible = visible;
+        syncFocalVisibility();
+      }
     },
     setLabelLanguage(language) {
       if (disposed || currentLabelLanguage === language) return;

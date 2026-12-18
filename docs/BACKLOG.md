@@ -2,7 +2,7 @@
 
 ## Hiệu năng khi kiểm tra độ tin cậy (18/12/2026)
 
-- [ ] Giảm số lệnh vẽ khi bật “Hiện độ tin cậy hình học”. Tại hai góc nhìn dọc đường trước rạp và sát sân Đông Bắc, bản `773a66f` và bản có hai nhà chờ đều cần 294 và 359 lệnh mỗi khung, đỉnh khi cập nhật bóng là 1.236 và 1.301. Đo ở mức `mid`, 1.490 × 880, DPR 1, Chrome 159.0.8154.59, GTX 1660 Ti, driver 32.0.16.1074. Kiểm tra lại giới hạn 200 lệnh ở cả hai góc, khả năng chọn từng công trình gốc và màu độ tin cậy.
+- [x] Gộp công trình theo màu độ tin cậy và dùng lại mặt đường đã gộp. Tại hai góc nhìn dọc đường trước rạp và sát sân Đông Bắc, số lệnh vẽ mỗi khung giảm từ 294 và 359 xuống 36 ở cả hai góc. Khung cập nhật bóng giảm từ 1.236 và 1.301 xuống 38, dưới ngưỡng 200. Đã thử chọn công trình gốc và bật tắt bốn lần ở mức `mid`, 1.490 × 880, DPR 1, Chrome 159.0.8154.59, GTX 1660 Ti, driver 32.0.16.1074.
 
 ## Hiện hành từ 17/12/2026 — Khu phố `300 m` (`931` công trình nguồn), mỹ thuật Sài Gòn và hoàn thiện UX (PR #50 → #58)
 
