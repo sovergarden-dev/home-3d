@@ -1682,11 +1682,14 @@ export function createDemoScene(
       disposed ||
       !firstFrameReady ||
       document.hidden ||
-      (isReducedMotion() && !lifeActive()) ||
       animationFrame !== 0 ||
       softwareFrameTimer !== 0
     )
       return;
+    if (isReducedMotion() && !lifeActive()) {
+      lastFrame = 0;
+      return;
+    }
     if (softwareRenderer) {
       softwareFrameTimer = window.setTimeout(() => {
         softwareFrameTimer = 0;

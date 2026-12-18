@@ -287,16 +287,16 @@ test("walking and ride controls remain reachable after rotating a phone", async 
   if (process.env["REQUIRE_WEBGL2"] === "1") expect(ready).toBe(true);
   test.skip(!ready, "WebGL2 unavailable; POV controls NOT_VERIFIED.");
 
-  for (const viewport of [
-    { width: 390, height: 844 },
-    { width: 568, height: 320 },
-    { width: 844, height: 390 },
-    { width: 768, height: 1024 },
-  ]) {
-    await page.setViewportSize(viewport);
-    for (const name of ["Đi bộ", "Ngồi sau xe ôm"]) {
-      await page.getByRole("radio", { name, exact: true }).click();
-      const panel = page.getByRole("region", { name, exact: true });
+  for (const name of ["Đi bộ", "Ngồi sau xe ôm"]) {
+    await page.getByRole("radio", { name, exact: true }).click();
+    const panel = page.getByRole("region", { name, exact: true });
+    for (const viewport of [
+      { width: 390, height: 844 },
+      { width: 568, height: 320 },
+      { width: 844, height: 390 },
+      { width: 768, height: 1024 },
+    ]) {
+      await page.setViewportSize(viewport);
       await expect(panel).toBeVisible();
       const conflicts = await panel.evaluate((element) => {
         const bounds = element.getBoundingClientRect();
@@ -329,9 +329,11 @@ test("walking and ride controls remain reachable after rotating a phone", async 
         return overlaps;
       });
       expect(conflicts, `${name} at ${viewport.width}x${viewport.height}`).toEqual([]);
+      if (name === "Ngồi sau xe ôm") {
+        await panel.getByRole("button", { name: "Tạm dừng chuyến" }).click();
+        await panel.getByRole("button", { name: "Tiếp tục chuyến" }).click();
+      }
     }
-    await page.getByRole("button", { name: "Tạm dừng chuyến" }).click();
-    await page.getByRole("button", { name: "Tiếp tục chuyến" }).click();
     await page.getByRole("button", { name: "Thoát POV" }).click();
     await expect(page.locator("main")).toHaveAttribute("data-view-mode", "diorama");
   }

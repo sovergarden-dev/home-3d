@@ -36,7 +36,6 @@ export function createLifeRuntime(options: {
     options.massingPlan,
     options.tier,
   );
-  const rendering = createLifeRenderer(simulation, options.tier);
   let disposed = false;
   let transitioning = false;
   let currentTier: LifeTier = options.tier ?? "mid";
@@ -53,6 +52,8 @@ export function createLifeRuntime(options: {
     minZ: 0,
     maxZ: 0,
   }));
+  const hiddenVehicles = new Uint8Array(obstaclePool.length);
+  const rendering = createLifeRenderer(simulation, options.tier, hiddenVehicles);
   const obstacles: TrafficObstacle[] = [];
   const pov = createPovController({
     dynamicObstacles: obstacles,
@@ -153,7 +154,11 @@ export function createLifeRuntime(options: {
       configure();
       if (fps !== undefined) settings.fps = fps;
       const started = performance.now();
-      rendering.update(dt, settings, deferMatrixSync);
+      const state = useAppStore.getState();
+      const riding = state.viewMode === "ride";
+      const frozenRide = riding && isReducedMotion();
+      hiddenVehicles.fill(0);
+      rendering.update(dt, settings, deferMatrixSync || frozenRide);
       cpu[cpuIndex] = performance.now() - started;
       cpuIndex = (cpuIndex + 1) % cpu.length;
       cpuCount = Math.min(cpu.length, cpuCount + 1);
@@ -187,11 +192,15 @@ export function createLifeRuntime(options: {
           box.maxZ = agent.z + z;
           box.minY = agent.y;
           box.maxY = agent.y + dims.height * agent.fade;
+          // A frozen vehicle cannot yield. Remove only those crossing the ride from both passes.
+          if (frozenRide && pov.blocksRide(box)) {
+            hiddenVehicles[agent.id] = 1;
+            continue;
+          }
           obstacles[count++] = box;
         }
       obstacles.length = count;
-      const state = useAppStore.getState();
-      const riding = state.viewMode === "ride";
+      if (frozenRide && !deferMatrixSync) rendering.syncMatrices();
       pov.pause(riding && (state.ridePaused || state.timeSpeed === 0));
       const steps = riding && state.timeSpeed === 4 ? 4 : 1;
       for (let step = 0; step < steps; step++) pov.update(dt);

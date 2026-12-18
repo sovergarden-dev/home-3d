@@ -51,6 +51,28 @@ describe("P9 POV collision", () => {
     expect(r.position.x).toBeLessThan(-1);
     expect(r.position.z).toBeGreaterThan(0);
   });
+  it("recovers diagonally past an exposed vertex near the package boundary", () => {
+    const bvh = buildCollisionBvh({ ...world, buildings: [] }, [
+      { minX: 1.59, maxX: 4.35, minZ: 1.59, maxZ: 4.35 },
+    ]);
+    const start = { x: 4.59, z: 4.59 };
+    const { position } = resolveMovement(bvh, start, { x: 0, z: 0 });
+    expect(Math.hypot(position.x - start.x, position.z - start.z)).toBeCloseTo(0.0106, 3);
+    expect(Math.hypot(position.x - 4.35, position.z - 4.35)).toBeGreaterThanOrEqual(0.35);
+  });
+
+  it("uses the nearby open corner when two walls appear around the observer", () => {
+    const bvh = buildCollisionBvh({ ...world, buildings: [] }, [
+      { minX: -3, maxX: 0, minZ: -3, maxZ: 3 },
+      { minX: 0, maxX: 3, minZ: -3, maxZ: 0 },
+    ]);
+    const stationary = { x: 0, z: 0 };
+    const { position } = resolveMovement(bvh, { x: 0.1, z: 0.1 }, stationary);
+    expect(position.x).toBeCloseTo(0.35, 3);
+    expect(position.z).toBeCloseTo(0.35, 3);
+    expect(resolveMovement(bvh, position, stationary).collisions).toBe(0);
+  });
+
   it("slides past a wall endpoint without catching on the tangent corner", () => {
     const empty = { ...world, buildings: [], manifest: { ...world.manifest, chunks: [] } };
     const bvh = buildCollisionBvh(empty, [{ minX: -2, maxX: 1, minZ: 5, maxZ: 7 }]);
@@ -151,31 +173,83 @@ describe("P9 POV collision", () => {
     custom.dispose();
   });
 
-  it("sizes dynamic runtime POV obstacle bounds for a rotated 6.8 m bus", () => {
-    const corridorWorld = {
-      ...world,
-      manifest: {
-        ...world.manifest,
-        chunks: [{ localId: "c", bounds: [-25, -10, 25, 10], tier: "core" }],
+  const corridorWorld = {
+    ...world,
+    manifest: {
+      ...world.manifest,
+      chunks: [{ localId: "c", bounds: [-25, -10, 25, 10], tier: "core" }],
+    },
+    buildings: [],
+    roads: [
+      {
+        localId: "corridor",
+        polylineENU: [
+          [0, 0],
+          [20, 0],
+        ],
+        connectorIds: [],
+        roadClass: "primary",
+        carriagewayWidth: 10,
+        sidewalkWidths: [2, 2],
+        elevationLayer: 0,
+        direction: "both",
+        provenance: { source: "synthetic", quality: "synthetic" },
       },
-      buildings: [],
-      roads: [
-        {
-          localId: "corridor",
-          polylineENU: [
-            [0, 0],
-            [20, 0],
-          ],
-          connectorIds: [],
-          roadClass: "primary",
-          carriagewayWidth: 10,
-          sidewalkWidths: [2, 2],
-          elevationLayer: 0,
-          direction: "both",
-          provenance: { source: "synthetic", quality: "synthetic" },
-        },
-      ],
-    } as unknown as WorldData;
+    ],
+  } as unknown as WorldData;
+
+  it("leaves a reduced-motion ride clear of frozen vehicles and restores them after exit", () => {
+    const camera = new THREE.PerspectiveCamera();
+    const prev = useAppStore.getState();
+    const runtime = createLifeRuntime({
+      camera,
+      world: corridorWorld,
+      canvas: document.createElement("canvas"),
+      target: new THREE.Vector3(),
+      reducedMotion: false,
+      invalidate() {},
+    });
+    try {
+      useAppStore.setState({
+        lifeEnabled: true,
+        viewMode: "ride",
+        timeSpeed: 1,
+        ridePaused: false,
+      });
+      runtime.setMode("ride");
+      runtime.update(0);
+      const agents = runtime.simulation.agents;
+      for (const a of agents) a.active = false;
+      for (const [index, z] of [0, 4].entries()) {
+        Object.assign(agents[index]!, {
+          kind: "car",
+          active: true,
+          fade: 1,
+          x: 5,
+          y: 0,
+          z,
+          rotation: Math.PI / 4,
+        });
+      }
+      runtime.update(0);
+      expect(runtime.metrics().renderedAgentCount).toBe(2);
+      runtime.setReducedMotion(true);
+      for (let i = 0; i < 80; i++) runtime.update(0.1);
+      expect(runtime.pov.diagnostics().rideEnded).toBe(true);
+      expect(camera.position.x).toBeCloseTo(20);
+      expect(runtime.simulation.clock).toBe(0);
+      expect(runtime.metrics().renderedAgentCount).toBe(1);
+      prev.setViewMode("diorama");
+      runtime.setMode(null);
+      runtime.update(0);
+      expect(runtime.metrics().renderedAgentCount).toBe(2);
+    } finally {
+      runtime.dispose();
+      useAppStore.setState(prev, true);
+    }
+  });
+
+  it("sizes dynamic runtime POV obstacle bounds for a rotated 6.8 m bus", () => {
     const camera = new THREE.PerspectiveCamera();
     const canvas = document.createElement("canvas");
     const target = new THREE.Vector3();

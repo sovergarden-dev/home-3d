@@ -4,7 +4,7 @@
 
 - Cổng dùng kích thước và vị trí dọc đường của ô nhà nền minh họa v1 đã có trong cảnh. Cảnh tái sử dụng thân nhà khi trùng khớp và tự dựng phần đỡ trong khối rạp khi thiếu ô này. Biển, vòm và cầu nối dùng chung mốc với mặt cửa. Phần trước cửa chừa lối dưới mái đón, cửa kính là giới hạn của mô hình ngoại thất.
 - Người đi bộ, xe ôm và tác nhân dùng chung mặt bằng các khối nền, rạp và vật cản trên đảo. Khi tắt lớp kiểm tra độ tin cậy, người đang đứng trong một khối vừa hiện được đưa tới vị trí trống sát cạnh hợp lệ. Va chạm xét khoảng cao, cạnh, góc và sân trong.
-- [Tuyến đối chiếu G1](POV_ROUTE_GOLDEN.md) có 43 đoạn và đi xa hơn vùng dựng cảnh. Trên gói nhà, xe ôm chạy lệch phải 2 m trong lòng đường để tránh hàng xe trên tim đường một chiều. Hành trình dừng tại điểm nối cuối còn đủ khoảng trống trong bán kính 300 m. Với gói riêng, hành trình dùng giới hạn của gói. Xe chờ khi gặp phương tiện chắn đường rồi tiếp tục từ điểm dừng.
+- [Tuyến đối chiếu G1](POV_ROUTE_GOLDEN.md) có 43 đoạn và đi xa hơn vùng dựng cảnh. Trên gói nhà, xe ôm chạy lệch phải 2 m trong lòng đường để tránh hàng xe trên tim đường một chiều. Hành trình dừng tại điểm nối cuối còn đủ khoảng trống trong bán kính 300 m. Với gói riêng, hành trình dùng giới hạn của gói. Xe chờ khi gặp phương tiện chắn đường rồi tiếp tục từ điểm dừng. Nếu bán kính người ngồi xe chạm tường ở đầu tuyến, chỉ tìm điểm khởi hành trong phạm vi một bán kính dọc đường. Xét riêng từng cạnh và hai đầu bo để giữ cả khoảng trống rất ngắn trước vật cản kế tiếp.
 - Khoảng lệch, vệt chạy và hình học cổng phục vụ mô phỏng. [Phiếu khảo sát T5](T5_SURVEY.md) ghi các mốc cần kiểm tra trước khi hiệu chỉnh bằng số đo thực tế.
 
 ## Sân Đông Bắc và đường trước rạp Đại Quang (18/12/2026)

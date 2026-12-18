@@ -205,29 +205,36 @@ function projection(edge: Edge, x: number, z: number) {
   return clamp((x - edge.x) * edge.tx + (z - edge.z) * edge.tz, 0, edge.length);
 }
 
-function occupied(
+function edgeDistanceSquared(edge: Edge, x: number, z: number) {
+  const along = projection(edge, x, z);
+  const dx = x - edge.x - along * edge.tx;
+  const dz = z - edge.z - along * edge.tz;
+  return dx * dx + dz * dz;
+}
+
+function blockingSolid(
   node: Node | null,
   x: number,
   z: number,
   r: number,
   minY: number,
   maxY: number,
-): boolean {
-  if (!node || outside(node.box, x, z, r)) return false;
+): Solid | null {
+  if (!node || outside(node.box, x, z, r)) return null;
   if (!node.items) {
-    return occupied(node.left!, x, z, r, minY, maxY) || occupied(node.right!, x, z, r, minY, maxY);
+    return (
+      blockingSolid(node.left!, x, z, r, minY, maxY) ??
+      blockingSolid(node.right!, x, z, r, minY, maxY)
+    );
   }
   for (const solid of node.items) {
     if (outside(solid.box, x, z, r) || !overlapsHeight(solid.box, minY, maxY)) continue;
-    if (pointInPolygonXZ(x, z, solid.polygon)) return true;
+    if (pointInPolygonXZ(x, z, solid.polygon)) return solid;
     for (const edge of solid.edges) {
-      const along = projection(edge, x, z);
-      const dx = x - edge.x - along * edge.tx;
-      const dz = z - edge.z - along * edge.tz;
-      if (dx * dx + dz * dz < r * r - 1e-9) return true;
+      if (edgeDistanceSquared(edge, x, z) < r * r - 1e-9) return solid;
     }
   }
-  return false;
+  return null;
 }
 
 // A visibility change can enclose the observer well beyond the nearest wall's contact radius.
@@ -241,6 +248,25 @@ function relocate(
   const { x, z } = position;
   const { bounds } = bvh;
   let best = Infinity;
+  const clearance = r + 1e-4;
+  function consider(px: number, pz: number) {
+    const distance = Math.hypot(px - x, pz - z);
+    if (
+      distance >= best ||
+      px < bounds.minX + r ||
+      px > bounds.maxX - r ||
+      pz < bounds.minZ + r ||
+      pz > bounds.maxZ - r
+    )
+      return null;
+    const blocker = blockingSolid(bvh.root, px, pz, r, minY, maxY);
+    if (!blocker) {
+      best = distance;
+      position.x = px;
+      position.z = pz;
+    }
+    return blocker;
+  }
   function search(node: Node) {
     if (outside(node.box, x, z, best + r)) return;
     if (!node.items) {
@@ -251,22 +277,25 @@ function relocate(
     for (const solid of node.items) {
       if (!overlapsHeight(solid.box, minY, maxY)) continue;
       for (const edge of solid.edges) {
+        const dx = x - edge.x;
+        const dz = z - edge.z;
+        const distance = Math.hypot(dx, dz);
+        if (distance > 0 && distance < r) {
+          consider(edge.x + (dx * clearance) / distance, edge.z + (dz * clearance) / distance);
+        }
         const along = projection(edge, x, z);
-        const px = edge.x + edge.tx * along - edge.tz * (r + 1e-4);
-        const pz = edge.z + edge.tz * along + edge.tx * (r + 1e-4);
-        const distance = Math.hypot(px - x, pz - z);
-        if (
-          distance >= best ||
-          px < bounds.minX + r ||
-          px > bounds.maxX - r ||
-          pz < bounds.minZ + r ||
-          pz > bounds.maxZ - r ||
-          occupied(bvh.root, px, pz, r, minY, maxY)
-        )
-          continue;
-        best = distance;
-        position.x = px;
-        position.z = pz;
+        const px = edge.x + edge.tx * along - edge.tz * clearance;
+        const pz = edge.z + edge.tz * along + edge.tx * clearance;
+        const blocker = consider(px, pz);
+        if (!blocker) continue;
+        // At a re-entrant corner both perpendicular projections can be obstructed.
+        for (const other of blocker.edges) {
+          const cross = edge.tx * other.tz - edge.tz * other.tx;
+          if (Math.abs(cross) < 1e-9) continue;
+          const shift = ((other.x - px) * other.tz - (other.z - pz) * other.tx - clearance) / cross;
+          if (along + shift < 0 || along + shift > edge.length) continue;
+          consider(px + shift * edge.tx, pz + shift * edge.tz);
+        }
       }
     }
   }
@@ -373,6 +402,108 @@ export function sweepStatic(
   return hit.fraction;
 }
 
+// A radius-only overlap at departure can clear along the road before the first full step.
+export function rideEntryDistance(
+  bvh: CollisionBvh,
+  start: CollisionPoint,
+  dx: number,
+  dz: number,
+  radius: number,
+  height: number,
+) {
+  const length = Math.hypot(dx, dz);
+  const reach = Math.min(radius, length);
+  const radiusSquared = radius * radius;
+  let distance = 0;
+  let { x, z } = start;
+  let solid = blockingSolid(bvh.root, x, z, radius, 0, height);
+  while (solid) {
+    if (pointInPolygonXZ(x, z, solid.polygon)) return 0;
+    const edge = solid.edges.find((wall) => edgeDistanceSquared(wall, x, z) < radiusSquared - 1e-9);
+    if (!edge) return 0;
+    // A single edge and its round caps are convex. Its exit cannot skip a gap to another wall.
+    const overlaps = (d: number) =>
+      edgeDistanceSquared(edge, start.x + dx * (d / length), start.z + dz * (d / length)) <
+      radiusSquared;
+    if (overlaps(reach)) return 0;
+    let low = distance;
+    let high = reach;
+    while (high - low > 1e-9) {
+      const mid = (low + high) / 2;
+      if (overlaps(mid)) low = mid;
+      else high = mid;
+    }
+    distance = high;
+    x = start.x + dx * (distance / length);
+    z = start.z + dz * (distance / length);
+    solid = blockingSolid(bvh.root, x, z, radius, 0, height);
+  }
+  const { bounds } = bvh;
+  if (
+    x < bounds.minX + radius ||
+    x > bounds.maxX - radius ||
+    z < bounds.minZ + radius ||
+    z > bounds.maxZ - radius
+  )
+    return 0;
+  return distance;
+}
+
+export function boxEntryFraction(
+  dx: number,
+  dz: number,
+  left: number,
+  right: number,
+  near: number,
+  far: number,
+) {
+  if ((!dx && (left > 0 || right < 0)) || (!dz && (near > 0 || far < 0))) return 1;
+  const enterX = dx ? (dx > 0 ? left : right) / dx : -Infinity;
+  const exitX = dx ? (dx > 0 ? right : left) / dx : Infinity;
+  const enterZ = dz ? (dz > 0 ? near : far) / dz : -Infinity;
+  const exitZ = dz ? (dz > 0 ? far : near) / dz : Infinity;
+  const enter = Math.max(0, enterX, enterZ);
+  return enter < Math.min(1, exitX, exitZ) ? enter : 1;
+}
+
+export function vehicleEntry(
+  from: Observer,
+  dx: number,
+  dz: number,
+  radius: number,
+  box: TrafficObstacle,
+) {
+  if (!overlapsHeight(box, from.minY ?? -Infinity, from.maxY ?? Infinity)) return 1;
+  let left = box.minX - radius - from.x;
+  let right = box.maxX + radius - from.x;
+  let near = box.minZ - radius - from.z;
+  let far = box.maxZ + radius - from.z;
+  if (
+    Math.max(0, dx) <= left ||
+    Math.min(0, dx) >= right ||
+    Math.max(0, dz) <= near ||
+    Math.min(0, dz) >= far
+  )
+    return 1;
+  let vx = dx;
+  let vz = dz;
+  if (box.vehicle) {
+    const { cos, sin, halfLength, halfWidth } = box.vehicle;
+    const x = (box.minX + box.maxX) / 2 - from.x;
+    const z = (box.minZ + box.maxZ) / 2 - from.z;
+    const along = x * cos + z * sin;
+    const across = z * cos - x * sin;
+    left = along - halfLength - radius;
+    right = along + halfLength + radius;
+    near = across - halfWidth - radius;
+    far = across + halfWidth + radius;
+    vx = dx * cos + dz * sin;
+    vz = dz * cos - dx * sin;
+    if ((!vx && (left >= 0 || right <= 0)) || (!vz && (near >= 0 || far <= 0))) return 1;
+  }
+  return boxEntryFraction(vx, vz, left, right, near, far);
+}
+
 export function trafficFraction(
   from: Observer,
   dx: number,
@@ -382,40 +513,8 @@ export function trafficFraction(
 ) {
   let limit = 1;
   for (const box of obstacles) {
-    if (!overlapsHeight(box, from.minY ?? -Infinity, from.maxY ?? Infinity)) continue;
-    let left = box.minX - radius - from.x;
-    let right = box.maxX + radius - from.x;
-    let near = box.minZ - radius - from.z;
-    let far = box.maxZ + radius - from.z;
-    if (
-      Math.max(0, dx) <= left ||
-      Math.min(0, dx) >= right ||
-      Math.max(0, dz) <= near ||
-      Math.min(0, dz) >= far
-    )
-      continue;
-    let vx = dx;
-    let vz = dz;
-    if (box.vehicle) {
-      const { cos, sin, halfLength, halfWidth } = box.vehicle;
-      const x = (box.minX + box.maxX) / 2 - from.x;
-      const z = (box.minZ + box.maxZ) / 2 - from.z;
-      const along = x * cos + z * sin;
-      const across = z * cos - x * sin;
-      left = along - halfLength - radius;
-      right = along + halfLength + radius;
-      near = across - halfWidth - radius;
-      far = across + halfWidth + radius;
-      vx = dx * cos + dz * sin;
-      vz = dz * cos - dx * sin;
-    }
-    if ((!vx && (left >= 0 || right <= 0)) || (!vz && (near >= 0 || far <= 0))) continue;
-    const enterX = vx ? (vx > 0 ? left : right) / vx : -Infinity;
-    const exitX = vx ? (vx > 0 ? right : left) / vx : Infinity;
-    const enterZ = vz ? (vz > 0 ? near : far) / vz : -Infinity;
-    const exitZ = vz ? (vz > 0 ? far : near) / vz : Infinity;
-    const enter = Math.max(0, enterX, enterZ);
-    if (enter < Math.min(limit, exitX, exitZ)) limit = enter;
+    limit = Math.min(limit, vehicleEntry(from, dx, dz, radius, box));
+    if (limit === 0) break;
   }
   return limit;
 }
@@ -442,7 +541,7 @@ export function resolveMovement(
   pos.x = clamp(Number.isFinite(from.x) ? from.x : 0, bounds.minX + radius, bounds.maxX - radius);
   pos.z = clamp(Number.isFinite(from.z) ? from.z : 0, bounds.minZ + radius, bounds.maxZ - radius);
   out.collisions = 0;
-  if (occupied(bvh.root, pos.x, pos.z, radius, minY, maxY)) {
+  if (blockingSolid(bvh.root, pos.x, pos.z, radius, minY, maxY)) {
     relocate(bvh, pos, radius, minY, maxY);
     out.collisions++;
   }

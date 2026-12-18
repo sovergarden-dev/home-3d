@@ -21,6 +21,6 @@
 - Keep motorcycle rides inside the playable area, wait for crossing vehicles without camera jumps, restore 4× timing and hide inactive ride controls on arrival.
 - Preserve sideways motion when walkers slide past a wall corner.
 - Accept walking keys immediately on entry and release them across focus changes. Stop opt-in tilt and clear its status when the ride ends or the user leaves it.
-- Discard idle time on resume and keep a user-started ride moving when reduced motion pauses ambient activity.
+- Discard idle time after a drag or pause, trim route starts to package bounds and temporarily hide frozen vehicles blocking a ride under reduced motion.
 - Keep movement, camera and ride controls clear of the time dock on narrow screens and show the arrival message in landscape.
 - Anchor the illustrated Đại Quang entrance to its existing road segment so the marquee, dome and pick target survive missing infill.

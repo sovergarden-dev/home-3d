@@ -185,6 +185,74 @@ describe("P9 POV lifecycle", () => {
     }
   });
 
+  it.each([
+    {
+      wallX: -0.24,
+      wallZ: -0.24,
+      start: 0.01475,
+      obstacle: { minX: 3, maxX: 4, minZ: -1, maxZ: 1 },
+      stop: 2.65,
+    },
+    {
+      wallX: -0.24,
+      wallZ: -0.24,
+      start: 0.01475,
+      obstacle: { minX: 0.15, maxX: 0.2, minZ: 0.336, maxZ: 1 },
+      stop: 0.052,
+    },
+    {
+      wallX: 0.15,
+      wallZ: -0.336,
+      start: 0.248,
+      obstacle: { minX: 3, maxX: 4, minZ: -1, maxZ: 1 },
+      stop: 2.65,
+    },
+  ])(
+    "clears the starting wall at $start m and stops at $stop m",
+    ({ wallX, wallZ, start, obstacle, stop }) => {
+      const camera = new THREE.PerspectiveCamera();
+      const pov = createPovController({
+        camera,
+        canvas: canvasStub(),
+        world,
+        obstacles: [{ minX: -2, maxX: wallX, minZ: -2, maxZ: wallZ }, obstacle],
+      });
+      try {
+        pov.setMode("ride");
+        expect(pov.diagnostics().rideEnded).toBe(false);
+        expect(camera.position.x).toBeCloseTo(start, 3);
+        expect(camera.position.z).toBe(0);
+        for (let tick = 0; tick < 20; tick++) pov.update(0.1);
+        expect(pov.diagnostics().rideEnded).toBe(true);
+        expect(camera.position.x).toBeCloseTo(stop, 3);
+      } finally {
+        pov.dispose();
+      }
+    },
+  );
+
+  it("starts inside the playable part of a road that enters through the package boundary", () => {
+    const camera = new THREE.PerspectiveCamera();
+    const scene: WorldData = {
+      ...world,
+      manifest: {
+        ...world.manifest,
+        chunks: [{ localId: "c", bounds: [-0.34, -2, 12, 2], tier: "core" }],
+      },
+    };
+    const pov = createPovController({ camera, canvas: canvasStub(), world: scene });
+    try {
+      pov.setMode("ride");
+      expect(camera.position.x).toBeCloseTo(0.01);
+      expect(pov.diagnostics().rideEnded).toBe(false);
+      for (let tick = 0; tick < 40; tick++) pov.update(0.1);
+      expect(pov.diagnostics().rideEnded).toBe(true);
+      expect(camera.position.x).toBeCloseTo(10);
+    } finally {
+      pov.dispose();
+    }
+  });
+
   it("finishes a clipped first segment and rechecks the remaining ride on layer changes", () => {
     const camera = new THREE.PerspectiveCamera();
     const scene: WorldData = {

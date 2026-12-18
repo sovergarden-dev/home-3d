@@ -1467,9 +1467,13 @@ test("a ride resumes without catching up on paused time and continues through re
     const { readRealStreetView }: typeof import("../../src/engine/view/externalMapView") =
       await import(moduleUrl("/src/engine/view/externalMapView.ts"));
     useAppStore.setState({ viewMode: "ride", lifeEnabled: false, timeSpeed: 4, ridePaused: false });
-    const start = readRealStreetView()!.target;
+    let start = readRealStreetView()!.target;
     return {
       pause: useAppStore.getState().setRidePaused,
+      walk() {
+        useAppStore.getState().setViewMode("walk");
+        start = readRealStreetView()!.target;
+      },
       travel() {
         const current = readRealStreetView()!.target;
         return Math.hypot(current.x - start.x, current.z - start.z);
@@ -1494,6 +1498,19 @@ test("a ride resumes without catching up on paused time and continues through re
     await page.clock.runFor(320);
     expect(await ride.evaluate((trip) => trip.travel())).toBeGreaterThan(resumed);
     expect(await scene.getAttribute("data-life-clock")).toBe(clock);
+    await ride.evaluate((trip) => trip.walk());
+    await page.clock.runFor(128);
+    await page.mouse.move(450, 300);
+    await page.mouse.down();
+    await page.mouse.move(480, 300);
+    await page.mouse.up();
+    await page.clock.runFor(500);
+    await page.keyboard.down("w");
+    await page.clock.runFor(128);
+    await page.keyboard.up("w");
+    const firstWalk = await ride.evaluate((trip) => trip.travel());
+    expect(firstWalk).toBeGreaterThan(0);
+    expect(firstWalk).toBeLessThanOrEqual(3.2 * 0.128 + 1e-6);
   } finally {
     await ride.dispose();
     await page.clock.resume();

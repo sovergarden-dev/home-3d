@@ -6,8 +6,12 @@ import * as THREE from "three";
 import { buildLifeGraph, type LifeEdge } from "./graph";
 import { POV_EYE_HEIGHT } from "./dimensions";
 import {
+  boxEntryFraction,
   buildCollisionBvh,
+  vehicleEntry,
+  type TrafficObstacle,
   resolveMovement,
+  rideEntryDistance,
   sweepStatic,
   trafficFraction,
   type CollisionBvh,
@@ -57,6 +61,7 @@ export interface PovController {
   pause(value?: boolean): void;
   orientation(sample: OrientationSample): void;
   requestOrientationPermission(): Promise<OrientationPermission>;
+  blocksRide(box: TrafficObstacle): boolean;
   setObstacles(obstacles: CollisionBox[], footprints?: readonly CollisionFootprint[]): void;
   diagnostics(): PovDiagnostics;
   dispose(): void;
@@ -252,6 +257,26 @@ function homeRideLane(route: RouteSegment[]): RouteSegment[] {
   });
 }
 
+function trimRideStart(route: RouteSegment[], bounds: CollisionBox, radius: number) {
+  const minX = bounds.minX + radius;
+  const maxX = bounds.maxX - radius;
+  const minZ = bounds.minZ + radius;
+  const maxZ = bounds.maxZ - radius;
+  for (let i = 0; i < route.length; i++) {
+    const { ax, az, bx, bz, length } = route[i]!;
+    if (ax >= minX && ax <= maxX && az >= minZ && az <= maxZ)
+      return i === 0 ? route : route.slice(i);
+    const dx = bx - ax,
+      dz = bz - az;
+    const entry = boxEntryFraction(dx, dz, minX - ax, maxX - ax, minZ - az, maxZ - az);
+    if (entry === 1) continue;
+    const x = clamp(ax + entry * dx, minX, maxX);
+    const z = clamp(az + entry * dz, minZ, maxZ);
+    return [{ ax: x, az: z, bx, bz, length: length * (1 - entry) }, ...route.slice(i + 1)];
+  }
+  return [];
+}
+
 // Preserve the graph route for replay and recheck only the untravelled part when a layer changes.
 function playableRoute(
   source: RouteSegment[],
@@ -382,7 +407,11 @@ export function createPovController(options: PovControllerOptions): PovControlle
   const radius = 0.35;
   let bvh: CollisionBvh = buildCollisionBvh(world, options.obstacles ?? []);
   const centreline = buildPovRoute(world);
-  const sourceRoute = world === HOME_NEIGHBORHOOD ? homeRideLane(centreline) : centreline;
+  const sourceRoute = trimRideStart(
+    world === HOME_NEIGHBORHOOD ? homeRideLane(centreline) : centreline,
+    bvh.bounds,
+    radius,
+  );
   let route = sourceRoute;
   const hit = { fraction: 1, nx: 0, nz: 0 };
   let mode: PovMode = null,
@@ -549,6 +578,13 @@ export function createPovController(options: PovControllerOptions): PovControlle
     if (next === "ride") {
       rideIndex = 0;
       rideDistance = 0;
+      if (start) {
+        const dx = start.bx - start.ax;
+        const dz = start.bz - start.az;
+        rideDistance = rideEntryDistance(bvh, camera.position, dx, dz, radius, camera.position.y);
+        camera.position.x += dx * (rideDistance / start.length);
+        camera.position.z += dz * (rideDistance / start.length);
+      }
       rideSpeed = 0;
       rideLookYaw = 0;
       rideLookPitch = 0;
@@ -832,6 +868,26 @@ export function createPovController(options: PovControllerOptions): PovControlle
     requestOrientationPermission() {
       if (mode !== "ride" || rideEnded || disposed) return Promise.resolve("denied");
       return orient.start();
+    },
+    blocksRide(box) {
+      if (mode !== "ride") return false;
+      collisionFrom.minY = 0;
+      collisionFrom.maxY = eyeHeightFor("ride");
+      for (const segment of route) {
+        collisionFrom.x = segment.ax;
+        collisionFrom.z = segment.az;
+        if (
+          vehicleEntry(
+            collisionFrom,
+            segment.bx - segment.ax,
+            segment.bz - segment.az,
+            radius,
+            box,
+          ) < 1
+        )
+          return true;
+      }
+      return false;
     },
     setObstacles(value, footprints) {
       bvh = buildCollisionBvh(world, value, footprints);

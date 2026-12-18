@@ -22,7 +22,7 @@
 | G | Dãy phố phía tây, hẻm cạnh rạp | Chụp nối tiếp từ góc phố tới miệng hẻm. Đếm nhịp cửa và căn độc lập riêng. Ghi độ sâu quan sát được, chỗ đổi mái, lối đi, nhà trong hẻm và khối mái tôn. Đối chiếu với mặt sau ở A. |
 | H | Sân và ki-ốt phía Đông Bắc | Chụp từng cạnh nhìn được. Ghi chỗ ngắt hàng rào, bề rộng cổng, hướng mở, vị trí ki-ốt, mái tạm, nhà kho hoặc phần trống. Đánh dấu đoạn kín và đoạn thật sự đi qua được. |
 
-Nếu còn thời gian, nối các dải ảnh ngoài giao lộ dọc Châu Văn Liêm, Trần Hưng Đạo, Nguyễn Trãi và Lương Nhữ Học trong phạm vi khoảng 150 m. Ưu tiên các mặt tiền bị che trong lượt đầu.
+Nếu còn thời gian, nối các dải ảnh dọc bốn hướng ra khỏi giao lộ trong phạm vi khoảng 150 m. Ghi tên đường và vị trí đứng trong hồ sơ riêng, ưu tiên các mặt tiền bị che trong lượt đầu.
 
 ## Phiếu ghi cho từng điểm
 
