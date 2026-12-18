@@ -1,6 +1,13 @@
 # Nhật ký Codex — Phố Nhà Mình
 
-## Hiện trạng (17/12/2026 — PR #62 hợp nhất tại `773a66f1a4e86e150b78e8000dd3db461e5ec8bf`)
+## Hiện trạng (18/12/2026 — PR #63 hợp nhất tại `9cd642429cbfaf7ec06a678abffa94ee25282040`)
+
+- [PR #63](https://github.com/sovergarden-dev/home-3d/pull/63) bổ sung sân Đông Bắc, hai nhà chờ, dải cây, mái dốc và phân luồng trước rạp Đại Quang. Đã sửa vùng va chạm, vị trí mái ki-ốt, nhãn và cách hiển thị lớp độ tin cậy sau review độc lập. Chi tiết lô đất, nhà chờ và số căn vẫn cần khảo sát. [Nguồn và giới hạn](DECISIONS.md)
+- Head `03fb7decc1efa8a51535905ead3a5d2c19f22bfc` đạt [CI 50190771461](https://github.com/sovergarden-dev/home-3d/actions/runs/50190771461) **4/4**. [CI 50196423112 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50196423112) đạt **4/4**. Cả hai lượt đều xanh ngay lần đầu. WebKit trên main hoàn tất 20 vòng trong 15.934 ms, mốc đối chiếu trên cùng máy là 19.619 ms.
+- CI trên main đạt 283 bài pipeline, 36 bài Chromium và 5 bài PWA. Firefox và WebKit mỗi trình duyệt đạt 35 bài, bỏ qua bài đo bộ nhớ riêng của Chromium. Gitleaks sạch. Trên Windows, năm bài pipeline quá hạn đã qua khi chạy lại với ngưỡng gốc. Lượt `bun run check` cuối đạt 819 bài Vitest, 281 bài pipeline, bỏ qua hai bài quyền tệp POSIX.
+- Ở hai góc đo trên GTX 1660 Ti, lớp độ tin cậy dùng 36 lệnh vẽ mỗi khung và 38 lệnh khi cập nhật bóng ở mức trung bình. Đã kiểm tra chọn nhà, chuyển lớp, đi bộ và đi xe. [Số đo trước và sau](BACKLOG.md)
+
+## PR #62 (17/12/2026 — hợp nhất tại `773a66f1a4e86e150b78e8000dd3db461e5ec8bf`)
 
 - [PR #62](https://github.com/sovergarden-dev/home-3d/pull/62) hoàn thiện mặt tiền và vạch qua đường phía bắc. Review độc lập đã xác nhận sửa lỗi hai thanh cửa trùng mặt và kiểm tra đủ ba trục đường. Vị trí biển, ranh công trình và hiện trạng lô Đông Bắc cần xác minh thực địa. [Phạm vi minh họa](DECISIONS.md)
 - Head `949f4c6ace3651d246083ce5bd35c637528cc901` đạt [CI 50071664255](https://github.com/sovergarden-dev/home-3d/actions/runs/50071664255) **4/4**. [CI 50074891708 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50074891708) đạt **4/4**. Cả hai lượt đều xanh ngay lần đầu. Trên main, WebKit đổi góc nhìn 20 lần trong 11.914 ms, mốc đối chiếu trên cùng máy là 20.882 ms.
