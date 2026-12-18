@@ -1,5 +1,12 @@
 # Quyết định — Codex hiện hành, các pha trước giữ làm lịch sử
 
+## Va chạm và hành trình quanh rạp Đại Quang (18/12/2026)
+
+- Cổng dùng kích thước và vị trí dọc đường của ô nhà nền minh họa v1 đã có trong cảnh. Cảnh tái sử dụng thân nhà khi trùng khớp và tự dựng phần đỡ trong khối rạp khi thiếu ô này. Biển, vòm và cầu nối dùng chung mốc với mặt cửa. Phần trước cửa chừa lối dưới mái đón, cửa kính là giới hạn của mô hình ngoại thất.
+- Người đi bộ, xe ôm và tác nhân dùng chung mặt bằng các khối nền, rạp và vật cản trên đảo. Khi tắt lớp kiểm tra độ tin cậy, người đang đứng trong một khối vừa hiện được đưa tới vị trí trống sát cạnh hợp lệ. Va chạm xét khoảng cao, cạnh, góc và sân trong.
+- [Tuyến đối chiếu G1](POV_ROUTE_GOLDEN.md) có 43 đoạn và đi xa hơn vùng dựng cảnh. Trên gói nhà, xe ôm chạy lệch phải 2 m trong lòng đường để tránh hàng xe trên tim đường một chiều. Hành trình dừng tại điểm nối cuối còn đủ khoảng trống trong bán kính 300 m. Với gói riêng, hành trình dùng giới hạn của gói. Xe chờ khi gặp phương tiện chắn đường rồi tiếp tục từ điểm dừng.
+- Khoảng lệch, vệt chạy và hình học cổng phục vụ mô phỏng. [Phiếu khảo sát T5](T5_SURVEY.md) ghi các mốc cần kiểm tra trước khi hiệu chỉnh bằng số đo thực tế.
+
 ## Sân Đông Bắc và đường trước rạp Đại Quang (18/12/2026)
 
 - Bản đồ OSM đánh dấu đất đang chờ tái sử dụng ở góc Đông Bắc. Vùng này chồng lên phần lớn hai khối sát phố và cả một phần cụm nhà đang xây. Cảnh minh họa dùng phần sân, ki-ốt và hai khối sát phố trong gói của chủ nhà để bố trí hàng rào, cổng và cây. Nhà tâm điểm vẫn dùng khối đại diện của chủ nhà. Vị trí hàng rào và hiện trạng từng công trình cần xác nhận thực địa. [Khu đất trên OSM](https://www.openstreetmap.org/way/1586828690)

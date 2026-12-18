@@ -6,7 +6,11 @@ P9 là lớp mô phỏng có seed, không phải giao thông, người, hàng qu
 
 Chạy `bun install --frozen-lockfile`, rồi `bun run dev --host 127.0.0.1`. Trang chính giữ canvas/dock hiện có. Trong Thời gian có Lớp sống, Mật độ mô phỏng và khe clip âm thanh; cụm camera có Đi bộ và Ngồi sau xe ôm. Dừng giữ tác nhân đứng yên; chọn 1× để thấy chuyển động. Mặt bằng luôn ẩn tác nhân.
 
-Đi bộ dùng mắt cao 1,6 m, WASD/mũi tên hoặc các nút cảm ứng, kéo để nhìn; chuột có thể khóa bằng thao tác riêng và thả bằng Esc. Xe ôm chỉ đi theo tuyến mô phỏng trên đồ thị, có Tạm dừng/Thoát và trạng thái kết thúc. Nghiêng điện thoại là opt-in; từ chối/không hỗ trợ vẫn kéo được. Thoát trả lại camera trước POV, không reset selection, undo hay gói.
+Khi chọn Đi bộ, khung cảnh nhận bàn phím ngay. Dùng WASD, phím mũi tên hoặc các nút cảm ứng để di chuyển ở tầm mắt 1,62 m. Kéo để nhìn, dùng nút khóa chuột khi cần và thả bằng Esc. Nhả phím khi đã chuyển sang nút khác cũng dừng bước đi.
+
+Xe ôm dùng tầm mắt 1,45 m. Tạm dừng giữ vị trí, tiếp tục đi từ điểm dừng, thoát trả lại góc nhìn trước chuyến đi. Khi đồng hồ ở 0×, chọn 1× hoặc 4× để xe chạy. Nghiêng điện thoại cần cấp quyền cho chuyến đang đi. Khi đến đích hoặc rời chuyến, ứng dụng ngừng nhận dữ liệu nghiêng. Chuyến mới bắt đầu lại từ đầu tuyến. Trên màn hình nhỏ, nút tạm dừng, tiếp tục và thoát dùng biểu tượng.
+
+Để thử va chạm, đi từ hai nhà chờ qua chỗ ngắt dải cây tới mái đón Đại Quang. Đi sát cửa, trượt ngang rồi lùi ra. Bật lớp độ tin cậy để xem phần đất phía dưới khối minh họa, sau đó tắt ngay khi đang đứng trong khối. Kiểm tra có thể đi tiếp ở vị trí trống. Với xe ôm, thử cả khi có xe khác, khi tắt lớp sống và khi chuyển lớp độ tin cậy giữa chuyến. Trên gói nhà, hành trình dài khoảng 399 m theo đường, nằm trong bán kính 300 m và kết thúc bằng thông báo cuối tuyến. [Quyết định về va chạm và hướng chạy](DECISIONS.md)
 
 ## Đồng hồ, đồ thị và nguồn dữ liệu
 
