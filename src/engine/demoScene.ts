@@ -1,7 +1,7 @@
 import { createIllustrativeDetails } from "./illustration/details";
 import { HOME_SIGNAL_INTERSECTION } from "./life/routing";
 import { createLifeRuntime } from "./life/runtime";
-import { bindLifeCommands, resetLifeSession, updateLifeStatus } from "./life/session";
+import { bindLifeCommands, resetLifeSession } from "./life/session";
 import { resolveTrafficSignalPhase } from "./life/simulation";
 import * as THREE from "three";
 import { updateSunShadowProjection } from "./atmosphere/sunShadow";
@@ -23,7 +23,7 @@ import { createSurroundingsNightLights } from "./world/nightIllumination";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing, type MassingPlan } from "@/world/enrichment/planMassing";
 import { planMassingFacades, type MassingFacadePlan } from "@/world/enrichment/planMassingFacades";
-import { planUrbanInfill, type UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
+import { getHomeUrbanInfillPlan } from "@/world/enrichment/homeInfill";
 import { planFocalLandmarks, THEATRE_ID } from "@/world/enrichment/focalLandmarks";
 import {
   createPlacementContext,
@@ -71,7 +71,6 @@ const STARTUP_PROGRAM_POLL_MS = 10;
 const STARTUP_PROGRAM_TIMEOUT_MS = 10_000;
 let cachedHomeMassingPlan: MassingPlan | null = null;
 let cachedHomeFacadePlan: MassingFacadePlan | null = null;
-let cachedHomeUrbanInfillPlan: UrbanInfillPlan | null = null;
 let cachedHomeSurroundingsContext: PlacementContext | null = null;
 const cachedHomeSurroundingsPlans: Partial<Record<DetailTier, SurroundingsPlan>> = {};
 
@@ -85,18 +84,6 @@ function getHomeFacadePlan(massingPlan: MassingPlan | null): MassingFacadePlan |
   if (!HOME_ENRICHMENT || !massingPlan) return null;
   cachedHomeFacadePlan ??= planMassingFacades(HOME_NEIGHBORHOOD, HOME_ENRICHMENT, massingPlan);
   return cachedHomeFacadePlan;
-}
-
-function getHomeUrbanInfillPlan(
-  massingPlan: MassingPlan | null,
-  facadePlan: MassingFacadePlan | null,
-): UrbanInfillPlan | null {
-  if (!HOME_ENRICHMENT) return null;
-  cachedHomeUrbanInfillPlan ??= planUrbanInfill(HOME_NEIGHBORHOOD, HOME_ENRICHMENT, {
-    massingPlan,
-    facadePlan,
-  });
-  return cachedHomeUrbanInfillPlan;
 }
 
 function getHomeSurroundingsPlan(tier: DetailTier): SurroundingsPlan | null {
@@ -1725,6 +1712,7 @@ export function createDemoScene(
     animationFrame = 0;
     if (disposed || document.hidden) return;
     if (isReducedMotion() && !lifeActive()) {
+      lastFrame = 0;
       if (host.dataset["reducedMotion"] !== "true") {
         life?.configure();
         life?.update(0);
@@ -1733,8 +1721,10 @@ export function createDemoScene(
       }
       return;
     }
-    const delta = lastFrame === 0 ? 0.016 : Math.min(0.1, (now - lastFrame) / 1000);
-    lastFrame = now;
+    // A queued RAF timestamp can predate the end of a synchronous layer change.
+    const frameTime = Math.max(now, lastFrame);
+    const delta = lastFrame === 0 ? 0.016 : Math.min(0.1, (frameTime - lastFrame) / 1000);
+    lastFrame = frameTime;
 
     const atmosphereTransitionWasActive = atmosphere.transitionActive;
     atmosphere.tick(delta);
@@ -1782,9 +1772,8 @@ export function createDemoScene(
     if (flyStepped || atmosphereTransitionWasActive || needsContinuation) {
       render(true);
     }
-    if (needsContinuation) {
-      scheduleFrame();
-    }
+    if (needsContinuation) scheduleFrame();
+    else lastFrame = 0;
   }
 
   function resize() {
@@ -1991,14 +1980,7 @@ export function createDemoScene(
     life?.update(0);
     lastLifeMetricsAt = 0;
     render();
-    if (
-      !isReducedMotion() &&
-      !document.hidden &&
-      !disposed &&
-      (atmosphere.rainVisible || atmosphere.transitionActive || lifeActive())
-    ) {
-      scheduleFrame();
-    }
+    if (atmosphere.rainVisible || atmosphere.transitionActive || lifeActive()) scheduleFrame();
   }
 
   function onKey(event: KeyboardEvent) {
@@ -2234,6 +2216,7 @@ export function createDemoScene(
     life?.configure();
     life?.update(0);
     render();
+    if (lastFrame) lastFrame = performance.now();
   });
 
   bindLifeCommands((command) => {
@@ -2253,10 +2236,7 @@ export function createDemoScene(
         /* Unsupported/denied: dragging remains available. */
       }
     }
-    if (command.kind === "orientation")
-      void life.pov
-        .requestOrientationPermission()
-        .then((orientation) => updateLifeStatus({ orientation }));
+    if (command.kind === "orientation") void life.pov.requestOrientationPermission();
   });
   mountWorld();
   updateLayerVisibility();

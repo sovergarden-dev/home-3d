@@ -4,10 +4,13 @@ export interface OrientationSample {
   gamma: number;
 }
 
+export type OrientationPermission = "granted" | "denied" | "unsupported";
+export type OrientationStatus = OrientationPermission | "off";
+
 export interface OrientationController {
   readonly supported: boolean;
   readonly permissionRequired: boolean;
-  start(): Promise<"granted" | "denied" | "unsupported">;
+  start(): Promise<OrientationPermission>;
   stop(): void;
   dispose(): void;
 }
@@ -21,6 +24,7 @@ type OrientationWindow = Window & {
 export function createOrientationController(
   onSample: (sample: OrientationSample) => void,
   suppliedWindow?: OrientationWindow,
+  onStatus?: (status: OrientationStatus) => void,
 ): OrientationController {
   const win =
     suppliedWindow ?? (typeof window !== "undefined" ? (window as OrientationWindow) : undefined);
@@ -40,29 +44,34 @@ export function createOrientationController(
     epoch += 1;
     active = false;
     win?.removeEventListener(eventType, listener);
+    onStatus?.("off");
   };
   return {
     supported,
     permissionRequired,
     async start() {
-      if (!win || !supported || disposed) return "unsupported";
-      const requestEpoch = epoch;
-      const request = win.DeviceOrientationEvent?.requestPermission;
-      if (request) {
-        let result: "granted" | "denied";
-        try {
-          result = await request();
-        } catch {
-          return "denied";
-        }
-        if (result !== "granted" || disposed || requestEpoch !== epoch) return "denied";
+      if (disposed) return "unsupported";
+      if (!win || !supported) {
+        onStatus?.("unsupported");
+        return "unsupported";
       }
-      if (disposed || requestEpoch !== epoch) return "denied";
-      if (!active) {
+      if (active) return "granted";
+      const requestEpoch = ++epoch;
+      let permission: "granted" | "denied" = "granted";
+      try {
+        if (win.DeviceOrientationEvent?.requestPermission) {
+          permission = await win.DeviceOrientationEvent.requestPermission();
+        }
+      } catch {
+        permission = "denied";
+      }
+      if (requestEpoch !== epoch) return "denied";
+      if (permission === "granted") {
         active = true;
         win.addEventListener(eventType, listener);
       }
-      return "granted";
+      onStatus?.(permission);
+      return permission;
     },
     stop,
     dispose() {

@@ -370,32 +370,96 @@
   }
 }
 
-/* POV controls remain above the existing dock, with 44px touch targets. */
+/* Keep the POV panel above the time dock until both fit side by side. */
 .p9-pov-controls {
   position: absolute;
   z-index: 35;
   left: max(1rem, env(safe-area-inset-left));
-  bottom: calc(7rem + env(safe-area-inset-bottom));
-  max-width: calc(100vw - 7rem);
+  bottom: calc(8.5rem + env(safe-area-inset-bottom));
+  max-width: min(25rem, calc(100vw - 9rem));
 }
-@media (min-width: 768px) {
+.p9-action-icon {
+  display: none;
+}
+@media (min-width: 1200px) {
   .p9-pov-controls {
-    bottom: 1rem;
-    left: auto;
-    right: 6rem;
+    bottom: max(1rem, env(safe-area-inset-bottom));
   }
 }
-@media (max-width: 767px) and (max-height: 480px) {
-  .p9-pov-controls {
-    left: max(1rem, env(safe-area-inset-left));
-    bottom: calc(6.5rem + env(safe-area-inset-bottom));
-    max-width: min(320px, calc(100vw - 22rem));
+@media (max-width: 545px), (max-height: 480px) {
+  .p9-pov-controls .p9-help,
+  .p9-pov-controls button:has(.p9-action-icon) > span {
+    display: none;
   }
-  .p9-pov-controls p {
+  .p9-action-icon {
+    display: block;
+    width: 1.125rem;
+    height: 1.125rem;
+  }
+  .p9-pov-controls button {
+    padding: 0;
+    width: 44px;
+    flex: none;
+  }
+  .p9-orientation-row {
+    flex-wrap: nowrap;
+  }
+}
+@media (max-width: 349px) {
+  .p9-pov-controls .p9-style-label {
     display: none;
   }
 }
+main:is([data-view-mode="walk"], [data-view-mode="ride"]) {
+  @media (max-height: 744px) and (min-width: 768px) {
+    .h6-map-controls .glass {
+      display: grid;
+      grid-template-columns: repeat(2, 44px);
+    }
+  }
+  @media (min-height: 481px) and (max-width: 767px) {
+    .h6-map-controls-anchor {
+      top: min(calc(50% + 2.25rem), calc(100% - 18.25rem));
+    }
+  }
+  @media (max-height: 480px) and (min-width: 540px) {
+    --pov-column: calc(100vw - 22rem);
 
+    .h6-top-info {
+      max-width: var(--pov-column);
+    }
+    .h6-map-controls-anchor {
+      top: calc(max(1rem, env(safe-area-inset-top)) + 4.1rem);
+      translate: none;
+    }
+    .h6-map-controls {
+      flex-direction: row;
+    }
+    .h6-dock-anchor {
+      justify-content: end;
+    }
+    .p9-pov-controls {
+      bottom: max(0.5rem, env(safe-area-inset-bottom));
+      max-width: min(20rem, var(--pov-column));
+    }
+  }
+}
+@media (max-width: 349px), (min-width: 540px) and (max-width: 559px) and (max-height: 480px) {
+  .p9-directions {
+    display: grid;
+    grid-template-columns: repeat(3, 44px);
+    grid-template-rows: repeat(2, 44px);
+  }
+  .p9-directions button:first-child,
+  .p9-directions button:last-child {
+    grid-row: span 2;
+    align-self: center;
+  }
+  .p9-directions button:nth-child(3) {
+    grid-column: 2;
+    grid-row: 2;
+  }
+}
 @media (max-width: 767px) and (max-height: 480px) {
   .h6-top-info [data-testid="build-info"] {
     max-width: 200px;
@@ -409,22 +473,6 @@
     right: max(1rem, env(safe-area-inset-right));
     left: auto;
     max-width: 222px;
-  }
-  .p9-pov-controls .p9-style-label {
-    display: none;
-  }
-  .p9-orientation-row {
-    flex-wrap: nowrap;
-  }
-  .p9-orientation-row > button {
-    max-width: 148px;
-    flex-shrink: 1;
-    white-space: normal;
-    text-align: left;
-  }
-  .p9-orientation-row [role="status"] {
-    flex: 1;
-    min-width: 0;
   }
 }
 

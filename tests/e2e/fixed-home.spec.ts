@@ -281,6 +281,62 @@ test("portrait and short-landscape layouts keep all overlays in bounds and non-o
   }
 });
 
+test("walking and ride controls remain reachable after rotating a phone", async ({ page }) => {
+  await openHome(page);
+  const ready = (await page.locator("#scene-root").getAttribute("data-scene-state")) === "ready";
+  if (process.env["REQUIRE_WEBGL2"] === "1") expect(ready).toBe(true);
+  test.skip(!ready, "WebGL2 unavailable; POV controls NOT_VERIFIED.");
+
+  for (const viewport of [
+    { width: 390, height: 844 },
+    { width: 568, height: 320 },
+    { width: 844, height: 390 },
+    { width: 768, height: 1024 },
+  ]) {
+    await page.setViewportSize(viewport);
+    for (const name of ["Đi bộ", "Ngồi sau xe ôm"]) {
+      await page.getByRole("radio", { name, exact: true }).click();
+      const panel = page.getByRole("region", { name, exact: true });
+      await expect(panel).toBeVisible();
+      const conflicts = await panel.evaluate((element) => {
+        const bounds = element.getBoundingClientRect();
+        const overlaps = [
+          ".h6-map-controls",
+          ".h6-top-info",
+          ".h6-dock",
+          "[data-testid='scene-extras-toggle']",
+        ].filter((selector) => {
+          const other = document.querySelector(selector)!.getBoundingClientRect();
+          return (
+            bounds.left < other.right &&
+            bounds.right > other.left &&
+            bounds.top < other.bottom &&
+            bounds.bottom > other.top
+          );
+        });
+        for (const button of element.querySelectorAll("button")) {
+          const box = button.getBoundingClientRect();
+          if (
+            box.width < 44 ||
+            box.height < 44 ||
+            !button.contains(
+              document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2),
+            )
+          ) {
+            overlaps.push(button.getAttribute("aria-label") ?? button.textContent ?? "button");
+          }
+        }
+        return overlaps;
+      });
+      expect(conflicts, `${name} at ${viewport.width}x${viewport.height}`).toEqual([]);
+    }
+    await page.getByRole("button", { name: "Tạm dừng chuyến" }).click();
+    await page.getByRole("button", { name: "Tiếp tục chuyến" }).click();
+    await page.getByRole("button", { name: "Thoát POV" }).click();
+    await expect(page.locator("main")).toHaveAttribute("data-view-mode", "diorama");
+  }
+});
+
 test("Plan can pan, then home reset returns to the home-centred Diorama", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await openHome(page);

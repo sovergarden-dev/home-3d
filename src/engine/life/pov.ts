@@ -1,18 +1,24 @@
 import { EPSILON, pointInPolygon, polygonsOf, surfaceBounds } from "@/world/geometry";
-import type { Position2, SurfaceGeometry, WorldData } from "@/world/schema";
+import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
+import { offsetPolyline } from "@/engine/world/streetStyling";
+import type { Position2, WorldData } from "@/world/schema";
 import * as THREE from "three";
 import { buildLifeGraph, type LifeEdge } from "./graph";
 import { POV_EYE_HEIGHT } from "./dimensions";
 import {
   buildCollisionBvh,
   resolveMovement,
+  sweepStatic,
+  trafficFraction,
   type CollisionBvh,
+  type CollisionFootprint,
   type CollisionBox,
   type DynamicObstacles,
 } from "./collision";
 import {
   createOrientationController,
-  type OrientationController,
+  type OrientationPermission,
+  type OrientationStatus,
   type OrientationSample,
 } from "./orientation";
 
@@ -25,9 +31,10 @@ export interface PovControllerOptions {
   obstacles?: CollisionBox[];
   dynamicObstacles?: DynamicObstacles;
   eyeHeight?: number;
-  reducedMotion?: boolean;
+  reducedMotion?: boolean | (() => boolean);
   isInputBlocked?: (() => boolean) | undefined;
   onStateChange?: (mode: PovMode) => void;
+  onOrientationChange?: (status: OrientationStatus) => void;
   onInvalidate?: () => void;
 }
 export interface PovDiagnostics {
@@ -49,8 +56,8 @@ export interface PovController {
   look(input: { yaw?: number; pitch?: number; dx?: number; dy?: number }): void;
   pause(value?: boolean): void;
   orientation(sample: OrientationSample): void;
-  requestOrientationPermission(): Promise<"granted" | "denied" | "unsupported">;
-  setObstacles(obstacles: CollisionBox[], footprints?: readonly SurfaceGeometry[]): void;
+  requestOrientationPermission(): Promise<OrientationPermission>;
+  setObstacles(obstacles: CollisionBox[], footprints?: readonly CollisionFootprint[]): void;
   diagnostics(): PovDiagnostics;
   dispose(): void;
 }
@@ -232,6 +239,70 @@ export function buildPovRoute(world: WorldData): RouteSegment[] {
   return result;
 }
 
+// On the fixed one-way approach the traffic simulation queues on the centreline.
+function homeRideLane(route: RouteSegment[]): RouteSegment[] {
+  if (!route.length) return [];
+  const points: Position2[] = [[route[0]!.ax, route[0]!.az]];
+  for (const segment of route) points.push([segment.bx, segment.bz]);
+  const lane = offsetPolyline(points, 2);
+  return route.map((_, index) => {
+    const [ax, az] = lane[index]!;
+    const [bx, bz] = lane[index + 1]!;
+    return { ax, az, bx, bz, length: Math.hypot(bx - ax, bz - az) };
+  });
+}
+
+// Preserve the graph route for replay and recheck only the untravelled part when a layer changes.
+function playableRoute(
+  source: RouteSegment[],
+  index: number,
+  distance: number,
+  bvh: CollisionBvh,
+  radius: number,
+  eyeHeight: number,
+  extent: number,
+) {
+  const route = source.slice(0, index);
+  const hit = { fraction: 1, nx: 0, nz: 0 };
+  const from = { x: 0, z: 0 };
+  for (let i = index; i < source.length; i++) {
+    const segment = source[i]!;
+    const { ax, az, bx, bz, length } = segment;
+    const previous = route[i - 1];
+    if (previous && Math.hypot(previous.bx - ax, previous.bz - az) > 0.001) break;
+    const offset = i === index ? distance : 0;
+    const ux = (bx - ax) / length;
+    const uz = (bz - az) / length;
+    from.x = ax + ux * offset;
+    from.z = az + uz * offset;
+    let available = length - offset;
+    const limit = extent - radius;
+    if (Math.hypot(bx, bz) > limit) {
+      if (i > 0 || Math.hypot(from.x, from.z) >= limit) break;
+      const cross = from.x * uz - from.z * ux;
+      available = Math.sqrt(Math.max(0, limit * limit - cross * cross)) - from.x * ux - from.z * uz;
+    }
+    const fraction = sweepStatic(
+      bvh,
+      from,
+      ux * available,
+      uz * available,
+      radius,
+      hit,
+      0,
+      eyeHeight,
+    );
+    if (fraction < 1 || available < length - offset) {
+      const end = offset + available * fraction;
+      if (end > offset + 1e-6)
+        route.push({ ax, az, bx: ax + ux * end, bz: az + uz * end, length: end });
+      break;
+    }
+    route.push(segment);
+  }
+  return route;
+}
+
 const MAX_WALK_SPAWN_YAW_BIAS_RAD = (16 * Math.PI) / 180;
 const WALK_SPAWN_CLEAR_STEPS = 36;
 const WALK_SPAWN_STEP_M = 0.5;
@@ -309,9 +380,11 @@ export function createPovController(options: PovControllerOptions): PovControlle
   const eyeHeightFor = (targetMode: PovMode | null) =>
     options.eyeHeight ?? (targetMode === "ride" ? POV_EYE_HEIGHT.ride : POV_EYE_HEIGHT.walk);
   const radius = 0.35;
-  const reduced = options.reducedMotion ?? false;
   let bvh: CollisionBvh = buildCollisionBvh(world, options.obstacles ?? []);
-  const route = buildPovRoute(world);
+  const centreline = buildPovRoute(world);
+  const sourceRoute = world === HOME_NEIGHBORHOOD ? homeRideLane(centreline) : centreline;
+  let route = sourceRoute;
+  const hit = { fraction: 1, nx: 0, nz: 0 };
   let mode: PovMode = null,
     paused = false,
     disposed = false,
@@ -332,8 +405,10 @@ export function createPovController(options: PovControllerOptions): PovControlle
   const savedPosition = new THREE.Vector3();
   const savedQuaternion = new THREE.Quaternion();
   const savedTarget = options.orbitTarget?.clone() ?? null;
-  const orient: OrientationController = createOrientationController((sample) =>
-    applyOrientation(sample),
+  const orient = createOrientationController(
+    applyOrientation,
+    undefined,
+    options.onOrientationChange,
   );
   const keys = new Set<string>();
   let dragging = false;
@@ -381,8 +456,64 @@ export function createPovController(options: PovControllerOptions): PovControlle
     if (typeof document !== "undefined" && document.pointerLockElement === canvas)
       document.exitPointerLock?.();
   };
+  const collisionFrom = { x: 0, z: 0, minY: 0, maxY: 0 };
+  const collisionDelta = { x: 0, z: 0 };
+  const collisionResult = { position: { x: 0, z: 0 }, collisions: 0 };
+
+  function finishRide() {
+    rideEnded = true;
+    rideSpeed = 0;
+    orient.stop();
+  }
+
+  function syncObstacles() {
+    if (!mode) return;
+    collisionFrom.x = camera.position.x;
+    collisionFrom.z = camera.position.z;
+    collisionFrom.maxY = eyeHeightFor(mode);
+    collisionFrom.minY = 0;
+    collisionDelta.x = 0;
+    collisionDelta.z = 0;
+    const { position, collisions } = resolveMovement(
+      bvh,
+      collisionFrom,
+      collisionDelta,
+      radius,
+      undefined,
+      collisionResult,
+      hit,
+    );
+    const moved = position.x !== camera.position.x || position.z !== camera.position.z;
+    if (moved) {
+      camera.position.x = position.x;
+      camera.position.z = position.z;
+      collisionCount += collisions;
+      velocityX = 0;
+      velocityZ = 0;
+    }
+    if (mode === "ride" && !rideEnded) {
+      route = playableRoute(
+        sourceRoute,
+        rideIndex,
+        rideDistance,
+        bvh,
+        radius,
+        eyeHeightFor(mode),
+        world === HOME_NEIGHBORHOOD ? 300 : Infinity,
+      );
+      if (moved || rideIndex >= route.length) finishRide();
+    }
+  }
+
   function enter(next: PovMode) {
     if (next === mode) return;
+    if (mode === "ride" && !rideEnded) orient.stop();
+    if (mode !== null) releasePointer();
+    rideEnded = false;
+    rideLabel = null;
+    clearKeys();
+    velocityX = 0;
+    velocityZ = 0;
     if (next === null) {
       if (mode !== null) {
         camera.position.copy(savedPosition);
@@ -391,13 +522,7 @@ export function createPovController(options: PovControllerOptions): PovControlle
       }
       mode = null;
       paused = false;
-      velocityX = 0;
-      velocityZ = 0;
       rideSpeed = 0;
-      clearKeys();
-      rideLabel = null;
-      releasePointer();
-      orient.stop();
       invalidate();
       options.onStateChange?.(null);
       return;
@@ -411,29 +536,29 @@ export function createPovController(options: PovControllerOptions): PovControlle
     mode = next;
     paused = false;
     camera.position.y = eyeHeightFor(next);
-    if (next === "walk" && route[0]) {
-      camera.position.x = route[0].ax;
-      camera.position.z = route[0].az;
-      yaw = computeInitialWalkYaw(world, route[0], bvh, eyeHeightFor(next), radius);
+    const start = next === "walk" ? centreline[0] : sourceRoute[0];
+    if (start) {
+      camera.position.x = start.ax;
+      camera.position.z = start.az;
+      yaw =
+        next === "walk"
+          ? computeInitialWalkYaw(world, start, bvh, eyeHeightFor(next), radius)
+          : Math.atan2(start.ax - start.bx, start.az - start.bz);
       pitch = 0;
-      applyPose();
     }
-    invalidate();
-    options.onStateChange?.(mode);
     if (next === "ride") {
       rideIndex = 0;
       rideDistance = 0;
       rideSpeed = 0;
       rideLookYaw = 0;
       rideLookPitch = 0;
-      rideEnded = route.length === 0;
-      rideLabel = rideEnded ? null : "Connected road route";
-      if (!rideEnded) {
-        camera.position.x = route[0]!.ax;
-        camera.position.z = route[0]!.az;
-      }
-      applyPose();
     }
+    syncObstacles();
+    if (next === "ride" && !rideEnded) rideLabel = "Connected road route";
+    if (next === "walk" && !isBlocked()) canvas.focus?.({ preventScroll: true });
+    applyPose();
+    invalidate();
+    options.onStateChange?.(mode);
   }
   function move(value: { x: number; z: number }) {
     if (!Number.isFinite(value.x) || !Number.isFinite(value.z)) return;
@@ -473,9 +598,6 @@ export function createPovController(options: PovControllerOptions): PovControlle
       invalidate();
     }
   }
-  const collisionFrom = { x: 0, z: 0, minY: 0, maxY: 0 };
-  const collisionDelta = { x: 0, z: 0 };
-  const collisionResult = { position: { x: 0, z: 0 }, collisions: 0 };
   function update(dt: number) {
     if (disposed) return;
     if (!mode) {
@@ -488,62 +610,58 @@ export function createPovController(options: PovControllerOptions): PovControlle
     }
     poseDirty = false;
     const elapsed = clamp(Number.isFinite(dt) ? dt : 0, 0, 0.1);
+    const reduced =
+      typeof options.reducedMotion === "function" ? options.reducedMotion() : options.reducedMotion;
     collisionFrom.minY = camera.position.y - eyeHeightFor(mode);
     collisionFrom.maxY = camera.position.y;
     if (mode === "ride") {
-      if (rideEnded) {
-        rideSpeed = Math.max(0, rideSpeed - 8 * elapsed);
-        return;
-      }
+      if (rideEnded) return;
       const targetSpeed = reduced ? 3 : 4;
       rideSpeed += (targetSpeed - rideSpeed) * Math.min(1, (reduced ? 10 : 5) * elapsed);
       let distance = rideSpeed * elapsed;
+      const traffic =
+        typeof options.dynamicObstacles === "function"
+          ? options.dynamicObstacles()
+          : options.dynamicObstacles;
       while (distance > 0 && rideIndex < route.length) {
         const segment = route[rideIndex]!;
         const remaining = segment.length - rideDistance;
         const step = Math.min(distance, remaining);
-        const nextDistance = rideDistance + step;
-        distance -= step;
-        const t = nextDistance / segment.length;
-        const x = segment.ax + (segment.bx - segment.ax) * t;
-        const z = segment.az + (segment.bz - segment.az) * t;
+        const dx = segment.bx - segment.ax;
+        const dz = segment.bz - segment.az;
         collisionFrom.x = camera.position.x;
         collisionFrom.z = camera.position.z;
-        collisionDelta.x = x - camera.position.x;
-        collisionDelta.z = z - camera.position.z;
-        const resolved = resolveMovement(
-          bvh,
-          collisionFrom,
-          collisionDelta,
-          radius,
-          options.dynamicObstacles,
-          collisionResult,
-        );
-        camera.position.x = resolved.position.x;
-        camera.position.z = resolved.position.z;
-        collisionCount += resolved.collisions;
-        if (Math.hypot(camera.position.x - x, camera.position.z - z) > 0.04) {
-          // Do not consume route distance or teleport ahead while a vehicle/wall blocks the ride.
+        const fraction = traffic?.length
+          ? trafficFraction(
+              collisionFrom,
+              (dx * step) / segment.length,
+              (dz * step) / segment.length,
+              radius,
+              traffic,
+            )
+          : 1;
+        rideDistance += step * fraction;
+        const t = rideDistance / segment.length;
+        camera.position.x = segment.ax + dx * t;
+        camera.position.z = segment.az + dz * t;
+        if (fraction < 1) {
+          collisionCount++;
           rideSpeed = 0;
-          distance = 0;
           break;
         }
-        rideDistance = nextDistance;
-        if (rideDistance >= segment.length - 1e-5) {
+        distance -= step;
+        if (step === remaining) {
           rideIndex++;
           rideDistance = 0;
         }
       }
       if (rideIndex >= route.length) {
-        rideEnded = true;
-        rideSpeed = 0;
-      }
-      if (rideIndex < route.length) {
+        finishRide();
+      } else {
         const segment = route[rideIndex]!;
         yaw = Math.atan2(-(segment.bx - segment.ax), -(segment.bz - segment.az)) + rideLookYaw;
         pitch = clamp(rideLookPitch, -1.35, 1.35);
       }
-      camera.position.y = eyeHeightFor(mode);
       applyPose();
       return;
     }
@@ -572,6 +690,7 @@ export function createPovController(options: PovControllerOptions): PovControlle
       radius,
       options.dynamicObstacles,
       collisionResult,
+      hit,
     );
     camera.position.x = result.position.x;
     camera.position.z = result.position.z;
@@ -587,6 +706,16 @@ export function createPovController(options: PovControllerOptions): PovControlle
   };
   const isBlocked = () =>
     Boolean(canvas.closest?.("[inert]")) || Boolean(options.isInputBlocked?.());
+  const syncKeys = () => {
+    move({
+      x:
+        (keys.has("d") || keys.has("arrowright") ? 1 : 0) -
+        (keys.has("a") || keys.has("arrowleft") ? 1 : 0),
+      z:
+        (keys.has("w") || keys.has("arrowup") ? 1 : 0) -
+        (keys.has("s") || keys.has("arrowdown") ? 1 : 0),
+    });
+  };
   const keyDown = (event: KeyboardEvent) => {
     if (!mode) return;
     if (isBlocked()) {
@@ -599,40 +728,29 @@ export function createPovController(options: PovControllerOptions): PovControlle
       enter(null);
       return;
     }
-    if (isEditable(event.target)) return;
+    if (
+      mode !== "walk" ||
+      event.defaultPrevented ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.metaKey ||
+      isEditable(event.target)
+    )
+      return;
     if (!["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(key))
       return;
     event.preventDefault();
     keys.add(key);
-    move({
-      x:
-        (keys.has("d") || keys.has("arrowright") ? 1 : 0) -
-        (keys.has("a") || keys.has("arrowleft") ? 1 : 0),
-      z:
-        (keys.has("w") || keys.has("arrowup") ? 1 : 0) -
-        (keys.has("s") || keys.has("arrowdown") ? 1 : 0),
-    });
+    syncKeys();
   };
   const keyUp = (event: KeyboardEvent) => {
-    const key = event.key.toLowerCase();
-    keys.delete(key);
-    if (!mode) return;
+    if (!keys.delete(event.key.toLowerCase())) return;
     if (isBlocked()) {
       clearKeys();
       return;
     }
-    if (isEditable(event.target)) return;
-    if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(key)) {
-      event.preventDefault();
-      move({
-        x:
-          (keys.has("d") || keys.has("arrowright") ? 1 : 0) -
-          (keys.has("a") || keys.has("arrowleft") ? 1 : 0),
-        z:
-          (keys.has("w") || keys.has("arrowup") ? 1 : 0) -
-          (keys.has("s") || keys.has("arrowdown") ? 1 : 0),
-      });
-    }
+    // Focus may have moved to a control while a movement key was held.
+    syncKeys();
   };
   const pointerDown = (event: PointerEvent) => {
     if (!mode) return;
@@ -711,9 +829,14 @@ export function createPovController(options: PovControllerOptions): PovControlle
       paused = value;
     },
     orientation: applyOrientation,
-    requestOrientationPermission: orient.start,
+    requestOrientationPermission() {
+      if (mode !== "ride" || rideEnded || disposed) return Promise.resolve("denied");
+      return orient.start();
+    },
     setObstacles(value, footprints) {
       bvh = buildCollisionBvh(world, value, footprints);
+      syncObstacles();
+      if (mode) invalidate();
     },
     diagnostics() {
       snapshot.mode = mode;

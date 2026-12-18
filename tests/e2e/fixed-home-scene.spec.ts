@@ -1450,6 +1450,56 @@ async function observeReducedMotion(page: Page) {
   await page.clock.runFor(observationMs);
 }
 
+test("a ride resumes without catching up on paused time and continues through reduced motion", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const { scene } = await waitForRenderedHome(page);
+  await pauseAnimationClock(page);
+  const ride = await page.evaluateHandle(async () => {
+    const moduleUrl = (path: string) =>
+      performance
+        .getEntriesByType("resource")
+        .find((entry) => new URL(entry.name).pathname === path)?.name ?? path;
+    const { useAppStore }: typeof import("../../src/state/appStore") = await import(
+      moduleUrl("/src/state/appStore.ts")
+    );
+    const { readRealStreetView }: typeof import("../../src/engine/view/externalMapView") =
+      await import(moduleUrl("/src/engine/view/externalMapView.ts"));
+    useAppStore.setState({ viewMode: "ride", lifeEnabled: false, timeSpeed: 4, ridePaused: false });
+    const start = readRealStreetView()!.target;
+    return {
+      pause: useAppStore.getState().setRidePaused,
+      travel() {
+        const current = readRealStreetView()!.target;
+        return Math.hypot(current.x - start.x, current.z - start.z);
+      },
+    };
+  });
+  try {
+    await page.clock.runFor(320);
+    const stop = await ride.evaluate((trip) => trip.travel());
+    expect(stop).toBeGreaterThan(0);
+    await ride.evaluate((trip) => trip.pause(true));
+    await page.clock.runFor(500);
+    expect(await ride.evaluate((trip) => trip.travel())).toBe(stop);
+    await ride.evaluate((trip) => trip.pause(false));
+    await page.clock.runFor(128);
+    const resumed = await ride.evaluate((trip) => trip.travel());
+    expect(resumed).toBeGreaterThan(stop);
+    expect.soft(resumed - stop).toBeLessThanOrEqual(4 * 4 * 0.128 + 1e-6);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(scene).toHaveAttribute("data-reduced-motion", "true");
+    const clock = await scene.getAttribute("data-life-clock");
+    await page.clock.runFor(320);
+    expect(await ride.evaluate((trip) => trip.travel())).toBeGreaterThan(resumed);
+    expect(await scene.getAttribute("data-life-clock")).toBe(clock);
+  } finally {
+    await ride.dispose();
+    await page.clock.resume();
+  }
+});
+
 test("cold start under prefers-reduced-motion keeps street presence stationary", async ({
   page,
 }) => {

@@ -1,6 +1,12 @@
 import { isDeeplyImmutableWorld } from "@/engine/world/streetStyling";
-import { polygonsOf, signedRingArea } from "@/world/geometry";
-import type { LinearRing, WorldData, SurfaceGeometry } from "@/world/schema";
+import {
+  pointInPolygonXZ,
+  polygonsOf,
+  renderedBuildingElementTopElevation,
+  signedRingArea,
+  surfaceBounds,
+} from "@/world/geometry";
+import type { PolygonGeometry, WorldData, SurfaceGeometry } from "@/world/schema";
 
 export interface CollisionBox {
   minX: number;
@@ -14,17 +20,27 @@ export interface CollisionPoint {
   x: number;
   z: number;
 }
-export type DynamicObstacles = readonly CollisionBox[] | (() => readonly CollisionBox[]);
-interface Segment {
-  ax: number;
-  az: number;
-  bx: number;
-  bz: number;
+export type CollisionFootprint =
+  SurfaceGeometry | { footprint: SurfaceGeometry; minY: number; maxY: number };
+export interface TrafficObstacle extends CollisionBox {
+  vehicle?: { cos: number; sin: number; halfLength: number; halfWidth: number };
+}
+export type DynamicObstacles = readonly TrafficObstacle[] | (() => readonly TrafficObstacle[]);
+interface Edge {
+  x: number;
+  z: number;
+  tx: number;
+  tz: number;
+  length: number;
+}
+interface Solid {
+  polygon: PolygonGeometry;
   box: CollisionBox;
+  edges: Edge[];
 }
 interface Node {
   box: CollisionBox;
-  items?: Segment[];
+  items?: Solid[];
   left?: Node;
   right?: Node;
 }
@@ -34,7 +50,7 @@ export interface CollisionBvh {
   segmentCount: number;
 }
 
-function makeNode(items: Segment[]): Node {
+function makeNode(items: Solid[]): Node {
   const first = items[0];
   if (!first) throw new Error("Cannot build an empty collision node");
   let minX = first.box.minX;
@@ -64,7 +80,7 @@ const frozenCollisionBvhCache = new WeakMap<WorldData, CollisionBvh>();
 export function buildCollisionBvh(
   world: WorldData,
   obstacles: CollisionBox[] = [],
-  footprints: readonly SurfaceGeometry[] = [],
+  footprints: readonly CollisionFootprint[] = [],
 ): CollisionBvh {
   const cacheable =
     obstacles.length === 0 && footprints.length === 0 && isDeeplyImmutableWorld(world);
@@ -72,241 +88,401 @@ export function buildCollisionBvh(
     const cached = frozenCollisionBvhCache.get(world);
     if (cached) return cached;
   }
-  const segments: Segment[] = [];
-  let ptMinX = Infinity;
-  let ptMaxX = -Infinity;
-  let ptMinZ = Infinity;
-  let ptMaxZ = -Infinity;
-  let hasAnyPoint = false;
-
-  const chunks = world.manifest.chunks;
-  let chunkMinX = Infinity;
-  let chunkMinZ = Infinity;
-  let chunkMaxX = -Infinity;
-  let chunkMaxZ = -Infinity;
-  let hasValidChunk = false;
-  for (let i = 0; i < chunks.length; i++) {
-    const cb = chunks[i]!.bounds;
-    const c0 = cb[0]!;
-    const c1 = cb[1]!;
-    const c2 = cb[2]!;
-    const c3 = cb[3]!;
-    if (Number.isFinite(c0) && Number.isFinite(c1) && Number.isFinite(c2) && Number.isFinite(c3)) {
-      hasValidChunk = true;
-      if (c0 < chunkMinX) chunkMinX = c0;
-      if (c1 < chunkMinZ) chunkMinZ = c1;
-      if (c2 > chunkMaxX) chunkMaxX = c2;
-      if (c3 > chunkMaxZ) chunkMaxZ = c3;
-    }
+  const solids: Solid[] = [];
+  let segmentCount = 0;
+  const bounds = { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity };
+  function include(minX: number, minZ: number, maxX: number, maxZ: number) {
+    if (
+      !Number.isFinite(minX) ||
+      !Number.isFinite(minZ) ||
+      !Number.isFinite(maxX) ||
+      !Number.isFinite(maxZ)
+    )
+      return;
+    bounds.minX = Math.min(bounds.minX, minX);
+    bounds.minZ = Math.min(bounds.minZ, minZ);
+    bounds.maxX = Math.max(bounds.maxX, maxX);
+    bounds.maxZ = Math.max(bounds.maxZ, maxZ);
   }
-
-  const addRing = (ring: LinearRing, hole: boolean, trackPoints: boolean) => {
-    // At exact contact the left normal must point into open space, including courtyards.
-    const flip = signedRingArea(ring) > 0 !== hole;
-    const len = ring.length;
-    for (let i = 0; i < len; i++) {
-      const start = ring[i]!;
-      if (trackPoints) {
-        const px = start[0]!;
-        const pz = start[1]!;
-        if (Number.isFinite(px) && Number.isFinite(pz)) {
-          hasAnyPoint = true;
-          if (px < ptMinX) ptMinX = px;
-          if (px > ptMaxX) ptMaxX = px;
-          if (pz < ptMinZ) ptMinZ = pz;
-          if (pz > ptMaxZ) ptMaxZ = pz;
+  for (const chunk of world.manifest.chunks) include(...chunk.bounds);
+  const hasChunks = Number.isFinite(bounds.minX);
+  function add(geometry: SurfaceGeometry, minY: number, maxY: number, source = false) {
+    for (const polygon of polygonsOf(geometry)) {
+      const edges: Edge[] = [];
+      for (let r = 0; r < polygon.coordinates.length; r++) {
+        const ring = polygon.coordinates[r]!;
+        // Point the left normal into open space, including courtyards.
+        const flip = signedRingArea(ring) > 0 !== r > 0;
+        for (let i = 0; i < ring.length; i++) {
+          const a = ring[i]!;
+          const b = ring[(i + 1) % ring.length]!;
+          const start = flip ? b : a;
+          const end = flip ? a : b;
+          const dx = end[0] - start[0];
+          const dz = end[1] - start[1];
+          const length = Math.hypot(dx, dz);
+          if (!length || !Number.isFinite(length)) continue;
+          edges.push({ x: start[0], z: start[1], tx: dx / length, tz: dz / length, length });
         }
       }
-      const end = ring[i + 1 === len ? 0 : i + 1]!;
-      const ax = flip ? end[0]! : start[0]!;
-      const az = flip ? end[1]! : start[1]!;
-      const bx = flip ? start[0]! : end[0]!;
-      const bz = flip ? start[1]! : end[1]!;
-      if (
-        !Number.isFinite(ax) ||
-        !Number.isFinite(az) ||
-        !Number.isFinite(bx) ||
-        !Number.isFinite(bz) ||
-        (ax === bx && az === bz)
-      ) {
-        continue;
-      }
-      segments.push({
-        ax,
-        az,
-        bx,
-        bz,
-        box: {
-          minX: ax < bx ? ax : bx,
-          maxX: ax > bx ? ax : bx,
-          minZ: az < bz ? az : bz,
-          maxZ: az > bz ? az : bz,
-        },
-      });
-    }
-  };
-  const add = (geometry: SurfaceGeometry) => {
-    const polys = polygonsOf(geometry);
-    for (let p = 0; p < polys.length; p++) {
-      const coords = polys[p]!.coordinates;
-      for (let r = 0; r < coords.length; r++) {
-        addRing(coords[r]!, r > 0, !hasValidChunk);
-      }
-    }
-  };
-  const buildings = world.buildings;
-  for (let i = 0; i < buildings.length; i++) {
-    const b = buildings[i]!;
-    if (b.hidden) continue;
-    add(b.geometry);
-    if (b.parts) {
-      for (let j = 0; j < b.parts.length; j++) add(b.parts[j]!.geometry);
+      if (!edges.length) continue;
+      const box = { ...surfaceBounds(polygon), minY, maxY };
+      if (source && !hasChunks) include(box.minX, box.minZ, box.maxX, box.maxZ);
+      solids.push({ polygon, box, edges });
+      segmentCount += edges.length;
     }
   }
-  for (const footprint of footprints) add(footprint);
-  for (let i = 0; i < obstacles.length; i++) {
-    const o = obstacles[i]!;
-    addRing(
-      [
-        [o.minX, o.minZ],
-        [o.maxX, o.minZ],
-        [o.maxX, o.maxZ],
-        [o.minX, o.maxZ],
-      ],
-      false,
-      false,
+  for (const building of world.buildings) {
+    if (building.hidden) continue;
+    const base = building.baseElevation ?? 0;
+    const span = renderedBuildingElementTopElevation(
+      building,
+      base,
+      3,
+      building.roofColor,
+      world.manifest.isSynthetic,
     );
-    if (!hasValidChunk) {
-      hasAnyPoint = true;
-      if (o.minX < ptMinX) ptMinX = o.minX;
-      if (o.maxX > ptMaxX) ptMaxX = o.maxX;
-      if (o.minZ < ptMinZ) ptMinZ = o.minZ;
-      if (o.maxZ > ptMaxZ) ptMaxZ = o.maxZ;
+    if (!building.parts?.length || !span.heightKnown)
+      add(building.geometry, span.baseY, span.topY, true);
+    for (const part of building.parts ?? []) {
+      const { baseY, topY } = renderedBuildingElementTopElevation(
+        part,
+        base,
+        3,
+        building.roofColor,
+        world.manifest.isSynthetic,
+      );
+      add(part.geometry, baseY, topY, true);
     }
   }
-  const bounds: CollisionBox = hasValidChunk
-    ? { minX: chunkMinX, minZ: chunkMinZ, maxX: chunkMaxX, maxZ: chunkMaxZ }
-    : hasAnyPoint
-      ? { minX: ptMinX, maxX: ptMaxX, minZ: ptMinZ, maxZ: ptMaxZ }
-      : { minX: -50, maxX: 50, minZ: -50, maxZ: 50 };
-
+  for (const solid of footprints) {
+    if ("footprint" in solid) add(solid.footprint, solid.minY, solid.maxY);
+    else add(solid, -Infinity, Infinity);
+  }
+  for (const box of obstacles) {
+    const { minX, maxX, minZ, maxZ } = box;
+    add(
+      {
+        type: "Polygon",
+        coordinates: [
+          [
+            [minX, minZ],
+            [maxX, minZ],
+            [maxX, maxZ],
+            [minX, maxZ],
+          ],
+        ],
+      },
+      box.minY ?? -Infinity,
+      box.maxY ?? Infinity,
+    );
+  }
   const bvh: CollisionBvh = {
-    root: segments.length ? makeNode(segments) : null,
-    bounds,
-    segmentCount: segments.length,
+    root: solids.length ? makeNode(solids) : null,
+    bounds: Number.isFinite(bounds.minX) ? bounds : { minX: -50, maxX: 50, minZ: -50, maxZ: 50 },
+    segmentCount,
   };
   if (cacheable) frozenCollisionBvhCache.set(world, bvh);
   return bvh;
 }
-function near(a: number, b: number, c: number) {
-  return Math.max(a, Math.min(b, c));
+type Observer = CollisionPoint & Pick<CollisionBox, "minY" | "maxY">;
+
+function overlapsHeight(box: CollisionBox, minY: number, maxY: number) {
+  return (box.minY ?? -Infinity) < maxY && (box.maxY ?? Infinity) > minY;
 }
+
+function clamp(value: number, min: number, max: number) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function outside(box: CollisionBox, x: number, z: number, radius: number) {
+  return (
+    x + radius < box.minX || x - radius > box.maxX || z + radius < box.minZ || z - radius > box.maxZ
+  );
+}
+
+function projection(edge: Edge, x: number, z: number) {
+  return clamp((x - edge.x) * edge.tx + (z - edge.z) * edge.tz, 0, edge.length);
+}
+
+function occupied(
+  node: Node | null,
+  x: number,
+  z: number,
+  r: number,
+  minY: number,
+  maxY: number,
+): boolean {
+  if (!node || outside(node.box, x, z, r)) return false;
+  if (!node.items) {
+    return occupied(node.left!, x, z, r, minY, maxY) || occupied(node.right!, x, z, r, minY, maxY);
+  }
+  for (const solid of node.items) {
+    if (outside(solid.box, x, z, r) || !overlapsHeight(solid.box, minY, maxY)) continue;
+    if (pointInPolygonXZ(x, z, solid.polygon)) return true;
+    for (const edge of solid.edges) {
+      const along = projection(edge, x, z);
+      const dx = x - edge.x - along * edge.tx;
+      const dz = z - edge.z - along * edge.tz;
+      if (dx * dx + dz * dz < r * r - 1e-9) return true;
+    }
+  }
+  return false;
+}
+
+// A visibility change can enclose the observer well beyond the nearest wall's contact radius.
+function relocate(
+  bvh: CollisionBvh,
+  position: CollisionPoint,
+  r: number,
+  minY: number,
+  maxY: number,
+) {
+  const { x, z } = position;
+  const { bounds } = bvh;
+  let best = Infinity;
+  function search(node: Node) {
+    if (outside(node.box, x, z, best + r)) return;
+    if (!node.items) {
+      search(node.left!);
+      search(node.right!);
+      return;
+    }
+    for (const solid of node.items) {
+      if (!overlapsHeight(solid.box, minY, maxY)) continue;
+      for (const edge of solid.edges) {
+        const along = projection(edge, x, z);
+        const px = edge.x + edge.tx * along - edge.tz * (r + 1e-4);
+        const pz = edge.z + edge.tz * along + edge.tx * (r + 1e-4);
+        const distance = Math.hypot(px - x, pz - z);
+        if (
+          distance >= best ||
+          px < bounds.minX + r ||
+          px > bounds.maxX - r ||
+          pz < bounds.minZ + r ||
+          pz > bounds.maxZ - r ||
+          occupied(bvh.root, px, pz, r, minY, maxY)
+        )
+          continue;
+        best = distance;
+        position.x = px;
+        position.z = pz;
+      }
+    }
+  }
+  if (bvh.root) search(bvh.root);
+}
+
+interface Contact {
+  fraction: number;
+  nx: number;
+  nz: number;
+}
+
+function sweepEdge(
+  edge: Edge,
+  x: number,
+  z: number,
+  dx: number,
+  dz: number,
+  radius: number,
+  hit: Contact,
+) {
+  const ox = x - edge.x;
+  const oz = z - edge.z;
+  const nx = -edge.tz;
+  const nz = edge.tx;
+  const speed = dx * nx + dz * nz;
+  if (speed < -1e-10) {
+    const t = (radius - ox * nx - oz * nz) / speed;
+    const along = (ox + dx * t) * edge.tx + (oz + dz * t) * edge.tz;
+    if (t >= -1e-8 && t < hit.fraction && along >= 0 && along <= edge.length) {
+      hit.fraction = Math.max(0, t);
+      hit.nx = nx;
+      hit.nz = nz;
+    }
+  }
+  // The circular cap at the other endpoint belongs to the next edge of this closed ring.
+  const dot = ox * dx + oz * dz;
+  if (dot >= 0) return;
+  const speedSq = dx * dx + dz * dz;
+  const cross = ox * dz - oz * dx;
+  const discriminant = speedSq * radius * radius - cross * cross;
+  if (discriminant <= 0) return;
+  const t = (-dot - Math.sqrt(discriminant)) / speedSq;
+  if (t >= -1e-8 && t < hit.fraction) {
+    hit.fraction = Math.max(0, t);
+    hit.nx = (ox + dx * t) / radius;
+    hit.nz = (oz + dz * t) / radius;
+  }
+}
+
+function sweepNode(
+  node: Node,
+  x: number,
+  z: number,
+  dx: number,
+  dz: number,
+  radius: number,
+  minY: number,
+  maxY: number,
+  hit: Contact,
+) {
+  const { box } = node;
+  if (
+    Math.max(x, x + dx) + radius < box.minX ||
+    Math.min(x, x + dx) - radius > box.maxX ||
+    Math.max(z, z + dz) + radius < box.minZ ||
+    Math.min(z, z + dz) - radius > box.maxZ
+  )
+    return;
+  if (!node.items) {
+    sweepNode(node.left!, x, z, dx, dz, radius, minY, maxY, hit);
+    sweepNode(node.right!, x, z, dx, dz, radius, minY, maxY, hit);
+    return;
+  }
+  for (const solid of node.items) {
+    if (!overlapsHeight(solid.box, minY, maxY)) continue;
+    for (const edge of solid.edges) sweepEdge(edge, x, z, dx, dz, radius, hit);
+  }
+}
+
+export function sweepStatic(
+  bvh: CollisionBvh,
+  from: CollisionPoint,
+  dx: number,
+  dz: number,
+  radius: number,
+  hit: Contact,
+  minY: number,
+  maxY: number,
+) {
+  const { x, z } = from;
+  const { bounds } = bvh;
+  hit.fraction = 1;
+  const tx =
+    dx > 0 ? (bounds.maxX - radius - x) / dx : dx < 0 ? (bounds.minX + radius - x) / dx : Infinity;
+  const tz =
+    dz > 0 ? (bounds.maxZ - radius - z) / dz : dz < 0 ? (bounds.minZ + radius - z) / dz : Infinity;
+  if (Math.min(tx, tz) < 1) {
+    hit.fraction = Math.max(0, Math.min(tx, tz));
+    hit.nx = tx <= tz ? -Math.sign(dx) : 0;
+    hit.nz = tx <= tz ? 0 : -Math.sign(dz);
+  }
+  if (bvh.root) sweepNode(bvh.root, x, z, dx, dz, radius, minY, maxY, hit);
+  return hit.fraction;
+}
+
+export function trafficFraction(
+  from: Observer,
+  dx: number,
+  dz: number,
+  radius: number,
+  obstacles: readonly TrafficObstacle[],
+) {
+  let limit = 1;
+  for (const box of obstacles) {
+    if (!overlapsHeight(box, from.minY ?? -Infinity, from.maxY ?? Infinity)) continue;
+    let left = box.minX - radius - from.x;
+    let right = box.maxX + radius - from.x;
+    let near = box.minZ - radius - from.z;
+    let far = box.maxZ + radius - from.z;
+    if (
+      Math.max(0, dx) <= left ||
+      Math.min(0, dx) >= right ||
+      Math.max(0, dz) <= near ||
+      Math.min(0, dz) >= far
+    )
+      continue;
+    let vx = dx;
+    let vz = dz;
+    if (box.vehicle) {
+      const { cos, sin, halfLength, halfWidth } = box.vehicle;
+      const x = (box.minX + box.maxX) / 2 - from.x;
+      const z = (box.minZ + box.maxZ) / 2 - from.z;
+      const along = x * cos + z * sin;
+      const across = z * cos - x * sin;
+      left = along - halfLength - radius;
+      right = along + halfLength + radius;
+      near = across - halfWidth - radius;
+      far = across + halfWidth + radius;
+      vx = dx * cos + dz * sin;
+      vz = dz * cos - dx * sin;
+    }
+    if ((!vx && (left >= 0 || right <= 0)) || (!vz && (near >= 0 || far <= 0))) continue;
+    const enterX = vx ? (vx > 0 ? left : right) / vx : -Infinity;
+    const exitX = vx ? (vx > 0 ? right : left) / vx : Infinity;
+    const enterZ = vz ? (vz > 0 ? near : far) / vz : -Infinity;
+    const exitZ = vz ? (vz > 0 ? far : near) / vz : Infinity;
+    const enter = Math.max(0, enterX, enterZ);
+    if (enter < Math.min(limit, exitX, exitZ)) limit = enter;
+  }
+  return limit;
+}
+
 export interface MovementResult {
   position: CollisionPoint;
   collisions: number;
 }
-function visit(node: Node | null, result: MovementResult, radius: number) {
-  const x = result.position.x,
-    z = result.position.z;
-  if (
-    !node ||
-    x + radius < node.box.minX ||
-    x - radius > node.box.maxX ||
-    z + radius < node.box.minZ ||
-    z - radius > node.box.maxZ
-  )
-    return;
-  if (!node.items) {
-    visit(node.left ?? null, result, radius);
-    visit(node.right ?? null, result, radius);
-    return;
-  }
-  for (const segment of node.items) {
-    const dx = segment.bx - segment.ax,
-      dz = segment.bz - segment.az;
-    const t = near(
-      0,
-      1,
-      ((result.position.x - segment.ax) * dx + (result.position.z - segment.az) * dz) /
-        (dx * dx + dz * dz || 1),
-    );
-    const ox = result.position.x - segment.ax - t * dx,
-      oz = result.position.z - segment.az - t * dz;
-    const distance = Math.hypot(ox, oz);
-    if (distance >= radius) continue;
-    if (distance < 1e-7) {
-      const length = Math.hypot(dx, dz) || 1;
-      result.position.x -= (dz / length) * (radius + 1e-4);
-      result.position.z += (dx / length) * (radius + 1e-4);
-    } else {
-      const factor = (radius - distance + 1e-4) / distance;
-      result.position.x += ox * factor;
-      result.position.z += oz * factor;
-    }
-    result.collisions++;
-  }
-}
+
 export function resolveMovement(
   bvh: CollisionBvh,
-  from: CollisionPoint & Pick<CollisionBox, "minY" | "maxY">,
+  from: Observer,
   delta: CollisionPoint,
   radius = 0.35,
   dynamicObstacles?: DynamicObstacles,
   out: MovementResult = { position: { x: 0, z: 0 }, collisions: 0 },
+  hit: Contact = { fraction: 1, nx: 0, nz: 0 },
 ): MovementResult {
   radius = Number.isFinite(radius) ? Math.max(0.05, radius) : 0.35;
-  out.position.x = Number.isFinite(from.x) ? from.x : 0;
-  out.position.z = Number.isFinite(from.z) ? from.z : 0;
+  const minY = from.minY ?? -Infinity;
+  const maxY = from.maxY ?? Infinity;
+  const { bounds } = bvh;
+  const pos = out.position;
+  pos.x = clamp(Number.isFinite(from.x) ? from.x : 0, bounds.minX + radius, bounds.maxX - radius);
+  pos.z = clamp(Number.isFinite(from.z) ? from.z : 0, bounds.minZ + radius, bounds.maxZ - radius);
   out.collisions = 0;
-  const dx = Number.isFinite(delta.x) ? delta.x : 0,
-    dz = Number.isFinite(delta.z) ? delta.z : 0;
+  if (occupied(bvh.root, pos.x, pos.z, radius, minY, maxY)) {
+    relocate(bvh, pos, radius, minY, maxY);
+    out.collisions++;
+  }
+  const dx = Number.isFinite(delta.x) ? delta.x : 0;
+  const dz = Number.isFinite(delta.z) ? delta.z : 0;
   const length = Math.hypot(dx, dz);
-  // Public API rejects enormous/nonfinite travel rather than unbounded substep work.
-  const scale = length > 100 ? 100 / length : 1;
-  const steps = Math.max(1, Math.ceil((length * scale) / Math.max(radius * 0.5, 0.05)));
-  const sx = (dx * scale) / steps,
-    sz = (dz * scale) / steps;
+  const travel = Math.min(length, 100);
   const moving = typeof dynamicObstacles === "function" ? dynamicObstacles() : dynamicObstacles;
-  const observerMinY = from.minY ?? -Infinity;
-  const observerMaxY = from.maxY ?? Infinity;
+  const steps = moving?.length ? Math.max(1, Math.ceil(travel / (radius * 0.5))) : 1;
+  const scale = length > 0 ? travel / length / steps : 0;
   for (let step = 0; step < steps; step++) {
-    out.position.x += sx;
-    out.position.z += sz;
-    for (let pass = 0; pass < 3; pass++) {
-      visit(bvh.root, out, radius);
-      if (moving)
-        for (const obstacle of moving) {
-          if (
-            (obstacle.maxY ?? Infinity) <= observerMinY ||
-            (obstacle.minY ?? -Infinity) >= observerMaxY
-          ) {
-            continue;
-          }
-          const minX = obstacle.minX - radius,
-            maxX = obstacle.maxX + radius,
-            minZ = obstacle.minZ - radius,
-            maxZ = obstacle.maxZ + radius;
-          const x = out.position.x,
-            z = out.position.z;
-          if (x <= minX || x >= maxX || z <= minZ || z >= maxZ) continue;
-          const left = x - minX,
-            right = maxX - x,
-            top = z - minZ,
-            bottom = maxZ - z;
-          if (left <= right && left <= top && left <= bottom) out.position.x = minX - 1e-4;
-          else if (right <= top && right <= bottom) out.position.x = maxX + 1e-4;
-          else if (top <= bottom) out.position.z = minZ - 1e-4;
-          else out.position.z = maxZ + 1e-4;
-          out.collisions++;
-        }
-      out.position.x = Math.max(
-        bvh.bounds.minX + radius,
-        Math.min(bvh.bounds.maxX - radius, out.position.x),
-      );
-      out.position.z = Math.max(
-        bvh.bounds.minZ + radius,
-        Math.min(bvh.bounds.maxZ - radius, out.position.z),
-      );
+    let sx = dx * scale;
+    let sz = dz * scale;
+    for (let pass = 0; pass < 3 && (sx || sz); pass++) {
+      const fraction = sweepStatic(bvh, pos, sx, sz, radius, hit, minY, maxY);
+      // Leave a sub-micron gap so a tangent slide cannot hit the same wall's rounded endpoint.
+      const advance = fraction < 1 ? Math.max(0, fraction - 1e-7 / Math.hypot(sx, sz)) : 1;
+      pos.x += sx * advance;
+      pos.z += sz * advance;
+      if (fraction === 1) break;
+      out.collisions++;
+      const inward = sx * hit.nx + sz * hit.nz;
+      sx = (sx - hit.nx * inward) * (1 - fraction);
+      sz = (sz - hit.nz * inward) * (1 - fraction);
+    }
+    if (!moving) continue;
+    for (const box of moving) {
+      if (!overlapsHeight(box, minY, maxY)) continue;
+      const left = box.minX - radius - pos.x;
+      const right = box.maxX + radius - pos.x;
+      const top = box.minZ - radius - pos.z;
+      const bottom = box.maxZ + radius - pos.z;
+      if (left >= 0 || right <= 0 || top >= 0 || bottom <= 0) continue;
+      const shortest = Math.min(-left, right, -top, bottom);
+      const pushX = shortest === -left ? left : shortest === right ? right : 0;
+      const pushZ = pushX ? 0 : shortest === -top ? top : bottom;
+      const safe = sweepStatic(bvh, pos, pushX, pushZ, radius, hit, minY, maxY);
+      pos.x += pushX * safe;
+      pos.z += pushZ * safe;
+      out.collisions++;
     }
   }
   return out;

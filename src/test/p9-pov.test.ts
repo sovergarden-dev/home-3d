@@ -51,6 +51,33 @@ describe("P9 POV collision", () => {
     expect(r.position.x).toBeLessThan(-1);
     expect(r.position.z).toBeGreaterThan(0);
   });
+  it("slides past a wall endpoint without catching on the tangent corner", () => {
+    const empty = { ...world, buildings: [], manifest: { ...world.manifest, chunks: [] } };
+    const bvh = buildCollisionBvh(empty, [{ minX: -2, maxX: 1, minZ: 5, maxZ: 7 }]);
+    const slide = resolveMovement(bvh, { x: -1, z: 3.65 }, { x: 2.45, z: 1.8 });
+    expect(slide.position.x).toBeCloseTo(1.45, 6);
+    expect(slide.position.z).toBeCloseTo(4.65, 6);
+    expect(slide.collisions).toBe(1);
+  });
+
+  it("recovers inside a solid, respects vertical clearance and resists being pushed through a wall", () => {
+    const bvh = buildCollisionBvh(world);
+    const origin = { x: 0, z: 0 };
+    const recovered = resolveMovement(bvh, origin, origin);
+    expect(
+      Math.max(Math.abs(recovered.position.x), Math.abs(recovered.position.z)),
+    ).toBeGreaterThanOrEqual(1.35);
+    const elevated = buildCollisionBvh({ ...world, buildings: [] }, [
+      { minX: -1, maxX: 1, minZ: -1, maxZ: 1, minY: 2, maxY: 3 },
+    ]);
+    const under = resolveMovement(elevated, { x: -2, z: 0, minY: 0, maxY: 2 }, { x: 4, z: 0 });
+    expect(under.position.x).toBeCloseTo(2);
+    const againstWall = resolveMovement(bvh, { x: -1.5, z: 0 }, origin, 0.35, [
+      { minX: -6, maxX: -0.4, minZ: -3, maxZ: 3 },
+    ]);
+    expect(againstWall.position.x).toBeLessThanOrEqual(-1.35);
+  });
+
   it("clamps empty-world movement to finite package bounds", () => {
     const empty = { ...world, buildings: [] } as WorldData;
     const b = buildCollisionBvh(empty);

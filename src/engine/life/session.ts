@@ -1,3 +1,5 @@
+import type { OrientationStatus } from "./orientation";
+
 /** Client-only commands: never persist world, files, sensor samples or positions in SSR state. */
 export type LifeCommand =
   | { kind: "move"; forward: number; right: number }
@@ -10,7 +12,7 @@ export interface LifeStatus {
   graphReady: boolean;
   reason: string | null;
   rideEnded: boolean;
-  orientation: string;
+  orientation: OrientationStatus;
   audio: "synthetic" | "local" | "error";
 }
 const initial: LifeStatus = {

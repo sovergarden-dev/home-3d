@@ -1,4 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
+import { LogOut, Mouse, Pause, Play, Smartphone } from "lucide-react";
 import { useAppStore } from "@/state/appStore";
 import { useT } from "@/i18n";
 import {
@@ -15,6 +16,9 @@ export function PovOverlay({ isSynthetic }: { isSynthetic: boolean }) {
   const active = state.viewMode === "walk" || state.viewMode === "ride";
   useEffect(() => () => sendLifeCommand({ kind: "move", forward: 0, right: 0 }), []);
   if (!active) return null;
+  const arrived = state.viewMode === "ride" && status.rideEnded;
+  const rideAction = state.ridePaused ? t.life.resume : t.life.pause;
+  const RideIcon = state.ridePaused ? Play : Pause;
 
   const moveButton = (label: string, forward: number, right: number, text: string) => (
     <button
@@ -48,53 +52,73 @@ export function PovOverlay({ isSynthetic }: { isSynthetic: boolean }) {
     >
       <div className="flex flex-wrap gap-1 items-center">
         <span className="p9-style-label text-xs font-medium">{t.life.label}</span>
-        {state.viewMode === "ride" && (
+        {state.viewMode === "ride" && !arrived && (
           <button
             type="button"
             className="chip"
+            aria-label={rideAction}
+            title={rideAction}
             onClick={() => state.setRidePaused(!state.ridePaused)}
             aria-pressed={state.ridePaused}
           >
-            {state.ridePaused ? t.life.resume : t.life.pause}
+            <RideIcon className="p9-action-icon" aria-hidden />
+            <span>{rideAction}</span>
           </button>
         )}
-        <button type="button" className="chip" onClick={() => state.setViewMode("diorama")}>
-          {t.life.exit}
+        {state.viewMode === "walk" && (
+          <button
+            type="button"
+            className="ctl px-2 text-xs"
+            aria-label={t.life.lock}
+            title={t.life.lock}
+            onClick={() => sendLifeCommand({ kind: "pointerLock" })}
+          >
+            <Mouse className="p9-action-icon" aria-hidden />
+            <span>{t.life.lock}</span>
+          </button>
+        )}
+        <button
+          type="button"
+          className="chip"
+          aria-label={t.life.exit}
+          title={t.life.exit}
+          onClick={() => state.setViewMode("diorama")}
+        >
+          <LogOut className="p9-action-icon" aria-hidden />
+          <span>{t.life.exit}</span>
         </button>
       </div>
-      <p className="text-xs max-w-72">
-        {state.viewMode === "walk" ? t.life.walkHelp : t.life.rideHelp}
-      </p>
+      {arrived ? (
+        <p role="status" className="text-xs max-w-72">
+          {t.life.ended}
+        </p>
+      ) : (
+        <p className="p9-help text-xs max-w-72">
+          {state.viewMode === "walk" ? t.life.walkHelp : t.life.rideHelp}
+        </p>
+      )}
       {state.viewMode === "walk" ? (
-        <div className="flex gap-1">
+        <div className="p9-directions flex gap-1">
           {moveButton(t.life.left, 0, -1, "←")}
           {moveButton(t.life.forward, 1, 0, "↑")}
           {moveButton(t.life.back, -1, 0, "↓")}
           {moveButton(t.life.right, 0, 1, "→")}
-          <button
-            type="button"
-            className="ctl px-2 text-xs"
-            onClick={() => sendLifeCommand({ kind: "pointerLock" })}
-          >
-            {t.life.lock}
-          </button>
         </div>
-      ) : (
+      ) : arrived ? null : (
         <>
           <p className="text-xs max-w-72">
-            {status.rideEnded
-              ? t.life.ended
-              : isSynthetic
-                ? t.life.syntheticDestination
-                : t.life.route}
+            {isSynthetic ? t.life.syntheticDestination : t.life.route}
           </p>
           <div className="p9-orientation-row flex flex-wrap items-center gap-2">
             <button
               type="button"
               className="ctl px-2 text-xs"
+              aria-label={t.life.tilt}
+              title={t.life.tilt}
               onClick={() => sendLifeCommand({ kind: "orientation" })}
             >
-              {t.life.tilt}
+              <Smartphone className="p9-action-icon" aria-hidden />
+              <span>{t.life.tilt}</span>
             </button>
             <span role="status" className="block text-xs">
               {status.orientation === "granted"

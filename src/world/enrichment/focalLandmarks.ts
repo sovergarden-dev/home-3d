@@ -1,6 +1,8 @@
 import { surfaceBounds } from "@/world/geometry";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
-import type { PolygonGeometry, WorldData } from "@/world/schema";
+import type { PolygonGeometry, Position2, RoadSegment, WorldData } from "@/world/schema";
+import { computeInfillFrame, type PlannedInfillBuilding } from "./planUrbanInfill";
+import { getHomeUrbanInfillPlan } from "./homeInfill";
 import type { MassingPlan } from "./planMassing";
 import { planBoulevard } from "./boulevard";
 
@@ -32,6 +34,53 @@ function wing(x: number, z: number, width: number, depth: number, height: number
     ],
   };
   return { x, z, width, depth, height, footprint };
+}
+
+// Pin the existing v1 illustration to its carriageway, independently of slot acceptance and order.
+function theatrePortal(road: RoadSegment) {
+  const start = road.polylineENU[8]!;
+  const end = road.polylineENU[9]!;
+  const heading = Math.atan2(end[1] - start[1], end[0] - start[0]);
+  const along = 58.935;
+  const width = 5.41;
+  const depth = 14.09;
+  const inset = road.carriagewayWidth! / 2 + 2.05 + depth / 2;
+  const round = (value: number) => Math.round(value * 1000) / 1000;
+  const center: Position2 = [
+    round(start[0] + along * Math.cos(heading) - inset * Math.sin(heading)),
+    round(start[1] + along * Math.sin(heading) + inset * Math.cos(heading)),
+  ];
+  const angle = round(heading);
+  const frame = computeInfillFrame(center, angle, width, depth, 1);
+  const trimDepth = 0.57;
+  const clearance = computeInfillFrame(
+    [center[0] + (frame.ox * trimDepth) / 2, center[1] + (frame.oz * trimDepth) / 2],
+    angle,
+    width,
+    depth + trimDepth,
+    1,
+  );
+  return {
+    roadId: road.localId,
+    center,
+    width,
+    depth,
+    height: 6.4,
+    trimDepth,
+    geometry: frame.shellPoly,
+    footprint: clearance.shellPoly,
+    facadeFrontCenter: frame.frontCenter,
+    matches(item: PlannedInfillBuilding) {
+      return (
+        item.roadId === road.localId &&
+        item.center[0] === center[0] &&
+        item.center[1] === center[1] &&
+        item.width === width &&
+        item.depth === depth &&
+        item.angle === angle
+      );
+    },
+  };
 }
 
 // Illustrative dimensions in the gap between pinned open footprints, never survey data.
@@ -98,6 +147,7 @@ export function planFocalLandmarks(world: WorldData, massing?: MassingPlan | nul
     vaultRise,
     tower,
     boulevard,
+    portal: theatrePortal(world.roads.find((road) => road.localId === boulevard[0]!.sideRoadId)!),
     northeast,
     kiosk,
     yard,
@@ -106,3 +156,24 @@ export function planFocalLandmarks(world: WorldData, massing?: MassingPlan | nul
 }
 
 export type FocalLandmarks = NonNullable<ReturnType<typeof planFocalLandmarks>>;
+
+export function estimatedStreetSolids(world: WorldData, massing?: MassingPlan | null) {
+  const plan = planFocalLandmarks(world, massing);
+  if (!plan || !massing) return [];
+  const { hall, lobby, service, portal, vaultRise, boulevard, tower } = plan;
+  const solids = [
+    { footprint: hall.footprint, minY: 0, maxY: hall.height + vaultRise + 0.65 },
+    { footprint: lobby.footprint, minY: 0, maxY: lobby.height + 0.22 },
+    { footprint: service.footprint, minY: 0, maxY: service.height + 0.22 },
+    { footprint: portal.footprint, minY: 0, maxY: portal.height },
+    { footprint: tower.corner.geometry, minY: tower.start, maxY: tower.roofTop },
+  ];
+  for (const island of boulevard) {
+    for (const footprint of island.obstacles) solids.push({ footprint, minY: 0, maxY: 3 });
+  }
+  for (const item of getHomeUrbanInfillPlan(massing)?.items ?? []) {
+    if (!portal.matches(item))
+      solids.push({ footprint: item.geometry, minY: 0, maxY: item.heightMetres });
+  }
+  return solids;
+}
