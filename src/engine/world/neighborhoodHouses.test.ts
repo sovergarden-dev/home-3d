@@ -116,16 +116,18 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     expect(planFocalLandmarks(structuredClone(HOME_NEIGHBORHOOD), massingPlan)).toBeNull();
   });
 
-  it("connects the bank to the row without occupying the alley or changing source picks", () => {
-    const { factory, dispose } = sharedMaterials();
-    const { massingPlan, facadePlan, infillPlan } = canonicalPlans();
+  function bankRearProbe(bank: Building): [number, number] {
+    const back = footprintWalls(bank.geometry).find((wall) => wall.nz < -0.9)!;
+    return [back.midX, back.midZ - 2];
+  }
+
+  it("connects the bank to the row while keeping the alley and rounded corner clear", () => {
+    const { massingPlan, infillPlan } = canonicalPlans();
     const plan = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
     const bank = HOME_NEIGHBORHOOD.buildings.find((b) => b.localId === "building-focal-corner-nw")!;
     const row = HOME_NEIGHBORHOOD.buildings.find((b) => b.localId === plan.row.sourceBuildingId)!;
     const [sharedStart, sharedEnd] = polygonsOf(row.geometry)[0]!.coordinates[0]!;
-    const [bankBack] = footprintWalls(bank.geometry).filter((wall) => wall.nz < -0.9);
-    const probeX = bankBack!.midX;
-    const probeZ = bankBack!.midZ - 2;
+    const [probeX, probeZ] = bankRearProbe(bank);
     const safe = createWorldSafePose(HOME_NEIGHBORHOOD, massingPlan);
     expect(safe(probeX, probeZ, 0, "pedestrian")).toBe(false);
     expect(safe(probeX, probeZ - 6, 0, "pedestrian")).toBe(true);
@@ -153,46 +155,12 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     }
     const wing = plan.bankWing.footprint;
     expect(ringEdges(wing.coordinates[0]!)).toContainEqual([sharedEnd, sharedStart]);
-    for (const item of [...HOME_NEIGHBORHOOD.buildings, ...infillPlan.items]) {
-      expect(surfaceAreaIntersects(item.geometry, wing), item.localId).toBe(false);
-    }
+    const overlaps = [...HOME_NEIGHBORHOOD.buildings, ...infillPlan.items].filter((item) =>
+      surfaceAreaIntersects(item.geometry, wing),
+    );
+    expect(overlaps.map((item) => item.localId)).toEqual([]);
     for (const part of [plan.portal, plan.hall, plan.lobby, plan.service]) {
       expect(surfaceAreaIntersects(part.footprint, wing)).toBe(false);
-    }
-    const bundle = buildWorldMeshes(
-      HOME_NEIGHBORHOOD,
-      factory,
-      "vi",
-      massingPlan,
-      facadePlan,
-      infillPlan,
-      "baked",
-    );
-    try {
-      const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 80);
-      const roof = (x: number, z: number) => {
-        camera.position.set(x, 36, z);
-        camera.lookAt(x, 0, z);
-        camera.updateMatrixWorld(true);
-        bundle.group.updateMatrixWorld(true);
-        return pickFeature(new THREE.Raycaster(), new THREE.Vector2(), camera, bundle.group);
-      };
-      const annex = { featureId: bank.localId, estimatedOrigin: "estimated_procedural" };
-      expect(roof(probeX, probeZ)).toMatchObject(annex);
-      expect(roof(...surfaceCentroid(row.geometry))).toMatchObject({
-        featureId: row.localId,
-        estimatedLevels: 2,
-        estimatedWallHeight: 6.6,
-      });
-      bundle.setConfidenceVisible(true);
-      expect(roof(probeX, probeZ)?.featureId).not.toBe(bank.localId);
-      expect(roof(...surfaceCentroid(row.geometry))?.estimatedOrigin).toBeUndefined();
-      expect(roof(...surfaceCentroid(bank.geometry))?.confidence).toBe("known");
-      bundle.setConfidenceVisible(false);
-      expect(roof(probeX, probeZ)).toMatchObject(annex);
-    } finally {
-      bundle.dispose();
-      dispose();
     }
   });
 
@@ -532,7 +500,7 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     }
   });
 
-  it("restores the two northeast source buildings only during confidence inspection", () => {
+  it("switches between the illustrated and source buildings on both northern corners", () => {
     const { factory, dispose } = sharedMaterials();
     const { massingPlan, facadePlan, infillPlan } = canonicalPlans();
     const bundle = buildWorldMeshes(
@@ -545,18 +513,29 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       "baked",
     );
     const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 80);
-    const pickRoof = (id: string, partIndex?: number) => {
-      const source = HOME_NEIGHBORHOOD.buildings.find((b) => b.localId === id)!;
-      const geometry =
-        partIndex === undefined ? source.geometry : source.parts![partIndex]!.geometry;
-      const [x, z] = surfaceCentroid(geometry);
-      camera.position.set(x, 25, z);
+    const pickAt = (x: number, z: number) => {
+      camera.position.set(x, 36, z);
       camera.lookAt(x, 0, z);
       camera.updateMatrixWorld(true);
       bundle.group.updateMatrixWorld(true);
       return pickFeature(new THREE.Raycaster(), new THREE.Vector2(), camera, bundle.group);
     };
+    const pickRoof = (id: string, partIndex?: number) => {
+      const source = HOME_NEIGHBORHOOD.buildings.find((b) => b.localId === id)!;
+      const geometry =
+        partIndex === undefined ? source.geometry : source.parts![partIndex]!.geometry;
+      return pickAt(...surfaceCentroid(geometry));
+    };
     try {
+      const bank = HOME_NEIGHBORHOOD.buildings.find(
+        (b) => b.localId === "building-focal-corner-nw",
+      )!;
+      const annex = { featureId: bank.localId, estimatedOrigin: "estimated_procedural" };
+      const rear = bankRearProbe(bank);
+      const rowId = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!.row.sourceBuildingId;
+      const shops = { featureId: rowId, estimatedLevels: 2, estimatedWallHeight: 6.6 };
+      expect(pickAt(...rear)).toMatchObject(annex);
+      expect(pickRoof(rowId)).toMatchObject(shops);
       const trees = bundle.layers.trees.getObjectByName("focal-streetscape:street-trees")!;
       bundle.setLayerVisible("buildings", false);
       expect(trees.visible).toBe(false);
@@ -603,8 +582,18 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       });
       bundle.setConfidenceVisible(true);
       expect(pickRoof(corner, 0)?.featureId).toBe("building-focal-corner-ne-yard");
+      expect(pickAt(...rear)?.featureId).not.toBe(bank.localId);
+      const sourceRow = pickRoof(rowId);
+      expect(sourceRow?.featureId).toBe(rowId);
+      expect(sourceRow?.estimatedOrigin).toBeUndefined();
+      expect(pickRoof(bank.localId)).toMatchObject({
+        featureId: bank.localId,
+        confidence: "known",
+      });
       bundle.setConfidenceVisible(false);
       expect(pickRoof(corner, 0)?.featureId).not.toBe("building-focal-corner-ne-yard");
+      expect(pickAt(...rear)).toMatchObject(annex);
+      expect(pickRoof(rowId)).toMatchObject(shops);
       expect(pickRoof("building-focal-home")?.parentFeatureId).toBe("building-focal-home");
     } finally {
       bundle.dispose();
