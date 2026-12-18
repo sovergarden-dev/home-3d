@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing } from "@/world/enrichment/planMassing";
-import { segmentsIntersect, surfaceBounds, surfaceCentroid } from "@/world/geometry";
+import { segmentsIntersect, surfaceBounds } from "@/world/geometry";
 import { buildWorldMeshes } from "./buildWorldMeshes";
 
 function paintFootprint(bounds: THREE.Box3, matrix: THREE.Matrix4) {
@@ -142,12 +142,32 @@ describe("surveyed street openings", () => {
         expect(gap).toBeLessThan(0.05);
       }
       if (illustrated) {
+        const roads = HOME_NEIGHBORHOOD.roads;
+        const crossing = (way: number) =>
+          roads.find((road) => road.localId.includes(`-way-${way}-`))!.polylineENU;
+        const path = crossing(723180040);
+        const crossingNodes = [
+          ...path,
+          ...crossing(716738900),
+          crossing(706575585)[1]!,
+          crossing(720034787).at(-2)!,
+        ];
+        for (const [x, z] of crossingNodes) {
+          const point = new THREE.Vector2(x, z);
+          const distance = Math.min(
+            ...stripeFootprints.map(({ center }) => center.distanceTo(point)),
+          );
+          expect(distance).toBeLessThan(0.8);
+        }
         const bank = HOME_NEIGHBORHOOD.buildings.find(
           (b) => b.localId === "building-focal-corner-nw",
         )!;
-        const [cx, cz] = surfaceCentroid(bank.geometry);
         const eastWall = surfaceBounds(bank.geometry).maxX;
-        const north = stripeFootprints.filter(({ center }) => center.x > cx && center.y < cz);
+        const start = new THREE.Vector2(...path[0]!);
+        const direction = new THREE.Vector2(...path[2]!).sub(start).normalize();
+        const north = stripeFootprints.filter(
+          ({ center }) => Math.abs(direction.cross(center.clone().sub(start))) < 0.01,
+        );
         expect(north).toHaveLength(21);
         const nearest = Math.min(...north.map(({ center }) => center.x - eastWall));
         expect(nearest).toBeGreaterThan(0.6);
@@ -156,9 +176,17 @@ describe("surveyed street openings", () => {
         for (const { center, halfX } of north) {
           const left = center.clone().sub(halfX).toArray();
           const right = center.clone().add(halfX).toArray();
-          for (const { localId, polylineENU } of HOME_NEIGHBORHOOD.roads) {
+          for (const { localId, polylineENU, roadClass } of roads) {
+            if (roadClass !== "primary") continue;
             for (let i = 1; i < polylineENU.length; i++) {
-              if (segmentsIntersect(left, right, polylineENU[i - 1]!, polylineENU[i]!)) {
+              const node = new THREE.Vector2(...polylineENU[i]!);
+              const atJunction =
+                node.distanceTo(center) < 0.001 ||
+                (i === 1 && new THREE.Vector2(...polylineENU[0]!).distanceTo(center) < 0.001);
+              if (
+                atJunction ||
+                segmentsIntersect(left, right, polylineENU[i - 1]!, polylineENU[i]!)
+              ) {
                 crossed.add(localId);
               }
             }
@@ -169,6 +197,7 @@ describe("surveyed street openings", () => {
             "road-osm-300m-primary-way-326848001-b1ab121f47",
             "road-osm-300m-primary-way-1539068826-4fcded68d1",
             "road-osm-300m-primary-way-466671836-ff4216d06e",
+            "road-osm-300m-primary-way-1486203687-e187516186",
           ]),
         );
       }

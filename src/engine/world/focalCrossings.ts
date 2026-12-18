@@ -1,5 +1,80 @@
 import * as THREE from "three";
 import type { StreetTrimQuad } from "./streetStyling";
+import type { RoadSegment } from "@/world/schema";
+import { junctionCrossings } from "@/world/enrichment/boulevard";
+import type { DetailBox } from "./focalDetails";
+
+function addZebraCrosswalk(
+  list: DetailBox[],
+  centerX: number,
+  centerZ: number,
+  roadDirX: number,
+  roadDirZ: number,
+  crossingWidth: number,
+  stripeCount = 6,
+) {
+  const len = Math.hypot(roadDirX, roadDirZ) || 1;
+  const ux = roadDirX / len;
+  const uz = roadDirZ / len;
+  // Perpendicular across carriageway
+  const px = -uz;
+  const pz = ux;
+  const yaw = -Math.atan2(pz, px);
+  const step = crossingWidth / stripeCount;
+  const stripeW = step * 0.52;
+  const stripeLen = 2.6;
+  const startOffset = -((stripeCount - 1) * step) * 0.5;
+  for (let i = 0; i < stripeCount; i += 1) {
+    const off = startOffset + i * step;
+    list.push({
+      x: centerX + px * off,
+      y: 0.048,
+      z: centerZ + pz * off,
+      sx: stripeW,
+      sy: 0.012,
+      sz: stripeLen,
+      yaw,
+      color: "#ede8dc",
+    });
+  }
+}
+
+export function layJunctionPaint(details: DetailBox[], roads: readonly RoadSegment[]) {
+  const { north, south, approaches } = junctionCrossings(roads);
+  const a = north[0]!;
+  const middle = north[1]!;
+  const b = north[2]!;
+  const westSpan = Math.hypot(middle[0] - a[0], middle[1] - a[1]);
+  const eastSpan = Math.hypot(b[0] - middle[0], b[1] - middle[1]);
+  const spans = [westSpan, (westSpan + eastSpan) / 2, eastSpan];
+  for (const [i, [x, z]] of north.entries()) {
+    addZebraCrosswalk(details, x, z, b[1] - a[1], a[0] - b[0], spans[i]!, 7);
+  }
+  // The southern median carries a footpath between two separate carriageways.
+  for (const [x, z] of south) {
+    addZebraCrosswalk(
+      details,
+      x,
+      z,
+      south[1]![1] - south[0]![1],
+      south[0]![0] - south[1]![0],
+      10.2,
+      7,
+    );
+  }
+  for (const [start, end] of approaches) {
+    addZebraCrosswalk(details, end[0], end[1], end[0] - start[0], end[1] - start[1], 7.6);
+  }
+}
+
+export function laySourcePaint(details: DetailBox[]) {
+  addZebraCrosswalk(details, 2.8, 18.7, 0.9998, -0.015, 7.6);
+  addZebraCrosswalk(details, -35.6, 19.3, -0.9998, 0.018, 7.6);
+  addZebraCrosswalk(details, -7.8, 1.5, -0.178, -0.984, 10.2, 7);
+  addZebraCrosswalk(details, -19.8, 2.4, -0.189, -0.982, 10.2, 7);
+  addZebraCrosswalk(details, -6.2, 28.4, 0.181, 0.983, 10.2, 7);
+  addZebraCrosswalk(details, -25.2, 29.8, 0.15, 0.989, 10.2, 7);
+}
 
 const markingGap = 0.35;
 

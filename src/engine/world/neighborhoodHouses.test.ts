@@ -116,6 +116,86 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     expect(planFocalLandmarks(structuredClone(HOME_NEIGHBORHOOD), massingPlan)).toBeNull();
   });
 
+  it("connects the bank to the row without occupying the alley or changing source picks", () => {
+    const { factory, dispose } = sharedMaterials();
+    const { massingPlan, facadePlan, infillPlan } = canonicalPlans();
+    const plan = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
+    const bank = HOME_NEIGHBORHOOD.buildings.find((b) => b.localId === "building-focal-corner-nw")!;
+    const row = HOME_NEIGHBORHOOD.buildings.find((b) => b.localId === plan.row.sourceBuildingId)!;
+    const [sharedStart, sharedEnd] = polygonsOf(row.geometry)[0]!.coordinates[0]!;
+    const [bankBack] = footprintWalls(bank.geometry).filter((wall) => wall.nz < -0.9);
+    const probeX = bankBack!.midX;
+    const probeZ = bankBack!.midZ - 2;
+    const safe = createWorldSafePose(HOME_NEIGHBORHOOD, massingPlan);
+    expect(safe(probeX, probeZ, 0, "pedestrian")).toBe(false);
+    expect(safe(probeX, probeZ - 6, 0, "pedestrian")).toBe(true);
+    const east = footprintWalls(bank.geometry).find((wall) => wall.nx > 0.9)!;
+    const cornerX = east.bx - (east.ex + east.nx) * 0.42;
+    const cornerZ = east.bz - (east.ez + east.nz) * 0.42;
+    for (let i = 0; i <= 40; i++) {
+      const angle = Math.atan2(east.nz, east.nx) + (i * Math.PI) / 80;
+      const stand = (radius: number) =>
+        safe(
+          cornerX + radius * Math.cos(angle),
+          cornerZ + radius * Math.sin(angle),
+          0,
+          "pedestrian",
+        );
+      expect(stand(0.58)).toBe(false);
+      expect(stand(1.24)).toBe(true);
+      const plinth = plan.bankCorner.footprint;
+      const point = (r: number): [number, number] => [
+        cornerX + r * Math.cos(angle),
+        cornerZ + r * Math.sin(angle),
+      ];
+      expect(pointInPolygon(point(0.61), plinth)).toBe(true);
+      expect(pointInPolygon(point(0.63), plinth)).toBe(false);
+    }
+    const wing = plan.bankWing.footprint;
+    expect(ringEdges(wing.coordinates[0]!)).toContainEqual([sharedEnd, sharedStart]);
+    for (const item of [...HOME_NEIGHBORHOOD.buildings, ...infillPlan.items]) {
+      expect(surfaceAreaIntersects(item.geometry, wing), item.localId).toBe(false);
+    }
+    for (const part of [plan.portal, plan.hall, plan.lobby, plan.service]) {
+      expect(surfaceAreaIntersects(part.footprint, wing)).toBe(false);
+    }
+    const bundle = buildWorldMeshes(
+      HOME_NEIGHBORHOOD,
+      factory,
+      "vi",
+      massingPlan,
+      facadePlan,
+      infillPlan,
+      "baked",
+    );
+    try {
+      const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 80);
+      const roof = (x: number, z: number) => {
+        camera.position.set(x, 36, z);
+        camera.lookAt(x, 0, z);
+        camera.updateMatrixWorld(true);
+        bundle.group.updateMatrixWorld(true);
+        return pickFeature(new THREE.Raycaster(), new THREE.Vector2(), camera, bundle.group);
+      };
+      const annex = { featureId: bank.localId, estimatedOrigin: "estimated_procedural" };
+      expect(roof(probeX, probeZ)).toMatchObject(annex);
+      expect(roof(...surfaceCentroid(row.geometry))).toMatchObject({
+        featureId: row.localId,
+        estimatedLevels: 2,
+        estimatedWallHeight: 6.6,
+      });
+      bundle.setConfidenceVisible(true);
+      expect(roof(probeX, probeZ)?.featureId).not.toBe(bank.localId);
+      expect(roof(...surfaceCentroid(row.geometry))?.estimatedOrigin).toBeUndefined();
+      expect(roof(...surfaceCentroid(bank.geometry))?.confidence).toBe("known");
+      bundle.setConfidenceVisible(false);
+      expect(roof(probeX, probeZ)).toMatchObject(annex);
+    } finally {
+      bundle.dispose();
+      dispose();
+    }
+  });
+
   it("keeps the same pickable theatre entrance without the supporting infill slot", () => {
     const { massingPlan, infillPlan } = canonicalPlans();
     const plan = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
@@ -174,6 +254,8 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
         plan.hall.footprint,
         plan.lobby.footprint,
         plan.service.footprint,
+        plan.bankWing.footprint,
+        plan.bankCorner.footprint,
       ];
       for (const shape of solids) {
         const [x, z] = surfaceCentroid(shape);

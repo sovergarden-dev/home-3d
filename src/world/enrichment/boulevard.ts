@@ -1,6 +1,8 @@
 import type { PolygonGeometry, Position2, RoadSegment } from "@/world/schema";
+import type { SurroundingsPlan } from "./planSurroundings";
 
 export const CENTRAL_CARRIAGEWAY = "road-osm-300m-primary-way-1539068826-4fcded68d1";
+const SOUTH_CROSSING = "road-osm-300m-primary-way-716738900-26a3e409fd";
 const SINGLE_LANE_ROADS = [
   "road-osm-300m-primary-way-326848001-b1ab121f47",
   "road-osm-300m-primary-way-466671836-ff4216d06e",
@@ -21,6 +23,48 @@ interface IslandFrame {
   ez: number;
   nx: number;
   nz: number;
+}
+
+export function junctionCrossings(roads: readonly RoadSegment[]) {
+  const path = (id: string) => roads.find((road) => road.localId === id)!.polylineENU;
+  const west = path("road-osm-300m-primary-way-706575585-0162a47d57");
+  const east = path("road-osm-300m-primary-way-720034787-5f2878ec44");
+  return {
+    north: path("road-osm-300m-primary-way-723180040-4af1651a39"),
+    south: path(SOUTH_CROSSING),
+    approaches: [
+      [west[0]!, west[1]!],
+      [east.at(-1)!, east.at(-2)!],
+    ] as const,
+  };
+}
+
+export function clearCrossingLandings(
+  roads: readonly RoadSegment[],
+  plan: SurroundingsPlan,
+): SurroundingsPlan {
+  const { south } = junctionCrossings(roads);
+  const east = south[0]!;
+  const west = south[1]!;
+  const length = Math.hypot(west[0] - east[0], west[1] - east[1]);
+  const ux = (west[0] - east[0]) / length;
+  const uz = (west[1] - east[1]) / length;
+  function place<T extends SurroundingsPlan["trees"][number] | SurroundingsPlan["props"][number]>(
+    item: T,
+  ): T {
+    if (item.origin !== "estimated_procedural") return item;
+    const [x, z] = item.position;
+    const along = (x - east[0]) * ux + (z - east[1]) * uz;
+    const side = (x - east[0]) * uz - (z - east[1]) * ux;
+    if (Math.abs(side) > 2.3) return item;
+    const edge = along < 0 ? -along : along - length;
+    if (edge < 6 || edge > 8) return item;
+    // The east pavement narrows behind the landing. Keep its tree clear of the shop wall.
+    const inset = along < 0 ? 0.35 : 0;
+    const position: Position2 = [x + 4 * uz + inset * ux, z - 4 * ux + inset * uz];
+    return { ...item, position };
+  }
+  return { ...plan, trees: plan.trees.map(place), props: plan.props.map(place) };
 }
 
 // The two OSM platforms face opposite carriageways. Their positions along the pinned road are approximate.

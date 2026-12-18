@@ -1,5 +1,13 @@
 # Quyết định — Codex hiện hành, các pha trước giữ làm lịch sử
 
+## Mặt phố và các lối sang đường tại ngã tư (18/12/2026)
+
+- **A, E1 và G.** Đường bao ngân hàng trong bản OSM đã ghim và khối góc trong gói chủ nhà chồng lên nhau một phần. OSM cho thấy ngân hàng và dãy phố giáp nhau ở cạnh phía sau. Cảnh giữ mặt tiền của chủ nhà và nối phần sau bằng một cánh nhà minh họa thấp hơn một tầng. Các đỉnh ghép lấy từ cạnh chung trước khi thu mặt bằng dãy phố và từ tường sau ngân hàng. Hẻm phía rạp vẫn thông. Khi xem độ tin cậy, cánh nhà và vùng cản của nó cùng ẩn. [Ngân hàng](https://www.openstreetmap.org/way/1491399184) · [Dãy phố](https://www.openstreetmap.org/way/1587327901)
+- **G.** OSM ghi tên chung cư trên một đường bao dài, thiếu số tầng và ranh từng căn. Bản minh họa dùng một tầng ở trên dãy cửa hàng, cùng chiều cao nhịp với tầng trệt ước lượng. Mười hai nhịp cửa, ban công và mái chia theo chiều dài mặt phố. Khi chọn dãy nhà, thông tin hiển thị ghi rõ phần ước lượng.
+- **B.** Vạch qua đường bám các nút OSM có trong gói. Ba dải phía bắc theo khoảng cách giữa ba tim đường. Phía nam chừa đảo giữa hai phần vạch. Cảnh chừa hai đầu vỉa hè cho người đi bộ bằng cách dịch cây và xe đỗ minh họa dọc lề. [Lối bắc](https://www.openstreetmap.org/way/723180040) · [Lối nam](https://www.openstreetmap.org/way/716738900) · [Nút tây](https://www.openstreetmap.org/node/6732208425) · [Nút đông](https://www.openstreetmap.org/node/6732208426)
+- **C, D và H.** Nhà tâm điểm đang xây dùng khối đại diện của chủ nhà với cửa đóng. Biển Sang Sáng và đèn treo minh họa dãy liền kề. Vị trí biển, cách phân chia các cửa hàng và ranh phía sau sân rào cần chủ nhà xác nhận. Hai khối ngân hàng phía đông vẫn phân biệt theo mặt tiếp cận từ đường.
+- **E2 và F.** Ban công, lam che nắng, lan can và cửa hàng bám tường, sàn và mái đang hiển thị. Số tầng thực của các khối góc, hình dạng mái nhìn từ hẻm và công năng hiện tại của rạp chờ khảo sát tại chỗ. Gói giữ `REAL_WORLD_NOT_VERIFIED`. [Phiếu đối chiếu A–H](T5_SURVEY.md)
+
 ## Va chạm và hành trình quanh rạp Đại Quang (18/12/2026)
 
 - Cổng dùng kích thước và vị trí dọc đường của ô nhà nền minh họa v1 đã có trong cảnh. Cảnh tái sử dụng thân nhà khi trùng khớp và tự dựng phần đỡ trong khối rạp khi thiếu ô này. Biển, vòm và cầu nối dùng chung mốc với mặt cửa. Phần trước cửa chừa lối dưới mái đón, cửa kính là giới hạn của mô hình ngoại thất.

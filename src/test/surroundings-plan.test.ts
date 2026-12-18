@@ -5,6 +5,7 @@ import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import { createSurroundingsMeshes } from "@/engine/world/surroundingsMeshes";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
+import { clearCrossingLandings } from "@/world/enrichment/boulevard";
 import {
   createPlacementContext,
   planSurroundings,
@@ -52,6 +53,34 @@ function shuffled<T>(items: readonly T[], seed: number): T[] {
 }
 
 describe("planSurroundings determinism", () => {
+  it("keeps the southern crossing landings clear of trees and parked bikes on all tiers", () => {
+    const world = HOME_NEIGHBORHOOD;
+    const context = createPlacementContext(world);
+    const crossing = world.roads.find((road) => road.localId.includes("-way-716738900-"))!;
+    const start = new THREE.Vector2(...crossing.polylineENU[0]!);
+    const span = new THREE.Vector2(...crossing.polylineENU[1]!).sub(start);
+    const length = span.length();
+    span.normalize();
+    for (const tier of tiers) {
+      const base = planSurroundings(world, layer, tier, context);
+      const result = clearCrossingLandings(world.roads, base);
+      expect(sha(base)).toBe(GOLDEN[tier].sha256);
+      const items = [...result.trees, ...result.props];
+      expect(items).toHaveLength(base.trees.length + base.props.length);
+      for (const item of items) {
+        const offset = new THREE.Vector2(...item.position).sub(start);
+        const along = offset.dot(span);
+        if (along < -8 || along > length + 8) continue;
+        expect(Math.abs(offset.cross(span))).toBeGreaterThan(1.3);
+        if (item.origin === "estimated_procedural") {
+          expect(
+            rejectReason(context, item.position, layer.generator.homeExclusionRadius),
+          ).toBeNull();
+        }
+      }
+    }
+  });
+
   it("is stable across runs, input order and tiers, and matches the recorded goldens", () => {
     expect(layer).not.toBeNull();
     const reordered: WorldData = {

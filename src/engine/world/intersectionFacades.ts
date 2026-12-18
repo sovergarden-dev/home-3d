@@ -1,7 +1,7 @@
 import type { Building } from "@/world/schema";
-import type { FocalLandmarks } from "@/world/enrichment/focalLandmarks";
+import { cornerArc, type FocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import { surfaceCentroid } from "@/world/geometry";
-import { footprintWalls, type WallSegment } from "./houseGeometry";
+import { footprintWalls } from "./houseGeometry";
 import {
   addShopDisplay,
   addWindowBox,
@@ -11,6 +11,7 @@ import {
   type FaceFrame,
 } from "./focalDetails";
 import type { LandmarkSign } from "./landmarkSigns";
+import { addWesternFrontages } from "./westernFrontages";
 
 function fascia(
   details: DetailBox[],
@@ -38,23 +39,16 @@ function fascia(
 
 function wrapCorner(
   details: DetailBox[],
-  east: WallSegment,
-  side: -1 | 1,
+  arc: ReturnType<typeof cornerArc> | FocalLandmarks["bankCorner"],
   height: number,
   fasciaColor: string,
   glass: string,
   floorHeight: number,
 ) {
-  // Follow the local street axes, including the slight skew of the two footprints.
-  const inset = 1.15;
-  const along = side * (east.length / 2 - inset);
-  const cx = east.midX - east.nz * along - east.nx * inset;
-  const cz = east.midZ + east.nx * along - east.nz * inset;
-  const step = Math.PI / 16;
-  const radius = 2.12;
+  const { cx, cz, side, radius, heading, step, panels } = arc;
   const panelWidth = 2 * radius * Math.tan(step / 2);
-  for (let i = 0; i < 8; i++) {
-    const angle = Math.atan2(east.nz, east.nx) + side * (i + 0.5) * step;
+  for (let i = 0; i < panels; i++) {
+    const angle = heading + side * (i + 0.5) * step;
     const nx = Math.cos(angle);
     const nz = Math.sin(angle);
     const section: FaceFrame = {
@@ -67,6 +61,35 @@ function wrapCorner(
       yaw: Math.atan2(nx, nz),
       length: panelWidth,
     };
+    if ("plinth" in arc) {
+      const base = arc.plinth;
+      const panel = { ...section, midX: base.cx, midZ: base.cz };
+      const width = 2 * base.radius * Math.tan(step / 2);
+      pushFaceBox(
+        details,
+        panel,
+        0,
+        1.32,
+        base.radius - 0.2,
+        base.radius - 0.03,
+        width,
+        2.64,
+        "#234655",
+      );
+      pushFaceBox(details, panel, 0, 0.25, base.radius - 0.12, base.radius, width, 0.48, "#929c9d");
+      if (i % 2 === 0)
+        pushFaceBox(
+          details,
+          panel,
+          0,
+          1.54,
+          base.radius - 0.04,
+          base.radius,
+          0.035,
+          2.14,
+          fasciaColor,
+        );
+    }
     pushFaceBox(
       details,
       section,
@@ -137,7 +160,7 @@ function wrapCorner(
         "#b0bbb8",
       );
   }
-  const angle = Math.atan2(east.nz, east.nx) + (side * Math.PI) / 4;
+  const angle = heading + (side * Math.PI) / 4;
   const nx = Math.cos(angle);
   const nz = Math.sin(angle);
   const offset = radius + 0.16;
@@ -190,8 +213,13 @@ function restaurant(
       if (face.nx > 0.9) {
         const cornerSign = wrapCorner(
           details,
-          face,
-          -1,
+          cornerArc(
+            face.midX + (face.nz * face.length) / 2,
+            face.midZ - (face.nx * face.length) / 2,
+            Math.atan2(face.nz, face.nx),
+            -1,
+            2.12,
+          ),
           4 * floorHeight,
           bronze,
           "#754033",
@@ -336,15 +364,29 @@ function restaurant(
   }
 }
 
-function bank(building: Building, details: DetailBox[], signs: LandmarkSign[]) {
+function bank(plan: FocalLandmarks, details: DetailBox[], signs: LandmarkSign[]) {
+  const building = plan.bankWing.bank;
   const height = building.wallHeight;
   const pearl = "#e4e7df";
   const floors = building.levels ?? 1;
-  for (const face of footprintWalls(building.geometry, false)) {
-    if (face.length < 8 || (face.nx < 0.9 && face.nz < 0.9)) {
-      pushFaceBox(details, face, 0, height + 0.4, -0.22, 0.035, face.length, 0.56, pearl);
+  const setback = plan.bankCorner.inset;
+  for (const wall of footprintWalls(building.geometry, false)) {
+    if (wall.length < 8 || (wall.nx < 0.9 && wall.nz < 0.9)) {
+      pushFaceBox(details, wall, 0, height + 0.4, -0.22, 0.035, wall.length, 0.56, pearl);
       continue;
     }
+    const shift = (wall.nx > 0.9 ? -setback : setback) / 2;
+    const face = {
+      ...wall,
+      midX: wall.midX + wall.ex * shift,
+      midZ: wall.midZ + wall.ez * shift,
+      length: wall.length - setback,
+    };
+    const returnLength = setback - plan.bankCorner.plinth.inset;
+    const alongCorner =
+      (wall.nx > 0.9 ? 1 : -1) * ((wall.length - returnLength) / 2 - plan.bankCorner.plinth.inset);
+    pushFaceBox(details, wall, alongCorner, 1.32, 0, 0.17, returnLength, 2.64, "#234655");
+    pushFaceBox(details, wall, alongCorner, 0.25, 0.14, 0.2, returnLength, 0.48, "#929c9d");
     const span = face.length - 0.24;
     const cols = Math.round(span / 2.2);
     const pitch = span / cols;
@@ -353,9 +395,17 @@ function bank(building: Building, details: DetailBox[], signs: LandmarkSign[]) {
     const blue = "#174a88";
     fascia(details, signs, face, "Sacombank", "#cfdbdf", blue);
     if (face.nx > 0.9) {
-      const cornerSign = wrapCorner(details, face, 1, height + 0.46, pearl, "#427d85", storey);
+      const cornerSign = wrapCorner(
+        details,
+        plan.bankCorner,
+        height + 0.46,
+        pearl,
+        "#427d85",
+        storey,
+      );
       signs.push({
         ...cornerSign,
+        width: cornerSign.width * 0.85,
         height: 3.12,
         rise: 0.8,
         title: "Sacombank",
@@ -500,17 +550,15 @@ function apartment(building: Building, details: DetailBox[], foliage: DetailBox[
     for (let floor = 1; floor < floors; floor++) {
       const base = floor * floorHeight;
       for (let i = 0; i < bays; i++) {
-        pushFaceBox(
-          details,
-          face,
-          pitch * (i - (bays - 1) / 2),
-          base + 1.49,
-          0.02,
-          0.08,
-          pitch * 0.69,
-          1.54,
-          "#344d58",
-        );
+        const along = pitch * (i - (bays - 1) / 2);
+        pushFaceBox(details, face, along, base + 1.49, 0.02, 0.08, pitch * 0.69, 1.54, "#344d58");
+        if (hasBalcony && i === 0) {
+          pushFaceBox(details, face, along, base + 0.45, 0, 0.08, pitch * 0.69, 0.6, glass);
+        }
+        if (hasBalcony && (i + floor) % 3 === 0) {
+          pushFaceBox(details, face, along, base + 2.43, 0, 0.59, pitch * 0.84, 0.11, cap, -0.22);
+          pushFaceBox(details, face, along, base + 2.32, 0.52, 0.59, pitch * 0.84, 0.14, tile);
+        }
       }
       if (!hasBalcony) {
         for (let i = 0; i < bays; i++) {
@@ -604,6 +652,25 @@ function apartment(building: Building, details: DetailBox[], foliage: DetailBox[
     }
   }
   const roof = building.wallHeight;
+  for (const face of [north, west]) {
+    for (const h of [1.02, 1.35]) {
+      pushFaceBox(details, face, 0, roof + h, -0.2, -0.13, face.length, 0.065, cap);
+    }
+    const posts = Math.ceil(face.length / 1.25);
+    for (let i = 0; i <= posts; i++) {
+      pushFaceBox(
+        details,
+        face,
+        (i / posts - 0.5) * (face.length - 0.25),
+        roof + 1.12,
+        -0.2,
+        -0.13,
+        0.06,
+        0.51,
+        "#475e64",
+      );
+    }
+  }
   const canopyWidth = north.length * 0.87;
   for (const side of [-1, 1]) {
     const along = side * (canopyWidth / 2 - 0.12);
@@ -633,10 +700,24 @@ function redShop(building: Building, details: DetailBox[], foliage: DetailBox[])
   const span = front.length * 0.91;
   const trim = "#f6e8ce";
   const pitch = building.wallHeight / building.levels!;
-  pushFaceBox(details, front, 0, 1.33, 0, 0.08, span, 2.6, "#5e4942");
+  addShopDisplay(details, front, -span * 0.16, 0.01, span * 0.65);
+  pushFaceBox(details, front, span * 0.33, 1.3, 0, 0.12, span * 0.31, 2.55, "#334b4f");
+  pushFaceBox(details, front, span * 0.23, 1.15, 0.13, 0.22, 0.05, 0.53, trim);
   pushFaceBox(details, front, 0, 2.96, 0, 0.64, span, 0.38, "#d7aa6a");
+  const sideWall = resolveOutwardFace(building.geometry, 1, 0)!;
+  const rear = resolveOutwardFace(building.geometry, 0, 1)!;
   for (let level = 1; level < building.levels!; level++) {
     const base = level * pitch;
+    for (const face of [sideWall, rear]) {
+      const count = Math.floor(face.length / 3);
+      for (let i = 0; i < count; i++) {
+        const along = ((i + 0.5) / count - 0.5) * face.length;
+        pushFaceBox(details, face, along, base + 1.45, 0, 0.075, 1.16, 1.42, "#44606a");
+        pushFaceBox(details, face, along, base + 2.22, 0, 0.26, 1.42, 0.12, trim);
+        pushFaceBox(details, face, along, base + 0.7, 0, 0.17, 1.3, 0.09, trim);
+      }
+      pushFaceBox(details, face, 0, base, 0, 0.11, face.length, 0.13, "#b17555");
+    }
     for (const side of [-1, 1]) {
       pushFaceBox(
         details,
@@ -666,63 +747,6 @@ function redShop(building: Building, details: DetailBox[], foliage: DetailBox[])
   }
 }
 
-function shopRow(plan: FocalLandmarks, details: DetailBox[], signs: LandmarkSign[]) {
-  const face = resolveOutwardFace(plan.row.footprint, 0, 1);
-  if (!face) return;
-  const palette = ["#52694e", "#953d32", "#42647c", "#a16d43", "#52726e"];
-  const trades = ["VẢI", "TẠP HÓA", "TRÀ", "CÀ PHÊ", "TƠ LỤA", "MAY ĐO"];
-  const shops = plan.shopCount;
-  const pitch = face.length / shops;
-  for (let i = 0; i < shops; i++) {
-    const along = (i - (shops - 1) / 2) * pitch;
-    const paint = palette[i % palette.length]!;
-    const top = plan.row.wallHeight + 0.2 + ((i * 7) % 5) * 0.17;
-    pushFaceBox(details, face, along, top - 0.48, 0.16, 0.38, pitch - 0.06, 0.96, paint);
-    pushFaceBox(details, face, along, top, 0.12, 0.44, pitch - 0.04, 0.12, "#e7dac3");
-    if (i % 2 === 0) {
-      const side = i % 4 === 0 ? 1 : -1;
-      const opening = pitch - 0.42;
-      const door = along + side * opening * 0.35;
-      addShopDisplay(details, face, along - side * opening * 0.15, 0.13, opening * 0.7);
-      pushFaceBox(details, face, door, 1.22, 0.09, 0.24, opening * 0.3, 2.44, "#23393c");
-      pushFaceBox(details, face, door, 2.07, 0.24, 0.31, opening * 0.3, 0.07, "#cca97b");
-      pushFaceBox(
-        details,
-        face,
-        door - side * opening * 0.09,
-        1.11,
-        0.24,
-        0.34,
-        0.045,
-        0.48,
-        "#dcc499",
-      );
-      signs.push({
-        face: { ...face, midX: face.midX + face.ex * along, midZ: face.midZ + face.ez * along },
-        width: pitch - 0.35,
-        rise: 0.69,
-        height: top - 0.48,
-        offset: 0.4,
-        title: trades[(i / 2) % trades.length]!,
-        lightEntrance: true,
-        ground: paint,
-        ink: "#ffe3b1",
-      });
-    } else {
-      const shutter = i % 3 === 0 ? "#47616b" : "#5c6254";
-      pushFaceBox(details, face, along, 1.27, 0.22, 0.3, pitch - 0.37, 2.42, shutter);
-    }
-    for (let stripe = 0; stripe < 7; stripe++) {
-      const x = along + ((stripe - 3) * pitch) / 7;
-      const color = stripe % 2 ? "#eadabe" : paint;
-      const width = pitch / 7 - 0.012;
-      pushFaceBox(details, face, x, 2.56, 0.21, 0.83, width, 0.12, color, -0.29);
-      pushFaceBox(details, face, x, 2.41, 0.78, 0.84, width, 0.18, color);
-    }
-    pushFaceBox(details, face, along + pitch / 2 - 0.1, 1.36, 0.05, 0.34, 0.19, 2.72, "#d8c6a6");
-  }
-}
-
 export function addIntersectionFacades(
   plan: FocalLandmarks,
   buildings: ReadonlyMap<string, Building>,
@@ -731,9 +755,8 @@ export function addIntersectionFacades(
   foliage: DetailBox[],
 ) {
   restaurant(plan.tower, details, signs, foliage);
-  shopRow(plan, details, signs);
-  const northwest = buildings.get("building-focal-corner-nw");
-  if (northwest && !northwest.hidden) bank(northwest, details, signs);
+  addWesternFrontages(plan, details, signs, foliage);
+  bank(plan, details, signs);
   const southeast = buildings.get("building-focal-corner-se-teal");
   if (southeast && !southeast.hidden) apartment(southeast, details, foliage);
   const red = buildings.get("building-focal-corner-se-red");

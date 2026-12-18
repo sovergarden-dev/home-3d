@@ -5,6 +5,7 @@ import type { SurfaceGeometry, WorldData } from "@/world/schema";
 import { YARD_FRONTAGES, type FocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import type { UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
 import { addDaiQuangTheatre } from "./daiQuangTheatre";
+import { layJunctionPaint, laySourcePaint } from "./focalCrossings";
 import { addIntersectionFacades } from "./intersectionFacades";
 import { addBoulevard } from "./boulevardMeshes";
 import { buildStreetTrees, type StreetTree } from "./streetTrees";
@@ -190,41 +191,6 @@ function buildLanternInstancedMesh(
   mesh.boundingSphere = bounds.getBoundingSphere(new THREE.Sphere());
   disposables.push(geo, material, mesh);
   return { mesh, material };
-}
-
-function addZebraCrosswalk(
-  list: DetailBox[],
-  centerX: number,
-  centerZ: number,
-  roadDirX: number,
-  roadDirZ: number,
-  crossingWidth: number,
-  stripeCount = 6,
-) {
-  const len = Math.hypot(roadDirX, roadDirZ) || 1;
-  const ux = roadDirX / len;
-  const uz = roadDirZ / len;
-  // Perpendicular across carriageway
-  const px = -uz;
-  const pz = ux;
-  const yaw = -Math.atan2(pz, px);
-  const step = crossingWidth / stripeCount;
-  const stripeW = step * 0.52;
-  const stripeLen = 2.6;
-  const startOffset = -((stripeCount - 1) * step) * 0.5;
-  for (let i = 0; i < stripeCount; i += 1) {
-    const off = startOffset + i * step;
-    list.push({
-      x: centerX + px * off,
-      y: 0.048,
-      z: centerZ + pz * off,
-      sx: stripeW,
-      sy: 0.012,
-      sz: stripeLen,
-      yaw,
-      color: "#ede8dc",
-    });
-  }
 }
 
 interface LensItem {
@@ -432,141 +398,52 @@ export function createFocalStreetscape(
   const details: DetailBox[] = [];
   const lanterns: LanternItem[] = [];
   const lenses: LensItem[] = [];
-  let signMaterial: THREE.MeshLambertMaterial | null = null;
-  let showroomGlowMat: THREE.MeshBasicMaterial | null = null;
-  let sidewalkGlowMat: THREE.MeshBasicMaterial | null = null;
-
-  // 1. 58 Châu Văn Liêm (Cửa hàng Đèn Trang Trí Sang Sáng)
-  const homeFrontGeo = home.parts?.[0]?.geometry ?? home.geometry;
-  const homeFace = resolveOutwardFace(homeFrontGeo, -1, 0);
-  if (homeFace) {
-    const w = Math.min(homeFace.length * 0.92, 3.4);
-    pushFaceBox(details, homeFace, 0, 1.35, 0.01, 0.08, w, 2.7, "#1e2625");
-    pushFaceBox(details, homeFace, 0, 3.22, 0.02, 0.24, w * 1.02, 0.68, "#297485");
-    pushFaceBox(details, homeFace, 0, 3.55, 0.02, 0.27, w * 1.03, 0.08, "#eef2f4");
-    // Tall rooftop advertising board ("SANG SÁNG") + fallback stripes
-    pushFaceBox(details, homeFace, 0, 5.55, 0.03, 0.22, w * 0.96, 3.7, "#edf1f4");
-    pushFaceBox(details, homeFace, 0, 6.25, 0.21, 0.28, w * 0.84, 0.62, "#c95342");
-    pushFaceBox(details, homeFace, 0, 5.15, 0.21, 0.27, w * 0.86, 0.34, "#2f5f91");
-    pushFaceBox(details, homeFace, 0, 4.45, 0.21, 0.27, w * 0.78, 0.28, "#2f5f91");
-
-    const faceYaw = Math.atan2(homeFace.nx, homeFace.nz);
-    const signTex = createSignCanvasTexture(
-      256,
-      256,
-      (ctx, cw, ch) => {
-        ctx.fillStyle = "#eef3f6";
-        ctx.fillRect(0, 0, cw, ch);
-        ctx.strokeStyle = "#243d4d";
-        ctx.lineWidth = 8;
-        ctx.strokeRect(6, 6, cw - 12, ch - 12);
-
-        ctx.fillStyle = "#297485";
-        ctx.fillRect(14, 14, cw - 28, 34);
-        ctx.fillStyle = "#ffffff";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.font = "bold 19px sans-serif";
-        ctx.fillText("CHUYÊN SỈ & LẺ", cw * 0.5, 31);
-
-        ctx.fillStyle = "#c94032";
-        ctx.font = "bold 40px sans-serif";
-        ctx.fillText("SANG SÁNG", cw * 0.5, 92);
-
-        ctx.fillStyle = "#205082";
-        ctx.font = "bold 24px sans-serif";
-        ctx.fillText("ĐÈN TRANG TRÍ", cw * 0.5, 138);
-        ctx.fillStyle = "#29699e";
-        ctx.font = "bold 18px sans-serif";
-        ctx.fillText("ĐÈN LED · QUẠT TRẦN", cw * 0.5, 174);
-
-        ctx.fillStyle = "#243d4d";
-        ctx.fillRect(20, 202, cw - 40, 36);
-        ctx.fillStyle = "#fff6de";
-        ctx.font = "bold 18px sans-serif";
-        ctx.fillText("58 CHÂU VĂN LIÊM", cw * 0.5, 220);
-      },
-      disposables,
-    );
-    if (signTex) {
-      const signGeo = new THREE.PlaneGeometry(w * 0.94, 3.55);
-      signMaterial = new THREE.MeshLambertMaterial({
-        map: signTex,
-        emissive: "#ffe9c6",
-        emissiveMap: signTex,
-        emissiveIntensity: 0.16,
-      });
-      const signMesh = new THREE.Mesh(signGeo, signMaterial);
-      signMesh.name = "focal-streetscape:sang-sang-sign";
-      signMesh.position.set(
-        homeFace.midX + homeFace.nx * 0.295,
-        5.55,
-        homeFace.midZ + homeFace.nz * 0.295,
+  const signs: LandmarkSign[] = [];
+  const front = resolveOutwardFace(home.parts?.[0]?.geometry ?? home.geometry, -1, 0);
+  if (front) {
+    const span = front.length - 0.22;
+    const height = home.parts?.[0]?.wallHeight ?? home.wallHeight;
+    const seam = "#657679";
+    const frame = "#c4c7bb";
+    for (const side of [-1, 1]) {
+      pushFaceBox(
+        details,
+        front,
+        side * span * 0.25,
+        1.49,
+        0.01,
+        0.13,
+        span / 2 - 0.04,
+        2.92,
+        "#758584",
       );
-      signMesh.rotation.y = faceYaw;
-      signMesh.raycast = () => {};
-      signMesh.userData["nonPickable"] = true;
-      disposables.push(signGeo, signMaterial);
-      group.add(signMesh);
+      pushFaceBox(details, front, side * 0.12, 1.16, 0.13, 0.21, 0.04, 0.37, "#3c4d50");
+      pushFaceBox(details, front, (side * span) / 2, 1.62, 0, 0.2, 0.15, 3.24, frame);
     }
-
-    // Recessed showroom warm window glow + sidewalk spill at 58
-    const glowGeo = new THREE.PlaneGeometry(w * 0.86, 2.3);
-    showroomGlowMat = new THREE.MeshBasicMaterial({
-      color: "#ffd89b",
-      transparent: true,
-      opacity: 0.24,
-      depthWrite: false,
-    });
-    const glowMesh = new THREE.Mesh(glowGeo, showroomGlowMat);
-    glowMesh.name = "focal-streetscape:home-showroom-glow";
-    glowMesh.position.set(
-      homeFace.midX + homeFace.nx * 0.095,
-      1.35,
-      homeFace.midZ + homeFace.nz * 0.095,
-    );
-    glowMesh.rotation.y = faceYaw;
-    glowMesh.raycast = () => {};
-    glowMesh.userData["nonPickable"] = true;
-    disposables.push(glowGeo, showroomGlowMat);
-    group.add(glowMesh);
-
-    const spillGeo = new THREE.PlaneGeometry(w * 0.92, 1.9);
-    sidewalkGlowMat = new THREE.MeshBasicMaterial({
-      color: "#ffcc7a",
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-    });
-    const spillMesh = new THREE.Mesh(spillGeo, sidewalkGlowMat);
-    spillMesh.name = "focal-streetscape:home-sidewalk-spill";
-    spillMesh.position.set(
-      homeFace.midX + homeFace.nx * 1.05,
-      0.045,
-      homeFace.midZ + homeFace.nz * 1.05,
-    );
-    spillMesh.rotation.order = "YXZ";
-    spillMesh.rotation.y = faceYaw;
-    spillMesh.rotation.x = -Math.PI / 2;
-    spillMesh.raycast = () => {};
-    spillMesh.userData["nonPickable"] = true;
-    disposables.push(spillGeo, sidewalkGlowMat);
-    group.add(spillMesh);
-
-    for (let i = 0; i < 6; i += 1) {
-      const along = -w * 0.36 + (i * w * 0.72) / 5;
-      const out = i % 2 === 0 ? 0.38 : 0.28;
-      lanterns.push({
-        x: homeFace.midX + homeFace.ex * along + homeFace.nx * out,
-        y: i % 2 === 0 ? 2.42 : 2.22,
-        z: homeFace.midZ + homeFace.ez * along + homeFace.nz * out,
-        sx: 0.34,
-        sy: 0.44,
-        sz: 0.34,
-        color: i % 3 === 1 ? "#f4a438" : "#e33a2c",
-      });
+    for (let i = -9; i <= 9; i++) {
+      pushFaceBox(details, front, (i * span) / 20, 1.5, 0.13, 0.15, 0.038, 2.86, seam);
     }
+    for (const y of [0.22, 2.82, 3.17]) {
+      pushFaceBox(details, front, 0, y, 0, 0.17, span, 0.085, seam);
+    }
+    pushFaceBox(details, front, 0, 3.34, 0, 0.42, span + 0.24, 0.15, frame);
+    for (let i = 0; i < 6; i++) {
+      pushFaceBox(
+        details,
+        front,
+        0,
+        height - 1.3 + i * 0.16,
+        0,
+        0.12,
+        span * 0.87,
+        0.12,
+        seam,
+        0.26,
+      );
+    }
+    pushFaceBox(details, front, 0, height - 0.12, 0, 0.23, span + 0.16, 0.21, frame);
   }
+
   const homeRearPart = home.parts?.[1];
   if (homeRearPart) {
     const southWall = resolveOutwardFace(homeRearPart.geometry, 0, 1);
@@ -648,7 +525,17 @@ export function createFocalStreetscape(
     if (face) {
       const w = Math.min(face.length * 0.94, 3.6);
       pushFaceBox(details, face, 0, 1.32, 0.01, 0.08, w * 0.92, 2.52, "#4f8f74");
-      pushFaceBox(details, face, 0, 2.95, 0.02, 0.62, w * 1.02, 0.56, "#de682a");
+      pushFaceBox(details, face, 0, 2.95, 0.02, 0.62, w * 1.02, 0.56, "#b95128");
+      signs.push({
+        face,
+        width: w * 0.96,
+        height: 2.95,
+        rise: 0.52,
+        offset: 0.63,
+        title: "ĐÈN TRANG TRÍ",
+        ground: "#b95128",
+        ink: "#ffefd2",
+      });
       if (!landmarks) {
         pushFaceBox(details, face, 0, 4.75, 0.01, 0.14, w * 0.85, 1.25, "#676c63");
         const [rx, rz] = surfaceCentroid(orangeGeo);
@@ -691,20 +578,44 @@ export function createFocalStreetscape(
       const stripCount = 10;
       const step = w / stripCount;
       if (!landmarks) pushFaceBox(details, face, 0, 1.25, 0.01, 0.08, w * 0.92, 2.4, "#252927");
-      pushFaceBox(details, face, 0, 3.25, 0.01, 0.14, w * 0.96, 0.72, "#8f6142");
+      pushFaceBox(details, face, 0, 3.25, 0.01, 0.23, w * 0.98, 0.85, "#297485");
+      signs.push({
+        face,
+        width: w * 0.94,
+        height: 3.25,
+        rise: 0.76,
+        offset: 0.245,
+        title: "SANG SÁNG",
+        ground: "#f3ede0",
+        ink: "#ab3529",
+        lightEntrance: true,
+      });
+      pushFaceBox(details, face, 0, 2.56, 0.73, 0.82, w, 0.08, "#4a5c62");
+      for (let i = 0; i < 6; i++) {
+        const along = ((i - 2.5) * w) / 6;
+        lanterns.push({
+          x: face.midX + face.ex * along + face.nx * 0.76,
+          y: 2.29,
+          z: face.midZ + face.ez * along + face.nz * 0.76,
+          sx: 0.27,
+          sy: 0.33,
+          sz: 0.27,
+          color: i % 3 === 1 ? "#f4a438" : "#e33a2c",
+        });
+      }
       for (let i = 0; i < stripCount; i += 1) {
         const along = -w * 0.5 + (i + 0.5) * step;
         pushFaceBox(
           details,
           face,
           along,
-          2.45,
+          2.71,
           0.04,
           0.88,
           step * 0.94,
           0.09,
           i % 2 === 0 ? "#2e5d93" : "#ebf0f4",
-          landmarks ? -0.32 : 0.32,
+          -0.32,
         );
       }
     }
@@ -1083,18 +994,10 @@ export function createFocalStreetscape(
     }
   }
 
-  // Zebra crosswalks around Châu Văn Liêm × Trần Hưng Đạo intersection
-  addZebraCrosswalk(details, 2.8, 18.7, 0.9998, -0.015, 7.6, 6);
-  addZebraCrosswalk(details, -35.6, 19.3, -0.9998, 0.018, 7.6, 6);
-  // The northern arm spans three adjacent carriageways in the home street network.
-  if (!landmarks) addZebraCrosswalk(details, -7.8, 1.5, -0.178, -0.984, 10.2, 7);
-  const spans = landmarks ? 3 : 1;
-  addZebraCrosswalk(details, -19.8, 2.4, -0.189, -0.982, spans * 10.2, spans * 7);
-  addZebraCrosswalk(details, -6.2, 28.4, 0.181, 0.983, 10.2, 7);
-  addZebraCrosswalk(details, -25.2, 29.8, 0.15, 0.989, 10.2, 7);
+  if (landmarks) layJunctionPaint(details, world.roads);
+  else laySourcePaint(details);
 
   const sourceDetailCount = details.length;
-  const signs: LandmarkSign[] = [];
   const bulbs: DetailBox[] = [];
   const theatre = landmarks
     ? addDaiQuangTheatre(landmarks, infill, details, signs, bulbs, disposables)
@@ -1178,16 +1081,7 @@ export function createFocalStreetscape(
       if (lanternMaterial) {
         lanternMaterial.emissiveIntensity = night ? 2.2 : 0.4;
       }
-      if (signMaterial) {
-        signMaterial.emissiveIntensity = night ? 0.85 : 0.16;
-      }
       setLandmarkNight?.(night);
-      if (showroomGlowMat) {
-        showroomGlowMat.opacity = night ? 0.78 : 0.24;
-      }
-      if (sidewalkGlowMat) {
-        sidewalkGlowMat.opacity = night ? 0.36 : 0;
-      }
     },
     setInspecting(inspecting: boolean) {
       group.visible = !inspecting;
