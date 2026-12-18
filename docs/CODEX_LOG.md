@@ -1,6 +1,13 @@
 # Nhật ký Codex — Phố Nhà Mình
 
-## Hiện trạng (18/12/2026 — PR #63 hợp nhất tại `9cd642429cbfaf7ec06a678abffa94ee25282040`)
+## Hiện trạng (18/12/2026 — PR #64 hợp nhất tại `c5eb1bb9282132b463ca4df56f0e56181a75986f`)
+
+- [PR #64](https://github.com/sovergarden-dev/home-3d/pull/64) sửa va chạm khi đi bộ, ổn định cổng rạp Đại Quang và hành trình xe ôm. Sau review độc lập, đã sửa các trường hợp sát góc tường, khe hẹp ở đầu tuyến và xe đứng chắn đường khi bật Giảm chuyển động. Hình học cổng và vệt chạy vẫn là minh họa, gói giữ `REAL_WORLD_NOT_VERIFIED`. [Giới hạn mô phỏng](DECISIONS.md) · [Phiếu khảo sát T5](T5_SURVEY.md)
+- Head `fcc2455ce6b22916e11a99d67b27d7e3aab345ff` đạt [CI 50310002020](https://github.com/sovergarden-dev/home-3d/actions/runs/50310002020) **4/4**. [CI 50312271471 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50312271471) đạt **4/4**. Cả hai lượt đạt ngay lần đầu. Trên main, WebKit đổi góc nhìn 20 lần trong 16.112 ms, mốc đối chiếu trên cùng máy là 21.404 ms.
+- Mỗi lượt CI đạt 836 bài Vitest, 283 bài pipeline, 38 bài Chromium và 5 bài PWA. Firefox và WebKit mỗi trình duyệt đạt 37 bài, bỏ qua bài đo bộ nhớ cần giao thức DevTools của Chromium. Gitleaks sạch. Trên Windows, `bun run check` đạt 836 bài Vitest và 281 bài pipeline, bỏ qua hai bài quyền tệp POSIX.
+- Trên Chrome 159.0.8154.59, GTX 1660 Ti, Direct3D 11, driver 32.0.16.1074, đã kiểm tra đi bộ tới cổng, chọn rạp và đổi lớp hiển thị ngày đêm. Sau review, xe ôm ở tốc độ 4× tới đích khi bật Giảm chuyển động và xoay màn hình giữa chuyến. Đồng hồ giao thông đứng yên, cảnh còn một canvas. Màn hình ngang 568 × 320 được mô phỏng trên máy tính.
+
+## PR #63 (18/12/2026 — hợp nhất tại `9cd642429cbfaf7ec06a678abffa94ee25282040`)
 
 - [PR #63](https://github.com/sovergarden-dev/home-3d/pull/63) bổ sung sân Đông Bắc, hai nhà chờ, dải cây, mái dốc và phân luồng trước rạp Đại Quang. Đã sửa vùng va chạm, vị trí mái ki-ốt, nhãn và cách hiển thị lớp độ tin cậy sau review độc lập. Chi tiết lô đất, nhà chờ và số căn vẫn cần khảo sát. [Nguồn và giới hạn](DECISIONS.md)
 - Head `03fb7decc1efa8a51535905ead3a5d2c19f22bfc` đạt [CI 50190771461](https://github.com/sovergarden-dev/home-3d/actions/runs/50190771461) **4/4**. [CI 50196423112 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50196423112) đạt **4/4**. Cả hai lượt đều xanh ngay lần đầu. WebKit trên main hoàn tất 20 vòng trong 15.934 ms, mốc đối chiếu trên cùng máy là 19.619 ms.

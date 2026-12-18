@@ -483,9 +483,10 @@ describe("fixed home experience", () => {
     ).toBe("Tran Hung Dao St");
     expect(resolveBuildingDisplayName("building-focal-home", "vi")).toContain("58 Châu Văn Liêm");
     expect(resolveBuildingDisplayName("building-focal-home", "en")).toContain("58 Chau Van Liem");
-    expect(FOCAL_BUILDING_SUBTITLES["building-focal-home"]?.vi).toBe(
-      "Đèn trang trí Sang Sáng · cụm tâm điểm",
-    );
+    expect(FOCAL_BUILDING_SUBTITLES["building-focal-home"]).toEqual({
+      vi: "Nhà đang xây · khối minh họa",
+      en: "House under construction · illustrative model",
+    });
   });
 
   it("renders FeatureInspectorCard for a tapped feature and dismisses via close button or Escape", () => {

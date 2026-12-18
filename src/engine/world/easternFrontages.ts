@@ -128,19 +128,6 @@ function lightingRow(
   const bay = shopWidth * 0.46;
   addShopDisplay(details, awning, bay / 2, 0.01, bay);
   pushFaceBox(details, awning, -bay / 2, 1.25, 0.01, 0.08, bay, 2.4, "#252927");
-  for (let i = -4; i <= 4; i++) {
-    pushFaceBox(
-      details,
-      awning,
-      (i * shopWidth) / 10,
-      3.27,
-      0.14,
-      0.21,
-      shopWidth / 15,
-      0.38,
-      "#b68e62",
-    );
-  }
   for (const [y, planter] of [
     [5.1, 1.2],
     [7.9, -1.3],

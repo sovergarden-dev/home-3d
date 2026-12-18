@@ -2868,7 +2868,8 @@ export function buildWorldMeshes(
       estimatedMergedMeshes.push(merged);
     } else {
       const massingTempDisposables: Disposable[] = deferPickProxies ? [] : disposables;
-      for (const item of massingPlan.items) {
+      for (const planned of massingPlan.items) {
+        const item = planned.localId === landmarks?.row.localId ? landmarks.row : planned;
         const sourceBuilding = canonicalById.get(item.sourceBuildingId);
         if (!sourceBuilding || sourceBuilding.hidden) continue;
         if (assessWallHeight(sourceBuilding, world.manifest.isSynthetic).status !== "unknown")
@@ -2995,6 +2996,28 @@ export function buildWorldMeshes(
       estimated: true,
     };
     layers.buildings.add(shop);
+    const { bankWing } = landmarks;
+    const annexWall = plasteredWallMaterial(bankWing.bank.facadeColor!, 0.82, 0.04);
+    const annex = createSurfaceMeshes(
+      bankWing.footprint,
+      bankWing.height,
+      0,
+      annexWall.material,
+      disposables,
+      annexWall.vertexColorHex,
+    );
+    annex.name = "illustrated-bank-wing";
+    annex.userData = {
+      featureId: bankWing.bank.localId,
+      featureType: "building",
+      origin: "estimated_procedural",
+      estimated: true,
+      estimatedLevels: bankWing.levels,
+      estimatedWallHeight: bankWing.height,
+      estimatedRoofType: "flat",
+      confidence: "inferred",
+    };
+    layers.buildings.add(annex);
     const { corner, start, top, selection } = landmarks.tower;
     const wall = plasteredWallMaterial(corner.facadeColor ?? "#e7dbc8", 0.82, 0.04);
     const upperStoreys = createSurfaceMeshes(
@@ -3017,6 +3040,7 @@ export function buildWorldMeshes(
     const illustration = { ...source, ...upperStoreys.userData, wallHeightStatus: "inferred" };
     inspectLandmarks = (inspecting) => {
       shop.visible = !inspecting;
+      annex.visible = !inspecting;
       upperStoreys.visible = !inspecting;
       if (podium && source) podium.userData = inspecting ? source : illustration;
     };

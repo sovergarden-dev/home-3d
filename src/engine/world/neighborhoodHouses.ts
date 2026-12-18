@@ -344,6 +344,8 @@ function computeNeighborhoodLayout(
   if (massingPlan) {
     for (const item of massingPlan.items) massingBySourceId.set(item.sourceBuildingId, item);
   }
+  const landmarks = planFocalLandmarks(world, massingPlan);
+  if (landmarks) massingBySourceId.set(landmarks.row.sourceBuildingId, landmarks.row);
 
   const indexSurface = (id: string, geometry: SurfaceGeometry, baseY: number, topY: number) => {
     for (const polygon of polygonsOf(geometry)) {
@@ -370,6 +372,10 @@ function computeNeighborhoodLayout(
   };
 
   const targets: BuildingTarget[] = [];
+  if (landmarks) {
+    const { footprint, height } = landmarks.bankWing;
+    indexSurface("illustrated-bank-wing", footprint, 0, height);
+  }
 
   for (const building of world.buildings) {
     if (building.hidden) continue;
@@ -843,7 +849,6 @@ function computeNeighborhoodLayout(
     );
   };
 
-  const landmarks = planFocalLandmarks(world, massingPlan);
   if (landmarks) {
     const awning = world.buildings.find((b) => b.localId === "building-focal-north-awning")!;
     addFocalRoof(awning.parts![1]!, builders);
@@ -919,6 +924,7 @@ function computeNeighborhoodLayout(
       const meta = wallMeta[wIdx]!;
       const { wall, role, roadMatch, matchedFacades } = meta;
       if (wall.length < 1.8) continue;
+      if (target.id === landmarks?.row.localId && wall.nz > 0.9) continue;
 
       // Full-height party wall check: if even upper floors are blocked, skip entirely.
       const topCheckY = target.baseElevation + Math.max(1.2, target.wallHeight - 1.6);

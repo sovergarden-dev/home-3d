@@ -1,6 +1,6 @@
-import { surfaceBounds } from "@/world/geometry";
+import { polygonsOf, surfaceBounds } from "@/world/geometry";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
-import type { PolygonGeometry, Position2, RoadSegment, WorldData } from "@/world/schema";
+import type { Building, PolygonGeometry, Position2, RoadSegment, WorldData } from "@/world/schema";
 import { computeInfillFrame, type PlannedInfillBuilding } from "./planUrbanInfill";
 import { getHomeUrbanInfillPlan } from "./homeInfill";
 import type { MassingPlan } from "./planMassing";
@@ -83,13 +83,76 @@ function theatrePortal(road: RoadSegment) {
   };
 }
 
+export function cornerArc(
+  x: number,
+  z: number,
+  heading: number,
+  side: -1 | 1,
+  radius: number,
+  projection = 0.97,
+) {
+  const inset = radius - projection;
+  const nx = Math.cos(heading);
+  const nz = Math.sin(heading);
+  const cx = x - inset * (nx - side * nz);
+  const cz = z - inset * (nz + side * nx);
+  const panels = 8;
+  const step = Math.PI / (2 * panels);
+  return { cx, cz, heading, side, radius, inset, panels, step };
+}
+
+function planBankCorner(bank: Building) {
+  const edge = polygonsOf(bank.geometry)[0]!.coordinates[0]!;
+  const a = edge[3]!;
+  const b = edge[4]!;
+  const heading = Math.atan2(a[0] - b[0], b[1] - a[1]);
+  const canopy = cornerArc(b[0], b[1], heading, 1, 2.82);
+  const arc = cornerArc(b[0], b[1], heading, 1, 0.62, 0.2);
+  const extent = arc.radius / Math.cos(arc.step / 2);
+  const center: Position2 = [arc.cx, arc.cz];
+  const ring = [center];
+  for (let i = 0; i <= arc.panels; i++) {
+    const angle = heading + i * arc.step;
+    ring.push([arc.cx + extent * Math.cos(angle), arc.cz + extent * Math.sin(angle)]);
+  }
+  ring.push(center);
+  const footprint: PolygonGeometry = { type: "Polygon", coordinates: [ring] };
+  return { ...canopy, footprint, plinth: arc };
+}
+
+// OSM ways 1491399184 and 1587327901 share the first edge of the row, before massing inset.
+function planBankWing(bank: Building, row: Building) {
+  const shared = polygonsOf(row.geometry)[0]!.coordinates[0]!;
+  const outline = polygonsOf(bank.geometry)[0]!.coordinates[0]!;
+  const north = shared[0]!;
+  const south = shared[1]!;
+  const recess = outline[1]!;
+  const west = outline[2]!;
+  const east = outline[3]!;
+  const dx = east[0] - west[0];
+  const dz = east[1] - west[1];
+  const rear: Position2 = [north[0] + dx, north[1] + dz];
+  const joint: Position2 = [west[0] + dx * 0.8, west[1] + dz * 0.8];
+  const footprint: PolygonGeometry = {
+    type: "Polygon",
+    coordinates: [[north, rear, joint, west, recess, south, north]],
+  };
+  const levels = bank.levels! - 1;
+  const height = (bank.wallHeight / bank.levels!) * levels;
+  return { bank, footprint, height, levels };
+}
+
 // Illustrative dimensions in the gap between pinned open footprints, never survey data.
 export function planFocalLandmarks(world: WorldData, massing?: MassingPlan | null) {
   if (!massing || world !== HOME_NEIGHBORHOOD) return null;
-  const row = massing.items.find((item) => item.sourceBuildingId === SHOP_ROW);
+  const baseRow = massing.items.find((item) => item.sourceBuildingId === SHOP_ROW);
   const north = world.buildings.find((b) => b.localId === NORTH_WALL && !b.hidden);
   const corner = world.buildings.find((b) => b.localId === RESTAURANT && !b.hidden);
-  if (!row || !north || !corner?.levels) return null;
+  if (!baseRow || !north || !corner?.levels) return null;
+  const bank = world.buildings.find((b) => b.localId === "building-focal-corner-nw")!;
+  const shops = world.buildings.find((b) => b.localId === SHOP_ROW)!;
+  const storey = baseRow.wallHeight / baseRow.levels;
+  const row = { ...baseRow, levels: 2, wallHeight: 2 * storey };
 
   const frontage = surfaceBounds(row.footprint);
   const back = surfaceBounds(north.geometry).maxZ;
@@ -140,6 +203,8 @@ export function planFocalLandmarks(world: WorldData, massing?: MassingPlan | nul
   const yard = northeast.parts!.find((part) => part.localId === "building-focal-corner-ne-yard")!;
   return {
     row,
+    bankWing: planBankWing(bank, shops),
+    bankCorner: planBankCorner(bank),
     shopCount,
     hall,
     lobby,
@@ -160,8 +225,11 @@ export type FocalLandmarks = NonNullable<ReturnType<typeof planFocalLandmarks>>;
 export function estimatedStreetSolids(world: WorldData, massing?: MassingPlan | null) {
   const plan = planFocalLandmarks(world, massing);
   if (!plan || !massing) return [];
-  const { hall, lobby, service, portal, vaultRise, boulevard, tower } = plan;
+  const { hall, lobby, service, portal, vaultRise, boulevard, tower, bankWing, row } = plan;
   const solids = [
+    { footprint: plan.bankCorner.footprint, minY: 0, maxY: bankWing.bank.wallHeight },
+    { footprint: bankWing.footprint, minY: 0, maxY: bankWing.height },
+    { footprint: row.footprint, minY: row.wallHeight / row.levels, maxY: row.wallHeight },
     { footprint: hall.footprint, minY: 0, maxY: hall.height + vaultRise + 0.65 },
     { footprint: lobby.footprint, minY: 0, maxY: lobby.height + 0.22 },
     { footprint: service.footprint, minY: 0, maxY: service.height + 0.22 },

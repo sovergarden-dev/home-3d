@@ -25,6 +25,7 @@ import { planMassing, type MassingPlan } from "@/world/enrichment/planMassing";
 import { planMassingFacades, type MassingFacadePlan } from "@/world/enrichment/planMassingFacades";
 import { getHomeUrbanInfillPlan } from "@/world/enrichment/homeInfill";
 import { planFocalLandmarks, THEATRE_ID } from "@/world/enrichment/focalLandmarks";
+import { clearCrossingLandings } from "@/world/enrichment/boulevard";
 import {
   createPlacementContext,
   planSurroundings,
@@ -97,8 +98,9 @@ function getHomeSurroundingsPlan(tier: DetailTier): SurroundingsPlan | null {
     tier,
     cachedHomeSurroundingsContext,
   );
-  cachedHomeSurroundingsPlans[tier] = computed;
-  return computed;
+  const fitted = clearCrossingLandings(HOME_NEIGHBORHOOD.roads, computed);
+  cachedHomeSurroundingsPlans[tier] = fitted;
+  return fitted;
 }
 
 export interface SceneRuntime {

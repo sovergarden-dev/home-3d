@@ -8,11 +8,15 @@
 
 ### Changed
 
+- Illustrate the bank wing and residential shop row west of the junction, refine the southeast balconies and shopfronts, and distinguish the house under construction from the adjacent lighting shops.
+
 - Refine the illustrated intersection with glazed shopfronts, curved balcony rails, planters, corrugated roofs and illuminated signs anchored to the existing neighborhood geometry.
 - Illustrate the northeast yard and kiosk, restore the source buildings during confidence inspection, and fit pitched roofs to the eastern buildings and individual shop bays.
 - Document the T5 field survey with photo references, measurement endpoints, evidence quality and acceptance checks.
 
 ### Fixed
+
+- Align the four pedestrian crossings with the pinned OSM road nodes, clear the southern landings and keep the bank's straight window frames clear of its curved sign.
 
 - Extend the northern crossing across all three carriageways in the illustrated scene and keep the lane markings clear of the zebra stripes.
 - Remove extra lane markings on the one-way approaches and route motorbikes, bicycles and tricycles along the side roads while keeping the sidewalk connections open.

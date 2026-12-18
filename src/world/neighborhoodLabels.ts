@@ -166,8 +166,8 @@ export const BUILDING_DISPLAY_NAMES: Record<string, LocalizedLabel> = {
 
 export const FOCAL_BUILDING_SUBTITLES: Record<string, LocalizedLabel> = {
   "building-focal-home": {
-    vi: "Đèn trang trí Sang Sáng · cụm tâm điểm",
-    en: "Sang Sang Lighting Shop · focal landmark",
+    vi: "Nhà đang xây · khối minh họa",
+    en: "House under construction · illustrative model",
   },
   "building-focal-north-orange": {
     vi: "Nhà liền kề mái hiên cam",
@@ -182,8 +182,8 @@ export const FOCAL_BUILDING_SUBTITLES: Record<string, LocalizedLabel> = {
     en: "Corner kiosk with corrugated enclosure",
   },
   "building-focal-corner-se-teal": {
-    vi: "Tòa 5 tầng góc ngã tư",
-    en: "5-storey teal intersection corner block",
+    vi: "Chung cư có ban công bo góc",
+    en: "Apartment building with curved balconies",
   },
 };
 
