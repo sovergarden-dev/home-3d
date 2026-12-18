@@ -1,5 +1,13 @@
 # Quyết định — Codex hiện hành, các pha trước giữ làm lịch sử
 
+## Sân Đông Bắc và đường trước rạp Đại Quang (18/12/2026)
+
+- Bản đồ OSM đánh dấu đất đang chờ tái sử dụng ở góc Đông Bắc. Vùng này chồng lên phần lớn hai khối sát phố và cả một phần cụm nhà đang xây. Cảnh minh họa dùng phần sân, ki-ốt và hai khối sát phố trong gói của chủ nhà để bố trí hàng rào, cổng và cây. Nhà tâm điểm vẫn dùng khối đại diện của chủ nhà. Vị trí hàng rào và hiện trạng từng công trình cần xác nhận thực địa. [Khu đất trên OSM](https://www.openstreetmap.org/way/1586828690)
+- Hai trạm Rạp Đại Quang có mái che và ghế theo OSM. Vị trí dọc đường được làm tròn theo chiều dài đoạn giữa hai nút giao. Dải trồng cây chừa khoảng trống trước nhà chờ và vạch qua đường. Cảnh và bộ kiểm tra va chạm dùng chung mặt bằng của bồn cây và ghế. [Trạm phía tây](https://www.openstreetmap.org/node/2392398227) · [Trạm phía đông](https://www.openstreetmap.org/node/2392398232)
+- Mỗi đường bên có một làn xe một chiều. Đường giữa có hai làn dành cho hai hướng. Mô phỏng đưa xe máy và xe đạp ra đường bên, áp dụng cùng quy ước cho xe ba bánh. Hai lối nối vỉa hè ở đầu đoạn đường vẫn dành cho người đi bộ. [Đường bên tây](https://www.openstreetmap.org/way/326848001) · [Đường giữa](https://www.openstreetmap.org/way/1539068826) · [Đường bên đông](https://www.openstreetmap.org/way/466671836)
+- Mái dốc ở dãy phía đông lấy cao độ tường và chiều cao mái từ từng khối trong gói. Mái nhà kính dừng sau giàn che sân thượng. Dãy phố sát rạp dùng 12 nhịp mái minh họa trên một mặt bằng OSM. Số căn, số tầng và ranh lô vẫn cần đo tại chỗ. [Dãy phố trên OSM](https://www.openstreetmap.org/way/1587327901)
+- Chế độ kiểm tra độ tin cậy hiển thị lại công trình nguồn, đồng thời ẩn lớp minh họa và bỏ vùng cản của các đảo trồng cây trong chế độ đi bộ. Gói chuẩn giữ trạng thái `REAL_WORLD_NOT_VERIFIED`.
+
 ## Kiến trúc minh họa quanh giao lộ và rạp Đại Quang (17/12/2026)
 
 - Dãy phía đông có hai khối nằm trước sau, cạnh phía tây của khối sau bị che kín. Cảnh minh họa đặt biển HDBank ở mặt hướng ra đường của khối trước. Danh bạ ngân hàng xác nhận PGD Chợ Lớn trên tuyến này. Vị trí biển, phạm vi sử dụng từng khối và hình thức mặt dựng là ước lượng. [Mạng lưới HDBank](https://hdbank.com.vn/vi/contact/chi-nhanh-va-atm)

@@ -1,5 +1,8 @@
 import { renderedBuildingElementTopElevation } from "@/world/geometry";
-import type { Building } from "@/world/schema";
+import type { Building, BuildingPart } from "@/world/schema";
+import type { FocalLandmarks } from "@/world/enrichment/focalLandmarks";
+import { footprintWalls } from "./houseGeometry";
+import type { StreetTree } from "./streetTrees";
 import {
   addShopDisplay,
   addWindowBox,
@@ -14,6 +17,10 @@ const ivory = "#ebe7d6";
 const steel = "#475457";
 const jade = "#527f72";
 
+export function terraceDepth(face: FaceFrame) {
+  return Math.min(2.4, (face.length - 0.22) * 0.55);
+}
+
 function terrace(
   details: DetailBox[],
   foliage: DetailBox[],
@@ -22,7 +29,7 @@ function terrace(
   shade: boolean,
 ) {
   const width = face.length - 0.22;
-  const depth = Math.min(2.4, width * 0.55);
+  const depth = terraceDepth(face);
   const bays = Math.ceil(width / 1.8);
   pushFaceBox(details, face, 0, base, -depth, 0.31, width, 0.17, ivory);
   for (let i = 0; i <= bays; i++) {
@@ -242,115 +249,180 @@ function glazedFront(
   }
 }
 
-function yardFront(building: Building, details: DetailBox[], foliage: DetailBox[]) {
-  const face = resolveOutwardFace(building.geometry, 0, 1)!;
-  const span = face.length - 0.22;
-  const bays = Math.round(span / 2.5);
-  const pitch = span / bays;
-  const height = renderedBuildingElementTopElevation(building, 0).topY;
-  pushFaceBox(details, face, 0, height + 0.29, -0.18, 0.03, span, 0.6, "#b9b4a3");
-  pushFaceBox(details, face, 0, height + 0.6, -0.22, 0.08, span, 0.09, ivory);
-  for (let i = 0; i <= bays; i++) {
-    const x = pitch * (i - bays / 2);
-    pushFaceBox(details, face, x, 1.36, 0, 0.23, 0.12, 2.72, steel);
-    pushFaceBox(details, face, x, 2.63, 0, 0.63, 0.1, 0.11, steel);
-  }
-  for (let i = 0; i < bays; i++) {
-    const x = pitch * (i - (bays - 1) / 2);
-    pushFaceBox(
-      details,
-      face,
-      x,
-      2.72,
-      0,
-      0.74,
-      pitch - 0.025,
-      0.1,
-      i % 2 ? "#688079" : "#8c9b90",
-      -0.19,
-    );
-  }
-  for (const side of [-1, 1]) {
-    const x = side * (span / 2 - 0.22);
-    pushFaceBox(details, face, x, height / 2, 0.01, 0.15, 0.1, height, "#8c9386");
-  }
-  addWindowBox(details, foliage, face, 0, height + 0.64, -0.1, span * 0.49);
-}
-
-function kiosk(building: Building, details: DetailBox[]) {
-  for (const part of building.parts!) {
-    const face = resolveOutwardFace(part.geometry, 0, 1)!;
-    const height = part.wallHeight;
-    const width = face.length;
-    const top = height + (part.roofHeight ?? 0);
-    const paint = part.roofColor!;
-    const back = resolveOutwardFace(part.geometry, 0, -1)!;
-    const depth = (face.midX - back.midX) * face.nx + (face.midZ - back.midZ) * face.nz;
-    const slope = Math.atan2(top - height, depth);
-    pushFaceBox(details, face, 0, height, 0, 0.32, width, 0.14, steel);
-    for (let i = 0; i < 11; i++) {
-      const x = ((i - 5) * width) / 11;
-      pushFaceBox(
-        details,
-        face,
-        x,
-        (height + top) / 2,
-        -depth,
-        0,
-        width / 11 - 0.01,
-        0.06,
-        paint,
-        slope,
-      );
-      pushFaceBox(
-        details,
-        face,
-        x,
-        (height + top) / 2 + 0.035,
-        -depth,
-        0,
-        0.05,
-        0.05,
-        "#a8b6b0",
-        slope,
-      );
-      pushFaceBox(
-        details,
-        face,
-        x,
-        (height + top) / 2,
-        0,
-        0.14,
-        width / 11 - 0.02,
-        top - height,
-        paint,
-      );
-    }
-    pushFaceBox(details, face, 0, top, -0.16, 0.21, width, 0.09, "#c6ccbd");
-    for (const side of [-1, 1]) {
-      const x = side * (width / 2 - 0.15);
-      pushFaceBox(details, face, x, height / 2, 0, 0.17, 0.19, height, "#636e69");
-      for (let y = 0.26; y < height; y += 1.1) {
-        pushFaceBox(details, face, x, y, 0.16, 0.22, 0.22, 0.09, "#929c92");
+function addYard(
+  plots: BuildingPart[],
+  details: DetailBox[],
+  foliage: DetailBox[],
+  trees: StreetTree[],
+) {
+  const panels = ["#89a8a5", "#b1b7a6", "#78918b", "#9faba8", "#a0b8ba", "#c6bfab"];
+  for (const [index, building] of plots.entries()) {
+    const walls = footprintWalls(building.geometry);
+    const front = walls.find((wall) => wall.nz > 0.9)!;
+    const side = walls.find((wall) => wall.nx > 0.9)!;
+    const midDepth = -side.length / 2;
+    const floor = building.baseElevation ?? 0;
+    pushFaceBox(details, front, 0, floor + 0.045, -side.length, 0, front.length, 0.09, "#9c8c71");
+    const neighbor = plots[index + 1];
+    if (index > 0 && neighbor) {
+      const nextSide = resolveOutwardFace(neighbor.geometry, -1, 0)!;
+      const gap = (nextSide.midX - side.midX) * side.nx + (nextSide.midZ - side.midZ) * side.nz;
+      pushFaceBox(details, side, 0, floor + 0.045, 0, gap, side.length, 0.09, "#9c8c71");
+      for (const end of [-1, 1]) {
+        pushFaceBox(
+          details,
+          side,
+          end * (side.length / 2 - 0.06),
+          floor + 1.13,
+          -0.05,
+          gap + 0.05,
+          0.22,
+          2.26,
+          steel,
+        );
       }
     }
+    for (const wall of walls) {
+      if (index > 0 && neighbor && wall === side) continue;
+      if (index > 1 && wall.nx < -0.9) continue;
+      const sheets = Math.ceil(wall.length / 0.91);
+      const pitch = wall.length / sheets;
+      pushFaceBox(details, wall, 0, floor + 0.15, -0.16, 0.03, wall.length, 0.3, "#77766b");
+      pushFaceBox(details, wall, 0, floor + 2.18, -0.14, 0.025, wall.length, 0.075, steel);
+      for (let i = 0; i < sheets; i++) {
+        const x = (i - (sheets - 1) / 2) * pitch;
+        const tint = panels[(i + index * 2) % panels.length]!;
+        pushFaceBox(details, wall, x, floor + 1.21, -0.11, 0.005, pitch, 1.9, tint);
+        if (wall.nz > 0.9) {
+          for (const rib of [-1, 0, 1]) {
+            pushFaceBox(
+              details,
+              wall,
+              x + (rib * pitch) / 3,
+              floor + 1.21,
+              0,
+              0.032,
+              0.044,
+              1.88,
+              tint,
+            );
+          }
+        }
+        if (i % 3 === 0) {
+          pushFaceBox(details, wall, x - pitch / 2, floor + 1.13, -0.17, 0.045, 0.09, 2.26, steel);
+        }
+      }
+    }
+    if (index === 0) {
+      const gate = walls.find((wall) => wall.nx < -0.9)!;
+      for (const sign of [-1, 1]) {
+        const along = sign * 1.18;
+        pushFaceBox(details, gate, along, 1.13, 0.05, 0.19, 2.34, 2.19, "#527777");
+        for (const y of [0.22, 1.36, 2.15]) {
+          pushFaceBox(details, gate, along, y, 0.19, 0.25, 2.34, 0.08, steel);
+        }
+        pushFaceBox(details, gate, sign * 0.16, 1.04, 0.19, 0.29, 0.05, 0.3, steel);
+        for (let rib = -3; rib <= 3; rib++) {
+          pushFaceBox(details, gate, along + rib * 0.32, 1.16, 0.19, 0.215, 0.035, 1.88, "#688c84");
+        }
+        for (const hinge of [0.38, 1.89]) {
+          pushFaceBox(details, gate, sign * 2.29, hinge, 0.19, 0.285, 0.24, 0.12, steel);
+        }
+      }
+      for (let i = -4; i <= 4; i++) {
+        pushFaceBox(
+          details,
+          gate,
+          i * 0.55,
+          2.42,
+          0,
+          0.76,
+          0.55,
+          0.07,
+          i % 2 ? "#347351" : ivory,
+          -0.2,
+        );
+      }
+      pushFaceBox(details, gate, 0, 2.27, -0.13, 0.24, 4.96, 0.24, steel);
+      continue;
+    }
+    const count = Math.floor(front.length / 4);
+    for (let i = 0; i < count; i++) {
+      const x = ((i + 0.5) / count - 0.5) * front.length;
+      const depth = midDepth - 0.57 * Math.sin(i * 1.9);
+      trees.push({
+        x: front.midX + front.ex * x + front.nx * depth,
+        z: front.midZ + front.ez * x + front.nz * depth,
+        height: 4.5 + Math.sin(front.length + i * 1.5),
+        base: floor + 0.09,
+      });
+    }
+    for (let i = 0; i < 18; i++) {
+      const x = (front.length - 1.8) * 0.49 * Math.sin(2.1 * i);
+      const z = midDepth + 1.41 * Math.sin(4.1 * i);
+      const height = 0.48 + 0.26 * Math.cos(i * 5);
+      const brush = i % 3 !== 0;
+      pushFaceBox(
+        brush ? foliage : details,
+        front,
+        x,
+        floor + height / 2 + 0.06,
+        z - 0.47,
+        z + 0.47,
+        1.35,
+        height,
+        brush ? "#67793c" : "#aa8864",
+      );
+    }
   }
-  const yard = building.parts![0]!;
-  const gate = resolveOutwardFace(yard.geometry, -1, 0)!;
-  const pitch = gate.length / 12;
-  const panels = ["#7a8983", "#9ba79d", "#8c958c", "#85958b"];
-  for (let i = 0; i < 12; i++) {
-    const along = (i - 5.5) * pitch;
-    const panel = panels[i % panels.length]!;
-    const top = yard.wallHeight + ((12 - i) / 12) * yard.roofHeight!;
-    pushFaceBox(details, gate, along, top / 2, 0, 0.11, pitch - 0.02, top, panel);
-    pushFaceBox(details, gate, along, 1.55, 0.11, 0.16, 0.035, 2.98, steel);
+}
+
+function kiosk(part: BuildingPart, details: DetailBox[]) {
+  const front = resolveOutwardFace(part.geometry, 0, 1)!;
+  const height = part.wallHeight;
+  const width = front.length;
+  const back = resolveOutwardFace(part.geometry, 0, -1)!;
+  const depth = (front.midX - back.midX) * front.nx + (front.midZ - back.midZ) * front.nz;
+  const rise = part.roofHeight!;
+  const slope = Math.atan2(rise, depth);
+  const run = Math.hypot(depth, rise);
+  const start = (-depth - run) / 2;
+  const end = (run - depth) / 2;
+  for (let i = -5; i <= 5; i++) {
+    const x = (i * width) / 11;
+    const mid = height + rise / 2;
+    pushFaceBox(details, front, x, mid, start, end, width / 11, 0.06, part.roofColor!, slope);
+    pushFaceBox(details, front, x, mid + 0.04, start, end, 0.05, 0.05, "#c1c8ba", slope);
   }
-  for (const h of [0.21, 1.81]) {
-    pushFaceBox(details, gate, 0, h, 0.14, 0.2, gate.length, 0.1, "#5d665f");
-  }
+  pushFaceBox(details, front, 0, height + rise / 2, 0, 0.14, width, rise, part.roofColor!);
+  pushFaceBox(details, front, 0, height + rise, -0.16, 0.21, width, 0.09, "#c6ccbd");
+  pushFaceBox(details, front, 0, height, 0, 0.32, width, 0.14, steel);
   for (const side of [-1, 1]) {
-    pushFaceBox(details, gate, side * 0.14, 1, 0.2, 0.28, 0.065, 0.35, steel);
+    const bay = width * 0.43;
+    const center = (side * bay) / 2;
+    pushFaceBox(details, front, center, 1.4, 0.01, 0.08, bay, 2.6, "#61736b");
+  }
+  pushFaceBox(details, front, 0, 1.4, 0.08, 0.17, 0.12, 2.6, steel);
+  pushFaceBox(details, front, 0, 0.115, 0, 0.26, width, 0.13, "#b4b4a8");
+  pushFaceBox(details, front, 0, 2.89, 0, 0.33, width * 0.92, 0.39, "#48665d");
+  for (const side of [-1, 1]) {
+    const x = side * (width / 2 - 0.15);
+    pushFaceBox(details, front, x, height / 2, 0, 0.17, 0.19, height, steel);
+    for (let y = 0.26; y < height; y += 1.1) {
+      pushFaceBox(details, front, x, y, 0.16, 0.22, 0.22, 0.09, "#929c92");
+    }
+    const wall = resolveOutwardFace(part.geometry, side, 0)!;
+    const sheets = Math.ceil(wall.length / 0.72);
+    const pitch = wall.length / sheets;
+    for (let i = 0; i < sheets; i++) {
+      const along = (i - (sheets - 1) / 2) * pitch;
+      const top = height + rise * (0.5 + (wall.ez * along) / wall.length);
+      pushFaceBox(details, wall, along, top / 2, 0, 0.105, pitch - 0.008, top, "#8d9c95");
+      pushFaceBox(details, wall, along, top / 2, 0.1, 0.14, 0.045, top, "#b8c0b8");
+    }
+    for (const h of [0.3, 2.65]) {
+      pushFaceBox(details, wall, 0, h, 0.14, 0.19, wall.length, 0.075, steel);
+    }
   }
 }
 
@@ -359,16 +431,17 @@ export const EAST_BANK_FRONT = "building-focal-north-0c10a948";
 export const EAST_BANK_REAR = "building-focal-north-66871f17";
 
 export function addEasternFrontages(
+  plan: FocalLandmarks,
   buildings: ReadonlyMap<string, Building>,
   details: DetailBox[],
   signs: LandmarkSign[],
   foliage: DetailBox[],
+  trees: StreetTree[],
 ) {
   lightingRow(buildings, details, foliage);
-  kiosk(buildings.get("building-focal-corner-ne")!, details);
-  for (const id of ["building-focal-south-2ce8d238", "building-focal-south-838e6ff5"]) {
-    yardFront(buildings.get(id)!, details, foliage);
-  }
+  kiosk(plan.kiosk, details);
+  const lots = Array.from(plan.yardFrontages, (id) => buildings.get(id)!);
+  addYard([plan.yard, ...lots], details, foliage, trees);
   glazedFront(buildings.get(EAST_GLASS_FRONT)!, details, signs, foliage, false);
   // The two aligned blocks share a party wall. Only the outer block faces the street.
   glazedFront(buildings.get(EAST_BANK_FRONT)!, details, signs, foliage, true);

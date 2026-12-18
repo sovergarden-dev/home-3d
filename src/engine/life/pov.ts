@@ -1,7 +1,6 @@
 import { EPSILON, pointInPolygon, polygonsOf, surfaceBounds } from "@/world/geometry";
-import type { Position2 } from "@/world/schema";
+import type { Position2, SurfaceGeometry, WorldData } from "@/world/schema";
 import * as THREE from "three";
-import type { WorldData } from "@/world/schema";
 import { buildLifeGraph, type LifeEdge } from "./graph";
 import { POV_EYE_HEIGHT } from "./dimensions";
 import {
@@ -51,7 +50,7 @@ export interface PovController {
   pause(value?: boolean): void;
   orientation(sample: OrientationSample): void;
   requestOrientationPermission(): Promise<"granted" | "denied" | "unsupported">;
-  setObstacles(obstacles: CollisionBox[]): void;
+  setObstacles(obstacles: CollisionBox[], footprints?: readonly SurfaceGeometry[]): void;
   diagnostics(): PovDiagnostics;
   dispose(): void;
 }
@@ -713,8 +712,8 @@ export function createPovController(options: PovControllerOptions): PovControlle
     },
     orientation: applyOrientation,
     requestOrientationPermission: orient.start,
-    setObstacles(value) {
-      bvh = buildCollisionBvh(world, value);
+    setObstacles(value, footprints) {
+      bvh = buildCollisionBvh(world, value, footprints);
     },
     diagnostics() {
       snapshot.mode = mode;

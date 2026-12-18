@@ -2,10 +2,12 @@ import * as THREE from "three";
 import { resolveTrafficSignalPhase, type TrafficSignalPhase } from "@/engine/life/simulation";
 import { surfaceCentroid } from "@/world/geometry";
 import type { SurfaceGeometry, WorldData } from "@/world/schema";
-import type { FocalLandmarks } from "@/world/enrichment/focalLandmarks";
+import { YARD_FRONTAGES, type FocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import type { UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
 import { addDaiQuangTheatre } from "./daiQuangTheatre";
 import { addIntersectionFacades } from "./intersectionFacades";
+import { addBoulevard } from "./boulevardMeshes";
+import { buildStreetTrees, type StreetTree } from "./streetTrees";
 import {
   addEasternFrontages,
   EAST_BANK_FRONT,
@@ -31,8 +33,7 @@ export const HANDCRAFTED_FOCAL_BUILDING_IDS = new Set([
   "building-focal-corner-se-red",
   "building-focal-corner-sw",
   "building-focal-corner-nw",
-  "building-focal-south-838e6ff5",
-  "building-focal-south-2ce8d238",
+  ...YARD_FRONTAGES,
   EAST_BANK_REAR,
   EAST_GLASS_FRONT,
   EAST_BANK_FRONT,
@@ -64,6 +65,7 @@ interface LanternItem {
 export interface FocalStreetscapeBundle {
   group: THREE.Group;
   theatre: THREE.Mesh | null;
+  streetTrees: THREE.Group | null;
   setNight: (night: boolean) => void;
   setInspecting: (inspecting: boolean) => void;
   setTrafficSignal: (phase: TrafficSignalPhase) => void;
@@ -582,7 +584,7 @@ export function createFocalStreetscape(
 
   // 2. Corner NE yard lot (striped awning, south shutters, fascia trims, AC unit)
   const cornerNe = byId.get("building-focal-corner-ne");
-  if (cornerNe) {
+  if (cornerNe && !landmarks) {
     const face = resolveOutwardFace(cornerNe.geometry, -1, 0);
     if (face) {
       const stripCount = 7;
@@ -600,11 +602,10 @@ export function createFocalStreetscape(
           step * 0.94,
           0.08,
           i % 2 === 0 ? "#2d8a59" : "#e9efeb",
-          landmarks ? -0.26 : 0.26,
+          0.26,
         );
       }
-      if (!landmarks)
-        pushFaceBox(details, face, 0, 1.85, 0.01, 0.07, face.length * 0.96, 3.6, "#7b837f");
+      pushFaceBox(details, face, 0, 1.85, 0.01, 0.07, face.length * 0.96, 3.6, "#7b837f");
       for (let i = -12; i <= 12; i++) {
         const post = i % 6 === 0;
         pushFaceBox(
@@ -843,12 +844,10 @@ export function createFocalStreetscape(
     ],
     [
       "building-focal-south-2ce8d238",
-      landmarks
-        ? [[0, 1]]
-        : [
-            [0, 1],
-            [-1, 0],
-          ],
+      [
+        [0, 1],
+        [-1, 0],
+      ],
       {
         shopColor: "#4a3225",
         fasciaColor: "#c95c38",
@@ -924,7 +923,7 @@ export function createFocalStreetscape(
     ],
   ];
   for (const [id, dirs, style] of shophouseSpecs) {
-    if (landmarks && CUSTOM_PERIMETER_FRONTS.has(id)) continue;
+    if (landmarks && (landmarks.yardFrontages.has(id) || CUSTOM_PERIMETER_FRONTS.has(id))) continue;
     const b = byId.get(id);
     if (!b || b.hidden) continue;
     addMultiStoryShophouse(details, b.parts?.[0]?.geometry ?? b.geometry, dirs, style);
@@ -941,7 +940,7 @@ export function createFocalStreetscape(
   ];
   for (const [id, partIndex, yaw] of flatRoofTargets) {
     const b = byId.get(id);
-    if (!b) continue;
+    if (!b || landmarks?.yardFrontages.has(id)) continue;
     const part = partIndex !== null ? b.parts?.[partIndex] : b;
     if (!part || part.roofType !== "flat") continue;
     const baseY =
@@ -1100,8 +1099,12 @@ export function createFocalStreetscape(
   const theatre = landmarks
     ? addDaiQuangTheatre(landmarks, infill, details, signs, bulbs, disposables)
     : null;
+  let streetTrees: THREE.Group | null = null;
   if (landmarks) {
-    addEasternFrontages(byId, details, signs, foliage);
+    const trees: StreetTree[] = [];
+    addBoulevard(landmarks.boulevard, details, foliage, signs, trees, bulbs);
+    addEasternFrontages(landmarks, byId, details, signs, foliage, trees);
+    streetTrees = buildStreetTrees(trees, disposables);
     addIntersectionFacades(landmarks, byId, details, signs, foliage);
     const leaves = new THREE.IcosahedronGeometry(0.5);
     const green = new THREE.MeshLambertMaterial({ flatShading: true });
@@ -1170,6 +1173,7 @@ export function createFocalStreetscape(
   return {
     group,
     theatre,
+    streetTrees,
     setNight(night: boolean) {
       if (lanternMaterial) {
         lanternMaterial.emissiveIntensity = night ? 2.2 : 0.4;
@@ -1188,6 +1192,7 @@ export function createFocalStreetscape(
     setInspecting(inspecting: boolean) {
       group.visible = !inspecting;
       if (theatre) theatre.visible = !inspecting;
+      if (streetTrees) streetTrees.visible = !inspecting;
     },
     setTrafficSignal,
   };

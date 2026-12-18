@@ -6,7 +6,14 @@ import {
   surfaceCentroid,
 } from "@/world/geometry";
 import { hash01 } from "@/world/enrichment/planSurroundings";
-import type { PolygonGeometry, Position2, RoofType, SurfaceGeometry } from "@/world/schema";
+import type {
+  BuildingPart,
+  PolygonGeometry,
+  Position2,
+  RoofType,
+  SurfaceGeometry,
+} from "@/world/schema";
+import type { FaceFrame } from "./focalDetails";
 import {
   footprintPrincipalAxis,
   HouseGeometry,
@@ -267,6 +274,95 @@ function addPitchedPerimeterClosure(
   }
 }
 
+function addRidgeFlashing(
+  trim: HouseGeometry,
+  polygon: PolygonGeometry,
+  px: number,
+  pz: number,
+  ridge: number,
+  top: number,
+  color: string,
+) {
+  const ring = ringWithoutClosure(polygon.coordinates[0]!);
+  const ex = pz;
+  const ez = -px;
+  const halfWidth = 0.09;
+  const lo = ringUIntervalAtV(ring, ex, ez, px, pz, ridge - halfWidth - 0.01);
+  const hi = ringUIntervalAtV(ring, ex, ez, px, pz, ridge + halfWidth + 0.01);
+  if (!lo || !hi) return;
+  const start = Math.max(lo[0], hi[0]) + 0.06;
+  const end = Math.min(lo[1], hi[1]) - 0.06;
+  const length = end - start;
+  const middle = (start + end) * 0.5;
+  const cx = middle * ex + ridge * px;
+  const cz = middle * ez + ridge * pz;
+  if (length < 0.4 || !rotatedRectFitsPolygon(polygon, cx, cz, ex, ez, length / 2, halfWidth))
+    return;
+  trim.addWorldBox(
+    cx,
+    top - 0.029,
+    cz,
+    ex,
+    ez,
+    length,
+    halfWidth * 2,
+    0.029,
+    { top: "paint" },
+    color,
+    true,
+  );
+}
+
+function addPitchedBay(
+  ring: Position2[],
+  px: number,
+  pz: number,
+  base: number,
+  rise: number,
+  tint: string,
+  builders: RoofBuilders,
+) {
+  const offsets = ring.map(([x, z]) => x * px + z * pz);
+  const low = Math.min(...offsets);
+  const high = Math.max(...offsets);
+  const ridge = (low + high) / 2;
+  const slope = (x: number, z: number) => {
+    const distance = Math.abs(x * px + z * pz - ridge);
+    return base + rise - (rise - 0.04) * ((2 * distance) / (high - low));
+  };
+  const halves = [
+    clipConvexRingByHalfPlane(ring, px, pz, ridge, 1),
+    clipConvexRingByHalfPlane(ring, px, pz, ridge, -1),
+  ];
+  for (const half of halves) {
+    if (half.length < 3) continue;
+    const panel: PolygonGeometry = { type: "Polygon", coordinates: [[...half, half[0]!]] };
+    builders.corrugated.addMetricRoofPolygon(panel, slope, pz, -px, 2.4, 2.4, tint);
+  }
+  addPitchedPerimeterClosure(builders.trim, halves, px, pz, ridge, base, base, slope, tint, false);
+  const panel: PolygonGeometry = { type: "Polygon", coordinates: [[...ring, ring[0]!]] };
+  addRidgeFlashing(builders.trim, panel, px, pz, ridge, base + rise, "#cfd4d8");
+}
+
+export function addFocalRoof(
+  block: BuildingPart,
+  builders: RoofBuilders,
+  terrace?: { face: FaceFrame; depth: number },
+) {
+  const { geometry, wallHeight, roofHeight, roofColor } = block;
+  const eave = (block.baseElevation ?? 0) + wallHeight;
+  const { ex, ez } = footprintPrincipalAxis(geometry);
+  for (const polygon of polygonsOf(geometry)) {
+    let ring = ringWithoutClosure(polygon.coordinates[0]!);
+    if (terrace) {
+      const { midX, midZ, nx, nz } = terrace.face;
+      const back = midX * nx + midZ * nz - terrace.depth;
+      ring = clipConvexRingByHalfPlane(ring, nx, nz, back, -1);
+    }
+    addPitchedBay(ring, -ez, ex, eave, roofHeight!, roofColor ?? "#9aa3a8", builders);
+  }
+}
+
 function addCorrugatedOrClayRoof(
   target: RoofBuildTarget,
   polygon: PolygonGeometry,
@@ -308,7 +404,15 @@ function addCorrugatedOrClayRoof(
   const halfV = Math.max(spanV * 0.5, 0.5);
 
   let pitchedEmitted = false;
-  if (!hasHoles && outer.length === 4 && spanU >= 2.2 && spanV >= 2.0 && isConvexRing(outer)) {
+  const bays = target.roofBays ?? 1;
+  if (
+    bays === 1 &&
+    !hasHoles &&
+    outer.length === 4 &&
+    spanU >= 2.2 &&
+    spanV >= 2.0 &&
+    isConvexRing(outer)
+  ) {
     // Clip both roof planes directly to the convex footprint polygon so coverage is 100% with zero overhang.
     const posRing = clipConvexRingByHalfPlane(outer, px, pz, midV, 1);
     const negRing = clipConvexRingByHalfPlane(outer, px, pz, midV, -1);
@@ -349,52 +453,48 @@ function addCorrugatedOrClayRoof(
         fasciaColor,
         Boolean(target.distant),
       );
-      // Thin metallic / terracotta ridge flashing cap clipped strictly inside the polygon (top at +0.179 m <= 0.18 m).
       if (target.detailed !== false) {
-        const capHalfD = 0.09;
-        const loSpan = ringUIntervalAtV(outer, ex, ez, px, pz, midV - capHalfD - 0.01);
-        const hiSpan = ringUIntervalAtV(outer, ex, ez, px, pz, midV + capHalfD + 0.01);
-        if (loSpan && hiSpan) {
-          const capMinU = Math.max(loSpan[0], hiSpan[0]) + 0.06;
-          const capMaxU = Math.min(loSpan[1], hiSpan[1]) - 0.06;
-          const capLen = capMaxU - capMinU;
-          if (capLen >= 0.4) {
-            const midU = (capMinU + capMaxU) * 0.5;
-            const cx = midU * ex + midV * px;
-            const cz = midU * ez + midV * pz;
-            if (rotatedRectFitsPolygon(polygon, cx, cz, ex, ez, capLen * 0.5, capHalfD)) {
-              builders.trim.addWorldBox(
-                cx,
-                roofBaseY + 0.15,
-                cz,
-                ex,
-                ez,
-                capLen,
-                capHalfD * 2,
-                0.029,
-                { front: "paint", back: "paint", left: "paint", right: "paint", top: "paint" },
-                useClay ? "#8b422f" : "#cfd4d8",
-                true,
-              );
-            }
-          }
-        }
+        addRidgeFlashing(
+          builders.trim,
+          polygon,
+          px,
+          pz,
+          midV,
+          roofBaseY + 0.179,
+          useClay ? "#8b422f" : "#cfd4d8",
+        );
       }
       pitchedEmitted = true;
     }
   }
   if (!pitchedEmitted) {
-    // Split the shop row in its roof plane so the corrugated depth bias cannot mask the bay colours.
-    const bays = target.roofBays ?? 1;
     const deckHeight = () => roofBaseY + 0.08;
     if (bays > 1 && !hasHoles) {
       const pitch = spanU / bays;
       for (let i = 0; i < bays; i++) {
         const left = clipConvexRingByHalfPlane(outer, ex, ez, minU + pitch * i, 1);
         const band = clipConvexRingByHalfPlane(left, ex, ez, minU + pitch * (i + 1), -1);
-        const panel: PolygonGeometry = { type: "Polygon", coordinates: [[...band, band[0]!]] };
         const tint = CORRUGATED_PALETTE[(i * 3) % CORRUGATED_PALETTE.length]!;
-        surface.addMetricRoofPolygon(panel, deckHeight, ex, ez, tileW, tileH, tint);
+        addPitchedBay(band, ex, ez, roofBaseY, 0.135 + (i % 3) * 0.02, tint, builders);
+        if (i % 3 === 0) {
+          const bay: PolygonGeometry = { type: "Polygon", coordinates: [[...band, band[0]!]] };
+          const [cx, cz] = surfaceCentroid(bay);
+          if (rotatedRectFitsPolygon(bay, cx, cz, ex, ez, 0.62, 1.1)) {
+            builders.trim.addWorldBox(
+              cx,
+              roofBaseY + 0.09,
+              cz,
+              ex,
+              ez,
+              1.2,
+              2.1,
+              0.086,
+              { top: "glass" },
+              "#d5e3e8",
+              true,
+            );
+          }
+        }
       }
     } else {
       surface.addMetricRoofPolygon(polygon, deckHeight, ex, ez, tileW, tileH, color);
@@ -402,6 +502,7 @@ function addCorrugatedOrClayRoof(
     const area = polygonArea2d(polygon);
     if (
       target.detailed !== false &&
+      bays === 1 &&
       !useClay &&
       area > 48 &&
       hash01(`${target.id}|skylight`) < 0.55

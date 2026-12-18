@@ -1,3 +1,5 @@
+import { CENTRAL_CARRIAGEWAY } from "@/world/enrichment/boulevard";
+import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import { LIFE_DIMENSIONS, type LifeKind } from "./dimensions";
 import type { LifeEdge, LifeGraph, LifeNode } from "./graph";
 import {
@@ -1781,6 +1783,14 @@ export function buildRoutingNetwork(
       return false;
     }
     if (!isWalkerKind(kind)) {
+      if (
+        world === HOME_NEIGHBORHOOD &&
+        edge.roadId === CENTRAL_CARRIAGEWAY &&
+        kind !== "car" &&
+        kind !== "bus"
+      ) {
+        return false;
+      }
       const twoWayTooNarrow = edge.direction === "both" && edge.width * 0.48 < dims.width + 0.12;
       const oneWayTooNarrow = edge.direction !== "both" && edge.width * 0.96 < dims.width + 0.16;
       if (twoWayTooNarrow || oneWayTooNarrow) return false;
@@ -1790,8 +1800,6 @@ export function buildRoutingNetwork(
       ) {
         return false;
       }
-    }
-    if (!isWalkerKind(kind)) {
       if (dir > 0 && edge.direction === "reverse") return false;
       if (dir < 0 && edge.direction === "forward") return false;
     }

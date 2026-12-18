@@ -2,11 +2,16 @@ import { surfaceBounds } from "@/world/geometry";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import type { PolygonGeometry, WorldData } from "@/world/schema";
 import type { MassingPlan } from "./planMassing";
+import { planBoulevard } from "./boulevard";
 
 const SHOP_ROW = "building-osm-300m-primary-way-1587327901-088235559b";
 const NORTH_WALL =
   "building-overture-2026-11-18-open-buildin-46a48dcd-d7f8f94e-213e-45d0-9614-d5edd8ae86fc";
 const RESTAURANT = "building-focal-corner-sw";
+export const YARD_FRONTAGES: ReadonlySet<string> = new Set([
+  "building-focal-south-2ce8d238",
+  "building-focal-south-838e6ff5",
+]);
 export const THEATRE_ID = "illustration-dai-quang";
 
 function wing(x: number, z: number, width: number, depth: number, height: number) {
@@ -78,7 +83,26 @@ export function planFocalLandmarks(world: WorldData, massing?: MassingPlan | nul
     top,
     roofTop: top + 3,
   };
-  return { row, shopCount, hall, lobby, service, vaultRise, tower };
+  const boulevard = planBoulevard(world.roads);
+  const northeast = world.buildings.find(
+    (building) => building.localId === "building-focal-corner-ne",
+  )!;
+  const kiosk = northeast.parts!.find((part) => part.localId === "building-focal-corner-ne-shop")!;
+  const yard = northeast.parts!.find((part) => part.localId === "building-focal-corner-ne-yard")!;
+  return {
+    row,
+    shopCount,
+    hall,
+    lobby,
+    service,
+    vaultRise,
+    tower,
+    boulevard,
+    northeast,
+    kiosk,
+    yard,
+    yardFrontages: YARD_FRONTAGES,
+  };
 }
 
 export type FocalLandmarks = NonNullable<ReturnType<typeof planFocalLandmarks>>;

@@ -61,8 +61,13 @@ function makeNode(items: Segment[]): Node {
 
 const frozenCollisionBvhCache = new WeakMap<WorldData, CollisionBvh>();
 
-export function buildCollisionBvh(world: WorldData, obstacles: CollisionBox[] = []): CollisionBvh {
-  const cacheable = obstacles.length === 0 && isDeeplyImmutableWorld(world);
+export function buildCollisionBvh(
+  world: WorldData,
+  obstacles: CollisionBox[] = [],
+  footprints: readonly SurfaceGeometry[] = [],
+): CollisionBvh {
+  const cacheable =
+    obstacles.length === 0 && footprints.length === 0 && isDeeplyImmutableWorld(world);
   if (cacheable) {
     const cached = frozenCollisionBvhCache.get(world);
     if (cached) return cached;
@@ -158,6 +163,7 @@ export function buildCollisionBvh(world: WorldData, obstacles: CollisionBox[] = 
       for (let j = 0; j < b.parts.length; j++) add(b.parts[j]!.geometry);
     }
   }
+  for (const footprint of footprints) add(footprint);
   for (let i = 0; i < obstacles.length; i++) {
     const o = obstacles[i]!;
     addRing(
