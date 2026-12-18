@@ -4,6 +4,12 @@ import { confidenceColor } from "@/engine/confidence/wallConfidence";
 import { createLifeRenderer } from "@/engine/life/rendering";
 import { buildLifeGraph } from "@/engine/life/graph";
 import { buildPovRoute } from "@/engine/life/pov";
+import { createLifeRuntime } from "@/engine/life/runtime";
+import { useAppStore } from "@/state/appStore";
+import { getLifeStatus, updateLifeStatus } from "@/engine/life/session";
+import { isConfidenceVisible, setConfidenceVisible } from "@/world/featureSelection";
+import { addDaiQuangTheatre } from "./daiQuangTheatre";
+import type { LandmarkSign } from "./landmarkSigns";
 import { buildRoutingNetwork } from "@/engine/life/routing";
 import { buildCollisionBvh, resolveMovement } from "@/engine/life/collision";
 import { createLifeSimulation, createWorldSafePose } from "@/engine/life/simulation";
@@ -102,10 +108,170 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       expect(overlap.map((item) => item.localId)).toEqual([]);
       expect(canStand(wing.x, wing.z, 0, "pedestrian")).toBe(false);
     }
+    expect(
+      infillPlan.items.filter((item) => canStand(item.center[0], item.center[1], 0, "pedestrian")),
+    ).toHaveLength(0);
     expect(planFocalLandmarks(HOME_NEIGHBORHOOD, null)).toBeNull();
     expect(planFocalLandmarks(SYNTHETIC_NEIGHBORHOOD, massingPlan)).toBeNull();
     expect(planFocalLandmarks(structuredClone(HOME_NEIGHBORHOOD), massingPlan)).toBeNull();
   });
+
+  it("keeps the same pickable theatre entrance without the supporting infill slot", () => {
+    const { massingPlan, infillPlan } = canonicalPlans();
+    const plan = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
+    const disposables: { dispose(): void }[] = [];
+    try {
+      const signs: LandmarkSign[] = [];
+      const original = addDaiQuangTheatre(plan, infillPlan, [], signs, [], disposables);
+      const face = signs.find((sign) => "title" in sign && sign.title === "ĐẠI QUANG")!.face;
+      const items = infillPlan.items.filter(
+        ({ facadeFrontCenter: [x, z] }) => Math.hypot(x - face.midX, z - face.midZ) > 0.01,
+      );
+      expect(items).toHaveLength(infillPlan.items.length - 1);
+      for (const partial of [{ ...infillPlan, items: items.reverse() }, null]) {
+        const titles: LandmarkSign[] = [];
+        const shell = addDaiQuangTheatre(plan, partial, [], titles, [], disposables);
+        expect(titles.filter((sign) => "title" in sign)).toEqual(
+          signs.filter((sign) => "title" in sign),
+        );
+        expect(shell.geometry.getAttribute("position").count).toBeGreaterThan(
+          original.geometry.getAttribute("position").count,
+        );
+        const ray = new THREE.Raycaster(
+          new THREE.Vector3(face.midX + 4 * face.nx, 5, face.midZ + 4 * face.nz),
+          new THREE.Vector3(-face.nx, 0, -face.nz),
+        );
+        expect(ray.intersectObject(shell)[0]?.object.userData["featureId"]).toBe(
+          "illustration-dai-quang",
+        );
+      }
+    } finally {
+      disposables.forEach((item) => item.dispose());
+    }
+  });
+
+  it("keeps walkers outside visible theatre and infill when restoring the street layer", () => {
+    const { massingPlan, infillPlan } = canonicalPlans();
+    const plan = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
+    const camera = new THREE.PerspectiveCamera();
+    const inspecting = isConfidenceVisible();
+    const status = getLifeStatus();
+    const runtime = createLifeRuntime({
+      world: HOME_NEIGHBORHOOD,
+      massingPlan,
+      camera,
+      canvas: document.createElement("canvas"),
+      target: new THREE.Vector3(),
+      reducedMotion: false,
+      invalidate() {},
+    });
+    try {
+      setConfidenceVisible(false);
+      runtime.setMode("walk");
+      const { pov } = runtime;
+      const solids = [
+        ...infillPlan.items.map((item) => item.geometry),
+        plan.hall.footprint,
+        plan.lobby.footprint,
+        plan.service.footprint,
+      ];
+      for (const shape of solids) {
+        const [x, z] = surfaceCentroid(shape);
+        camera.position.x = x;
+        camera.position.z = z;
+        pov.update(0);
+        expect(
+          solids.some((polygon) => pointInPolygon([camera.position.x, camera.position.z], polygon)),
+        ).toBe(false);
+      }
+      const [x, z] = plan.portal.facadeFrontCenter;
+      const [nx, nz] = infillPlan.items.find(plan.portal.matches)!.outwardNormal;
+      camera.position.x = x + 2 * nx;
+      camera.position.z = z + 2 * nz;
+      pov.look({ yaw: Math.atan2(nx, nz) });
+      pov.move({ x: 0, z: 1 });
+      for (let frame = 0; frame < 30; frame++) pov.update(1 / 30);
+      const gap = (camera.position.x - x) * nx + (camera.position.z - z) * nz;
+      expect(gap).toBeCloseTo(0.92, 3);
+      pov.move({ x: 0, z: 0 });
+      setConfidenceVisible(true);
+      runtime.configure();
+      camera.position.x = plan.hall.x;
+      camera.position.z = plan.hall.z;
+      pov.update(0);
+      expect(camera.position.x).toBe(plan.hall.x);
+      expect(camera.position.z).toBe(plan.hall.z);
+      setConfidenceVisible(false);
+      runtime.configure();
+      expect(pointInPolygon([camera.position.x, camera.position.z], plan.hall.footprint)).toBe(
+        false,
+      );
+    } finally {
+      runtime.dispose();
+      setConfidenceVisible(inspecting);
+      updateLifeStatus(status);
+    }
+  }, 20000);
+
+  it("completes a 4x ride alongside traffic, including a pause and a mid-ride layer change", () => {
+    const { massingPlan } = canonicalPlans();
+    const camera = new THREE.PerspectiveCamera();
+    const inspecting = isConfidenceVisible();
+    const state = useAppStore.getState();
+    const status = getLifeStatus();
+    const runtime = createLifeRuntime({
+      world: HOME_NEIGHBORHOOD,
+      massingPlan,
+      camera,
+      canvas: document.createElement("canvas"),
+      target: new THREE.Vector3(),
+      reducedMotion: false,
+      tier: "mid",
+      invalidate() {},
+    });
+    try {
+      setConfidenceVisible(false);
+      useAppStore.setState({
+        viewMode: "ride",
+        ridePaused: false,
+        lifeEnabled: true,
+        lifeDensity: 1,
+        timeSpeed: 4,
+      });
+      runtime.setMode("ride");
+      let travel = 0;
+      let furthest = 0;
+      let maxStep = 0;
+      for (let frame = 0; frame < 810 && !getLifeStatus().rideEnded; frame++) {
+        if (frame === 120) {
+          const stop = camera.position.clone();
+          state.setRidePaused(true);
+          runtime.update(1 / 30, 30, true);
+          expect(camera.position.equals(stop)).toBe(true);
+          state.setRidePaused(false);
+        }
+        if (frame === 260 || frame === 320) setConfidenceVisible(frame === 260);
+        const { x, z } = camera.position;
+        runtime.update(1 / 30, 30, true);
+        const step = Math.hypot(camera.position.x - x, camera.position.z - z);
+        maxStep = Math.max(maxStep, step);
+        travel += step;
+        furthest = Math.max(furthest, Math.hypot(camera.position.x, camera.position.z));
+      }
+      expect(runtime.simulation.diagnostics.agentCount).toBeGreaterThan(0);
+      expect(getLifeStatus().rideEnded).toBe(true);
+      expect(travel).toBeCloseTo(399, 0);
+      expect(maxStep).toBeLessThanOrEqual(16 / 30 + 1e-6);
+      expect(furthest).toBeLessThanOrEqual(300);
+      runtime.setMode(null);
+      expect(getLifeStatus().rideEnded).toBe(false);
+    } finally {
+      runtime.dispose();
+      useAppStore.setState(state, true);
+      setConfidenceVisible(inspecting);
+      updateLifeStatus(status);
+    }
+  }, 20000);
 
   it("identifies the illustrated cinema at its entrance and vaulted hall only in street presentation", () => {
     const { factory, dispose } = sharedMaterials();

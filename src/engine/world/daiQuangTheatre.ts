@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import type { FocalLandmarks } from "@/world/enrichment/focalLandmarks";
-import type { PlannedInfillBuilding, UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
+import type { UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
 import { createTheatreShell } from "./theatreShell";
 import { pushFaceBox, resolveOutwardFace, type DetailBox } from "./focalDetails";
 import type { LandmarkSign } from "./landmarkSigns";
@@ -138,13 +138,13 @@ function addAuditorium({ hall, vaultRise }: FocalLandmarks, details: DetailBox[]
 }
 
 function addAdjacentShops(
-  portal: PlannedInfillBuilding,
+  portal: FocalLandmarks["portal"],
   infill: UrbanInfillPlan,
   details: DetailBox[],
 ) {
   const [x, z] = portal.facadeFrontCenter;
   for (const item of infill.items) {
-    if (item === portal || item.roadId !== portal.roadId) continue;
+    if (item.roadId !== portal.roadId || portal.matches(item)) continue;
     const [shopX, shopZ] = item.facadeFrontCenter;
     if (Math.hypot(shopX - x, shopZ - z) > (item.width + portal.width) / 2 + 0.5) continue;
     const neighbor = resolveOutwardFace(item.geometry, 1, 0);
@@ -189,24 +189,15 @@ function addAdjacentShops(
 
 function addMarquee(
   plan: FocalLandmarks,
-  infill: UrbanInfillPlan,
+  infill: UrbanInfillPlan | null | undefined,
   details: DetailBox[],
   signs: LandmarkSign[],
   bulbs: DetailBox[],
 ) {
-  const { lobby } = plan;
-  const end = lobby.x + lobby.width / 2;
-  const portal = infill.items.find(({ center, outwardNormal, depth, width }) => {
-    const [nx, nz] = outwardNormal;
-    const dx = center[0] - end;
-    const dz = center[1] - lobby.z;
-    const gap = dx * nx + dz * nz - depth / 2;
-    return nx > 0.9 && gap >= 0 && gap < lobby.depth && Math.abs(dx * nz - dz * nx) < width / 2;
-  });
-  if (!portal) return null;
+  const { portal } = plan;
   const face = resolveOutwardFace(portal.geometry, 1, 0)!;
   const rear = resolveOutwardFace(portal.geometry, -1, 0)!;
-  addAdjacentShops(portal, infill, details);
+  if (infill) addAdjacentShops(portal, infill, details);
 
   const span = face.length;
   const brass = "#e8ba61";
@@ -225,7 +216,7 @@ function addMarquee(
   panel(0, 5.9, 0.19, 0.36, span * 0.87, 4.8, brass);
   for (const side of [-1, 1]) {
     panel(side * span * 0.44, 4.6, 0.18, 0.48, 0.38, 9.2, brass);
-    panel(side * span * 0.44, 4.65, 0.48, 0.57, 0.12, 8.65, "#ffebad");
+    panel(side * span * 0.44, 4.65, 0.48, portal.trimDepth, 0.12, 8.65, "#ffebad");
     panel(side * span * 0.29, 1.6, 0.32, 0.4, 0.11, 3.2, brass);
     const along = side * span * 0.19;
     panel(along, 1.55, 0.33, 0.46, 0.93, 1.52, enamel);
@@ -289,7 +280,7 @@ function addMarquee(
     ink: "#5c3628",
     ground: "#f5d987",
   });
-  return { face, rear };
+  return { face, rear, needsBody: !infill?.items.some(portal.matches) };
 }
 
 export function addDaiQuangTheatre(
@@ -334,6 +325,6 @@ export function addDaiQuangTheatre(
       });
     }
   }
-  const entrance = infill ? addMarquee(plan, infill, details, signs, bulbs) : null;
+  const entrance = addMarquee(plan, infill, details, signs, bulbs);
   return createTheatreShell(plan, profile, entrance, disposables);
 }

@@ -184,6 +184,7 @@ export const useAppStore = create<AppState>((set) => ({
   setViewMode: (viewMode) =>
     set((state) => ({
       viewMode,
+      ridePaused: viewMode === "ride" && state.viewMode === "ride" && state.ridePaused,
       // A long private-world perspective can hit OrbitControls' distance cap;
       // Plan begins at its own 1× core, without resetting an active Plan zoom.
       zoom: viewMode === "topdown" && state.viewMode !== "topdown" ? 1 : state.zoom,

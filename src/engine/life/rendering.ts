@@ -696,7 +696,11 @@ const setYawScaleMatrixAt = (
   arr[o + 15] = 1;
 };
 
-export function createLifeRenderer(sim: LifeSimulation, initialTier?: LifeTier): LifeRenderer {
+export function createLifeRenderer(
+  sim: LifeSimulation,
+  initialTier?: LifeTier,
+  hiddenVehicles?: Uint8Array,
+): LifeRenderer {
   const group = new THREE.Group();
   group.name = "life-renderer";
   group.userData["nonPickable"] = true;
@@ -859,7 +863,7 @@ export function createLifeRenderer(sim: LifeSimulation, initialTier?: LifeTier):
     let totalInstances = 0;
 
     for (const agent of sim.agents) {
-      if (!agent.active || agent.fade < 0.05) continue;
+      if (!agent.active || agent.fade < 0.05 || hiddenVehicles?.[agent.id]) continue;
       const ki = KIND_INDEX[agent.kind];
       const idx = counts[ki]!;
       if (idx >= limit) continue;

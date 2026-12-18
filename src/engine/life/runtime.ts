@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import type { MassingPlan } from "@/world/enrichment/planMassing";
-import { planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
+import { estimatedStreetSolids } from "@/world/enrichment/focalLandmarks";
 import type { WorldData } from "@/world/schema";
 import { useAppStore } from "@/state/appStore";
 import {
@@ -12,7 +12,7 @@ import {
 import { LIFE_DIMENSIONS } from "./dimensions";
 import { createLifeRenderer } from "./rendering";
 import { createPovController } from "./pov";
-import type { CollisionBox } from "./collision";
+import type { TrafficObstacle } from "./collision";
 import { isConfidenceVisible } from "@/world/featureSelection";
 import { updateLifeStatus } from "./session";
 
@@ -36,7 +36,6 @@ export function createLifeRuntime(options: {
     options.massingPlan,
     options.tier,
   );
-  const rendering = createLifeRenderer(simulation, options.tier);
   let disposed = false;
   let transitioning = false;
   let currentTier: LifeTier = options.tier ?? "mid";
@@ -44,20 +43,26 @@ export function createLifeRuntime(options: {
     typeof options.reducedMotion === "function" ? options.reducedMotion() : options.reducedMotion;
   const isReducedMotion = () =>
     typeof options.reducedMotion === "function" ? options.reducedMotion() : manualReducedMotion;
-  const obstaclePool: CollisionBox[] = Array.from({ length: 2000 }, () => ({
+  const obstaclePool = Array.from({ length: 2000 }, () => ({
+    minY: 0,
+    maxY: 0,
+    vehicle: { cos: 0, sin: 0, halfLength: 0, halfWidth: 0 },
     minX: 0,
     maxX: 0,
     minZ: 0,
     maxZ: 0,
   }));
-  const obstacles: CollisionBox[] = [];
+  const hiddenVehicles = new Uint8Array(obstaclePool.length);
+  const rendering = createLifeRenderer(simulation, options.tier, hiddenVehicles);
+  const obstacles: TrafficObstacle[] = [];
   const pov = createPovController({
     dynamicObstacles: obstacles,
     camera: options.camera,
     canvas: options.canvas,
     world: options.world,
     orbitTarget: options.target,
-    reducedMotion: isReducedMotion(),
+    reducedMotion: isReducedMotion,
+    onOrientationChange: (orientation) => updateLifeStatus({ orientation }),
     isInputBlocked: options.isInputBlocked,
     onInvalidate: options.invalidate,
     onStateChange(mode) {
@@ -71,8 +76,9 @@ export function createLifeRuntime(options: {
       options.invalidate();
     },
   });
-  const streetObstacles = planFocalLandmarks(options.world, options.massingPlan)?.boulevard.flatMap(
-    (island) => island.obstacles,
+  const streetObstacles = estimatedStreetSolids(
+    options.world,
+    options.massingPlan ?? options.profile?.massingPlan,
   );
   const settings: LifeSettings = {};
   const cpu = new Float64Array(600);
@@ -88,9 +94,17 @@ export function createLifeRuntime(options: {
   let cpuIndex = 0,
     cpuCount = 0;
   updateLifeStatus({
+    rideEnded: false,
     graphReady: simulation.graph.enabled,
     reason: simulation.graph.disabledReason ?? null,
   });
+  function syncRideStatus() {
+    const { rideEnded } = pov.diagnostics();
+    if (endedStatus.rideEnded !== rideEnded) {
+      endedStatus.rideEnded = rideEnded;
+      updateLifeStatus(endedStatus);
+    }
+  }
   function configure() {
     const state = useAppStore.getState();
     settings.speed = isReducedMotion() ? 0 : state.timeSpeed;
@@ -102,7 +116,7 @@ export function createLifeRuntime(options: {
     settings.festival = state.festival;
     settings.floodLevel = state.floodLevel;
     const inspecting = isConfidenceVisible();
-    if (streetObstacles && settings.hideEstimatedSidewalks !== inspecting) {
+    if (streetObstacles.length && settings.hideEstimatedSidewalks !== inspecting) {
       pov.setObstacles([], inspecting ? [] : streetObstacles);
     }
     settings.hideEstimatedSidewalks = inspecting;
@@ -129,17 +143,22 @@ export function createLifeRuntime(options: {
       configure();
     },
     setMode(mode: "walk" | "ride" | null) {
+      configure();
       transitioning = true;
       pov.setMode(mode);
       transitioning = false;
-      configure();
+      syncRideStatus();
     },
     update(dt: number, fps?: number, deferMatrixSync = false) {
       if (disposed) return;
       configure();
       if (fps !== undefined) settings.fps = fps;
       const started = performance.now();
-      rendering.update(dt, settings, deferMatrixSync);
+      const state = useAppStore.getState();
+      const riding = state.viewMode === "ride";
+      const frozenRide = riding && isReducedMotion();
+      hiddenVehicles.fill(0);
+      rendering.update(dt, settings, deferMatrixSync || frozenRide);
       cpu[cpuIndex] = performance.now() - started;
       cpuIndex = (cpuIndex + 1) % cpu.length;
       cpuCount = Math.min(cpu.length, cpuCount + 1);
@@ -157,30 +176,35 @@ export function createLifeRuntime(options: {
           )
             continue;
           const dims = LIFE_DIMENSIONS[agent.kind];
-          const halfLength = dims.povBoxHalfLength;
-          const halfWidth = dims.povBoxHalfWidth;
-          const c = Math.abs(Math.cos(agent.rotation)),
-            t = Math.abs(Math.sin(agent.rotation));
-          const x = halfLength * c + halfWidth * t,
-            z = halfLength * t + halfWidth * c;
           const box = obstaclePool[count]!;
+          const { vehicle } = box;
+          vehicle.halfLength = dims.povBoxHalfLength * agent.fade;
+          vehicle.halfWidth = dims.povBoxHalfWidth * agent.fade;
+          vehicle.cos = Math.cos(agent.rotation);
+          vehicle.sin = Math.sin(agent.rotation);
+          const c = Math.abs(vehicle.cos);
+          const t = Math.abs(vehicle.sin);
+          const x = vehicle.halfLength * c + vehicle.halfWidth * t;
+          const z = vehicle.halfLength * t + vehicle.halfWidth * c;
           box.minX = agent.x - x;
           box.maxX = agent.x + x;
           box.minZ = agent.z - z;
           box.maxZ = agent.z + z;
           box.minY = agent.y;
-          box.maxY = agent.y + dims.height;
+          box.maxY = agent.y + dims.height * agent.fade;
+          // A frozen vehicle cannot yield. Remove only those crossing the ride from both passes.
+          if (frozenRide && pov.blocksRide(box)) {
+            hiddenVehicles[agent.id] = 1;
+            continue;
+          }
           obstacles[count++] = box;
         }
       obstacles.length = count;
-      const state = useAppStore.getState();
-      pov.pause(state.viewMode === "ride" && (state.ridePaused || state.timeSpeed === 0));
-      pov.update(state.viewMode === "ride" ? dt * state.timeSpeed : dt);
-      const data = pov.diagnostics();
-      if (endedStatus.rideEnded !== data.rideEnded) {
-        endedStatus.rideEnded = data.rideEnded;
-        updateLifeStatus(endedStatus);
-      }
+      if (frozenRide && !deferMatrixSync) rendering.syncMatrices();
+      pov.pause(riding && (state.ridePaused || state.timeSpeed === 0));
+      const steps = riding && state.timeSpeed === 4 ? 4 : 1;
+      for (let step = 0; step < steps; step++) pov.update(dt);
+      syncRideStatus();
     },
     active() {
       const state = useAppStore.getState();

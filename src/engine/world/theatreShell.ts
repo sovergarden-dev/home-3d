@@ -53,7 +53,7 @@ function entranceGeometry(face: FaceFrame) {
 export function createTheatreShell(
   plan: FocalLandmarks,
   profile: THREE.Shape,
-  entrance: { face: FaceFrame; rear: FaceFrame } | null,
+  entrance: { face: FaceFrame; rear: FaceFrame; needsBody: boolean },
   disposables: { dispose(): void }[],
 ) {
   const { hall, lobby, service } = plan;
@@ -80,17 +80,22 @@ export function createTheatreShell(
     cap.translate(wing.x, wing.height + 0.08, wing.z);
     parts.push(paint(body, "#c6b598", wing.height), paint(cap, "#748486", wing.height + 0.16));
   }
-  if (entrance) {
-    const { face, rear } = entrance;
-    const width = lobby.depth * 0.85;
-    const end = lobby.x + lobby.width / 2;
-    const reach = (rear.midX - end + (Math.abs(rear.ex) * width) / 2) / -rear.nx;
-    const connector = new THREE.BoxGeometry(width, 0.32, reach);
-    connector.translate(0, lobby.height - 0.17, reach / 2);
-    connector.rotateY(Math.atan2(rear.nx, rear.nz));
-    connector.translate(rear.midX, 0, rear.midZ);
-    parts.push(...entranceGeometry(face), paint(connector, "#748486", lobby.height));
+  const { face, rear, needsBody } = entrance;
+  if (needsBody) {
+    const { width, height, depth, center } = plan.portal;
+    const body = new THREE.BoxGeometry(width, height, depth);
+    body.rotateY(Math.atan2(face.nx, face.nz));
+    body.translate(center[0], height / 2, center[1]);
+    parts.push(paint(body, "#dfdcd4", height));
   }
+  const width = lobby.depth * 0.85;
+  const end = lobby.x + lobby.width / 2;
+  const reach = (rear.midX - end + (Math.abs(rear.ex) * width) / 2) / -rear.nx;
+  const connector = new THREE.BoxGeometry(width, 0.32, reach);
+  connector.translate(0, lobby.height - 0.17, reach / 2);
+  connector.rotateY(Math.atan2(rear.nx, rear.nz));
+  connector.translate(rear.midX, 0, rear.midZ);
+  parts.push(...entranceGeometry(face), paint(connector, "#748486", lobby.height));
 
   // One draw and one pick target for the complete illustration, separate from the infill shells.
   const geometry = mergeGeometries(parts);

@@ -5,7 +5,12 @@ import { LifeControls, PovControls } from "@/components/overlay/LifeControls";
 import { MapControls } from "@/components/overlay/MapControls";
 import { createLifeRuntime } from "@/engine/life/runtime";
 import { useAppStore } from "@/state/appStore";
-import { bindLifeCommands, resetLifeSession, type LifeCommand } from "@/engine/life/session";
+import {
+  bindLifeCommands,
+  resetLifeSession,
+  updateLifeStatus,
+  type LifeCommand,
+} from "@/engine/life/session";
 import { road, world } from "./fixtures/p9-longrun-world";
 const initial = useAppStore.getState();
 beforeEach(() => {
@@ -39,7 +44,7 @@ describe("P9 presentation controls", () => {
       ),
     ).toBe(false);
   });
-  it("always offers ride pause and exit, orientation opt-in is a command not a stored sensor", () => {
+  it("offers pause and exit during a ride, orientation opt-in is a command not a stored sensor", () => {
     const commands: LifeCommand[] = [];
     bindLifeCommands((command) => commands.push(command));
     useAppStore.setState({ viewMode: "ride", ridePaused: false });
@@ -54,6 +59,12 @@ describe("P9 presentation controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "Thoát POV" }));
     expect(useAppStore.getState().viewMode).toBe("diorama");
     expect(screen.queryByRole("button", { name: "Thoát POV" })).not.toBeInTheDocument();
+    act(() => useAppStore.getState().setViewMode("ride"));
+    expect(useAppStore.getState().ridePaused).toBe(false);
+    expect(screen.getByRole("button", { name: "Tạm dừng chuyến" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
   });
   it("uses real-world route copy instead of synthetic destination when bound to home world source", () => {
     useAppStore.setState({ viewMode: "ride", ridePaused: false });
@@ -62,6 +73,17 @@ describe("P9 presentation controls", () => {
       screen.getByText("Tuyến mô phỏng · không phải đường tới chợ/trường thật"),
     ).toBeInTheDocument();
   });
+  it("announces arrival and keeps exit available without offering to pause a finished ride", () => {
+    useAppStore.getState().setViewMode("ride");
+    render(<PovControls worldSource="home" />);
+    act(() => updateLifeStatus({ rideEnded: true }));
+    expect(screen.getByRole("status")).toHaveTextContent("Đã đến cuối tuyến mô phỏng");
+    expect(screen.queryByRole("button", { name: "Tạm dừng chuyến" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/luôn có thể tạm dừng/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Thoát POV" }));
+    expect(useAppStore.getState().viewMode).toBe("diorama");
+  });
+
   it("virtual movement releases on pointer cancel and unmount", () => {
     const commands: LifeCommand[] = [];
     bindLifeCommands((command) => commands.push(command));

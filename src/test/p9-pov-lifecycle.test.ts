@@ -145,6 +145,143 @@ describe("P9 POV lifecycle", () => {
     controller.dispose();
   });
 
+  it("waits on the route when traffic crosses the camera, then resumes without a jump", () => {
+    const camera = new THREE.PerspectiveCamera();
+    const traffic = [{ minX: 4, maxX: 6, minZ: -1, maxZ: 1 }];
+    const pov = createPovController({
+      camera,
+      canvas: canvasStub(),
+      world,
+      dynamicObstacles: traffic,
+    });
+    try {
+      pov.setMode("ride");
+      for (let i = 0; i < 25; i++) pov.update(0.1);
+      expect(camera.position.x).toBeCloseTo(3.65, 3);
+      traffic[0]!.minX = 1;
+      pov.update(0.1);
+      expect(camera.position.z).toBe(0);
+      expect(camera.position.x).toBeCloseTo(3.65, 3);
+      expect(pov.diagnostics().rideEnded).toBe(false);
+      traffic.length = 0;
+      const stop = camera.position.x;
+      pov.pause();
+      pov.update(0.1);
+      expect(camera.position.x).toBe(stop);
+      pov.pause(false);
+      for (let i = 0; i < 30; i++) {
+        const previous = camera.position.x;
+        pov.update(0.1);
+        expect(camera.position.x - previous).toBeGreaterThanOrEqual(0);
+        expect(camera.position.x - previous).toBeLessThanOrEqual(0.400001);
+      }
+      expect(pov.diagnostics().rideEnded).toBe(true);
+      expect(camera.position.x).toBeCloseTo(10);
+      pov.setMode("walk");
+      expect(pov.diagnostics().rideEnded).toBe(false);
+      expect(pov.diagnostics().rideLabel).toBeNull();
+    } finally {
+      pov.dispose();
+    }
+  });
+
+  it.each([
+    {
+      wallX: -0.24,
+      wallZ: -0.24,
+      start: 0.01475,
+      obstacle: { minX: 3, maxX: 4, minZ: -1, maxZ: 1 },
+      stop: 2.65,
+    },
+    {
+      wallX: -0.24,
+      wallZ: -0.24,
+      start: 0.01475,
+      obstacle: { minX: 0.15, maxX: 0.2, minZ: 0.336, maxZ: 1 },
+      stop: 0.052,
+    },
+    {
+      wallX: 0.15,
+      wallZ: -0.336,
+      start: 0.248,
+      obstacle: { minX: 3, maxX: 4, minZ: -1, maxZ: 1 },
+      stop: 2.65,
+    },
+  ])(
+    "clears the starting wall at $start m and stops at $stop m",
+    ({ wallX, wallZ, start, obstacle, stop }) => {
+      const camera = new THREE.PerspectiveCamera();
+      const pov = createPovController({
+        camera,
+        canvas: canvasStub(),
+        world,
+        obstacles: [{ minX: -2, maxX: wallX, minZ: -2, maxZ: wallZ }, obstacle],
+      });
+      try {
+        pov.setMode("ride");
+        expect(pov.diagnostics().rideEnded).toBe(false);
+        expect(camera.position.x).toBeCloseTo(start, 3);
+        expect(camera.position.z).toBe(0);
+        for (let tick = 0; tick < 20; tick++) pov.update(0.1);
+        expect(pov.diagnostics().rideEnded).toBe(true);
+        expect(camera.position.x).toBeCloseTo(stop, 3);
+      } finally {
+        pov.dispose();
+      }
+    },
+  );
+
+  it("starts inside the playable part of a road that enters through the package boundary", () => {
+    const camera = new THREE.PerspectiveCamera();
+    const scene: WorldData = {
+      ...world,
+      manifest: {
+        ...world.manifest,
+        chunks: [{ localId: "c", bounds: [-0.34, -2, 12, 2], tier: "core" }],
+      },
+    };
+    const pov = createPovController({ camera, canvas: canvasStub(), world: scene });
+    try {
+      pov.setMode("ride");
+      expect(camera.position.x).toBeCloseTo(0.01);
+      expect(pov.diagnostics().rideEnded).toBe(false);
+      for (let tick = 0; tick < 40; tick++) pov.update(0.1);
+      expect(pov.diagnostics().rideEnded).toBe(true);
+      expect(camera.position.x).toBeCloseTo(10);
+    } finally {
+      pov.dispose();
+    }
+  });
+
+  it("finishes a clipped first segment and rechecks the remaining ride on layer changes", () => {
+    const camera = new THREE.PerspectiveCamera();
+    const scene: WorldData = {
+      ...world,
+      manifest: {
+        ...world.manifest,
+        chunks: [{ localId: "c", bounds: [-5, -5, 8, 5], tier: "core" }],
+      },
+    };
+    const pov = createPovController({ camera, canvas: canvasStub(), world: scene });
+    try {
+      pov.setMode("ride");
+      for (let i = 0; i < 30; i++) pov.update(0.1);
+      expect(camera.position.x).toBeCloseTo(7.65, 3);
+      expect(pov.diagnostics().rideEnded).toBe(true);
+      pov.setMode(null);
+      pov.setMode("ride");
+      pov.update(0.1);
+      const start = camera.position.x;
+      pov.setObstacles([{ minX: 4, maxX: 5, minZ: -2, maxZ: 2 }]);
+      expect(camera.position.x).toBe(start);
+      for (let i = 0; i < 30; i++) pov.update(0.1);
+      expect(camera.position.x).toBeCloseTo(3.65, 3);
+      expect(pov.diagnostics().rideEnded).toBe(true);
+    } finally {
+      pov.dispose();
+    }
+  });
+
   it.each(["walk", "ride"] as const)(
     "uses the configured observer span for dynamic obstacle callbacks in %s mode",
     (mode) => {
@@ -174,6 +311,68 @@ describe("P9 POV lifecycle", () => {
     },
   );
 
+  it("starts walking on the first key and releases movement even after focus moves to a control", () => {
+    const canvas = canvasStub();
+    canvas.tabIndex = 0;
+    const control = document.createElement("button");
+    document.body.append(control, canvas);
+    const camera = new THREE.PerspectiveCamera();
+    const pov = createPovController({ camera, canvas, world });
+    try {
+      control.focus();
+      pov.setMode("walk");
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "w", bubbles: true }),
+      );
+      pov.update(0.1);
+      expect(camera.position.x).toBeGreaterThan(0);
+      const stop = camera.position.clone();
+      control.focus();
+      control.dispatchEvent(new KeyboardEvent("keyup", { key: "w", bubbles: true }));
+      pov.update(0.1);
+      expect(camera.position.equals(stop)).toBe(true);
+      const shortcut = new KeyboardEvent("keydown", {
+        key: "s",
+        ctrlKey: true,
+        cancelable: true,
+        bubbles: true,
+      });
+      canvas.dispatchEvent(shortcut);
+      expect(shortcut.defaultPrevented).toBe(false);
+    } finally {
+      pov.dispose();
+      control.remove();
+      canvas.remove();
+    }
+  });
+
+  it("ends opt-in tilt on arrival or when switching directly from riding to walking", async () => {
+    vi.stubGlobal("DeviceOrientationEvent", class {});
+    const camera = new THREE.PerspectiveCamera();
+    const onOrientationChange = vi.fn();
+    const pov = createPovController({ camera, canvas: canvasStub(), world, onOrientationChange });
+    try {
+      pov.setMode("ride");
+      expect(await pov.requestOrientationPermission()).toBe("granted");
+      pov.setMode("walk");
+      pov.update(0);
+      window.dispatchEvent(
+        Object.assign(new Event("deviceorientation"), { alpha: 0, beta: 0, gamma: 20 }),
+      );
+      expect(pov.active()).toBe(false);
+      expect(onOrientationChange).toHaveBeenLastCalledWith("off");
+      pov.setMode("ride");
+      await pov.requestOrientationPermission();
+      expect(onOrientationChange).toHaveBeenLastCalledWith("granted");
+      for (let i = 0; i < 40; i++) pov.update(0.1);
+      expect(pov.diagnostics().rideEnded).toBe(true);
+      expect(onOrientationChange).toHaveBeenLastCalledWith("off");
+    } finally {
+      pov.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("does not reattach orientation after stop while permission is pending", async () => {
     let resolve!: (value: "granted" | "denied") => void;
     const listeners = new Map<string, EventListener>();
@@ -188,11 +387,13 @@ describe("P9 POV lifecycle", () => {
       removeEventListener: (type: string) => listeners.delete(type),
     } as unknown as Window;
     const samples: number[] = [];
-    const controller = createOrientationController(() => samples.push(1), suppliedWindow);
+    const onStatus = vi.fn();
+    const controller = createOrientationController(() => samples.push(1), suppliedWindow, onStatus);
     const pending = controller.start();
     controller.stop();
     resolve("granted");
     expect(await pending).toBe("denied");
+    expect(onStatus.mock.calls).toEqual([["off"]]);
     listeners.get("deviceorientation")?.(new Event("deviceorientation"));
     expect(samples).toHaveLength(0);
     controller.dispose();
