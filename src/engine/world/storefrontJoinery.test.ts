@@ -142,7 +142,28 @@ describe("surveyed street openings", () => {
         expect(gap).toBeGreaterThanOrEqual(-1e-6);
         expect(gap).toBeLessThan(0.05);
       }
+      const landings = world.group.getObjectByName("focal-streetscape:landings");
       if (illustrated) {
+        if (!(landings instanceof THREE.Mesh)) throw new Error("Missing crossing landings");
+        expect(landings.material.depthTest).toBe(true);
+        expect(landings.material.polygonOffset).toBe(true);
+        expect(landings.material.polygonOffsetFactor).toBe(stripes.material.polygonOffsetFactor);
+        expect(landings.material.polygonOffsetUnits).toBe(stripes.material.polygonOffsetUnits);
+        const paved = (point: THREE.Vector2) => {
+          ray.set(new THREE.Vector3(point.x, 1, point.y), down);
+          return ray.intersectObject(landings).length > 0;
+        };
+        for (const { center, halfX, halfZ } of stripeFootprints) {
+          for (const across of [-1, 1]) {
+            for (const along of [-1, 1]) {
+              const corner = center
+                .clone()
+                .addScaledVector(halfX, across)
+                .addScaledVector(halfZ, along);
+              expect(paved(corner)).toBe(false);
+            }
+          }
+        }
         const roads = HOME_NEIGHBORHOOD.roads;
         const crossing = (way: number) =>
           roads.find((road) => road.localId.includes(`-way-${way}-`))!.polylineENU;
@@ -163,14 +184,38 @@ describe("surveyed street openings", () => {
         const bank = HOME_NEIGHBORHOOD.buildings.find(
           (b) => b.localId === "building-focal-corner-nw",
         )!;
-        const eastWall = surfaceBounds(bank.geometry).maxX;
+        const { maxX: eastWall, minZ, maxZ } = surfaceBounds(bank.geometry);
+        for (let z = minZ; z < maxZ; z += 0.25) {
+          expect(paved(new THREE.Vector2(eastWall + 0.8, z))).toBe(true);
+        }
         const start = new THREE.Vector2(...path[0]!);
         const direction = new THREE.Vector2(...path[2]!).sub(start).normalize();
         const north = stripeFootprints.filter(
           ({ center }) => Math.abs(direction.cross(center.clone().sub(start))) < 0.01,
         );
         expect(north).toHaveLength(21);
-        for (const { x, z } of JUNCTION_SIGNALS) {
+        const normal = new THREE.Vector2(-direction.y, direction.x);
+        for (const side of [-1, 1]) {
+          const node = side === -1 ? start : new THREE.Vector2(...path[2]!);
+          const approach = node.clone().addScaledVector(direction, side * 5.35);
+          for (const offset of [-0.99, 0.27]) {
+            expect(paved(approach.clone().addScaledVector(normal, offset))).toBe(true);
+          }
+          for (const arm of [crossing(706575585)[1], crossing(720034787).at(-2)]) {
+            expect(paved(new THREE.Vector2(arm![0], arm![1] + side * 4.45))).toBe(true);
+          }
+        }
+        for (const [index, { x, z }] of JUNCTION_SIGNALS.entries()) {
+          for (const dx of [-1, 1]) {
+            for (const dz of [-1, 1]) {
+              const corner = new THREE.Vector2(
+                x + (dx * SIGNAL_BASE_WIDTH) / 2,
+                z + (dz * SIGNAL_BASE_WIDTH) / 2,
+              );
+              const edge = `${dz < 0 ? "north" : "south"}${dx < 0 ? "west" : "east"}`;
+              expect(paved(corner), `Signal ${index + 1}, ${edge} corner`).toBe(true);
+            }
+          }
           const half = SIGNAL_BASE_WIDTH / 2 + 0.25;
           const base = {
             center: new THREE.Vector2(x, z),
@@ -185,10 +230,23 @@ describe("surveyed street openings", () => {
             ...north.map(({ center, halfX }) => center.distanceTo(midpoint) - halfX.length()),
           );
           expect(clearance).toBeGreaterThan(0.75);
+          for (const offset of [-0.99, 0.27]) {
+            expect(paved(midpoint.clone().addScaledVector(normal, offset))).toBe(true);
+          }
         }
         const nearest = Math.min(...north.map(({ center }) => center.x - eastWall));
         expect(nearest).toBeGreaterThan(0.6);
         expect(nearest).toBeLessThan(2.5);
+        const kiosk = HOME_NEIGHBORHOOD.buildings.find(
+          (b) => b.localId === "building-focal-corner-ne",
+        )!;
+        const kioskWall = surfaceBounds(kiosk.geometry).minX;
+        const lastPaint = Math.max(
+          ...north.map(
+            ({ center, halfX, halfZ }) => center.x + Math.abs(halfX.x) + Math.abs(halfZ.x),
+          ),
+        );
+        expect(kioskWall - lastPaint).toBeGreaterThan(2);
         const crossed = new Set<string>();
         for (const { center, halfX } of north) {
           const left = center.clone().sub(halfX).toArray();
@@ -217,6 +275,12 @@ describe("surveyed street openings", () => {
             "road-osm-300m-primary-way-1486203687-e187516186",
           ]),
         );
+        world.setConfidenceVisible(true);
+        expect(visibleInScene(world.group, landings)).toBe(false);
+        world.setConfidenceVisible(false);
+        expect(visibleInScene(world.group, landings)).toBe(true);
+      } else {
+        expect(landings).toBeUndefined();
       }
       const dash = new THREE.Matrix4();
       const point = new THREE.Vector3();

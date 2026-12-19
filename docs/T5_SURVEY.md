@@ -28,6 +28,7 @@ Nếu còn thời gian, nối các dải ảnh dọc bốn hướng ra khỏi gi
 
 - Từ hai vỉa hè, chụp toàn cảnh lối sang đường theo cả hai hướng. Đánh dấu trên sơ đồ điểm hạ vỉa, mép vạch đầu và cuối, vị trí cột đèn và chỗ xe thường dừng. Ghi riêng phần bị xe che.
 - Quan sát xem giữa các phần đường có đảo chờ, khoảng sơn trống hay vạch liên tục. Ghi bề rộng lối thực sự đi được ở đầu phía ngân hàng, đầu phía ki-ốt và hai góc đối diện. Chỉ đo từ nơi được phép tiếp cận.
+- Ở mỗi góc, ghi vị trí chân đèn so với mép lát, chỗ hạ vỉa và dải gạch nổi nếu có. Phía ki-ốt, đo từ góc vạch gần cửa nhất tới mặt cửa, ghi riêng vật cản khi cửa mở. Phía ngân hàng, kiểm tra lối đi có liên tục đến nhà kế bên hay không.
 - Ghi thời điểm đèn đổi màu trong ba chu kỳ liên tiếp, đèn riêng cho người đi bộ nếu có và hướng xe còn được phép rẽ. Ghi người đi hết một lượt hay chờ giữa đường. Đối chiếu riêng giờ thường và giờ đông xe nếu có thể.
 
 ## Phiếu ghi cho từng điểm

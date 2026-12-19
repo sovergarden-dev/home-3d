@@ -10,7 +10,8 @@ import {
 } from "@/world/enrichment/focalLandmarks";
 import type { UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
 import { addDaiQuangTheatre } from "./daiQuangTheatre";
-import { layJunctionPaint, laySourcePaint } from "./focalCrossings";
+import { crossingDepthBias, layJunctionPaint, laySourcePaint } from "./focalCrossings";
+import { buildCrossingLandings } from "./crossingLandings";
 import { addIntersectionFacades } from "./intersectionFacades";
 import { addBoulevard, addSouthMedian } from "./boulevardMeshes";
 import { buildStreetTrees, type StreetTree } from "./streetTrees";
@@ -413,6 +414,7 @@ export function createFocalStreetscape(
   disposables: Disposable[],
   landmarks: FocalLandmarks | null = null,
   infill?: UrbanInfillPlan | null,
+  pavingTexture?: THREE.Texture | null,
 ): FocalStreetscapeBundle | null {
   const byId = new Map(world.buildings.map((building) => [building.localId, building]));
   const home = byId.get("building-focal-home");
@@ -978,8 +980,21 @@ export function createFocalStreetscape(
   }
 
   const foliage: DetailBox[] = [];
-  if (landmarks) layJunctionPaint(details, world.roads);
-  else laySourcePaint(details);
+  if (landmarks) {
+    const crossings = layJunctionPaint(details, world.roads);
+    const geometry = buildCrossingLandings(crossings, byId);
+    const material = new THREE.MeshLambertMaterial({
+      vertexColors: true,
+      map: pavingTexture ?? null,
+      ...crossingDepthBias,
+    });
+    const landings = new THREE.Mesh(geometry, material);
+    landings.name = "focal-streetscape:landings";
+    landings.receiveShadow = true;
+    landings.userData["nonPickable"] = true;
+    group.add(landings);
+    disposables.push(geometry, material);
+  } else laySourcePaint(details);
 
   const sourceDetailCount = details.length;
   const bulbs: DetailBox[] = [];
