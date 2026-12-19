@@ -7,7 +7,7 @@ import type { UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
 import { addDaiQuangTheatre } from "./daiQuangTheatre";
 import { layJunctionPaint, laySourcePaint } from "./focalCrossings";
 import { addIntersectionFacades } from "./intersectionFacades";
-import { addBoulevard } from "./boulevardMeshes";
+import { addBoulevard, addSouthMedian } from "./boulevardMeshes";
 import { buildStreetTrees, type StreetTree } from "./streetTrees";
 import {
   addEasternFrontages,
@@ -15,7 +15,7 @@ import {
   EAST_BANK_REAR,
   EAST_GLASS_FRONT,
 } from "./easternFrontages";
-import { addLandmarkSigns, type LandmarkSign } from "./landmarkSigns";
+import { addLandmarkSigns, type EntranceLight, type LandmarkSign } from "./landmarkSigns";
 import {
   createSignCanvasTexture,
   pushFaceBox,
@@ -24,6 +24,7 @@ import {
   type FaceFrame,
 } from "./focalDetails";
 import { assessWallHeight } from "@/world/wallHeight";
+import { addIntersectionInfill } from "./intersectionInfill";
 
 export const HANDCRAFTED_FOCAL_BUILDING_IDS = new Set([
   "building-focal-home",
@@ -953,47 +954,6 @@ export function createFocalStreetscape(
   }
 
   const foliage: DetailBox[] = [];
-  // Planted median strip along South Châu Văn Liêm (strictly South of z = 44.5 to clear junction & alley link)
-  for (let i = 0; i < 6; i += 1) {
-    const z0 = 46 + i * 14.5;
-    const z1 = z0 + 13.0;
-    const t0 = (z0 - 39.9) / 105.3;
-    const t1 = (z1 - 39.9) / 105.3;
-    const x0 = -13.87 + 16.87 * t0;
-    const x1 = -13.87 + 16.87 * t1;
-    const midX = (x0 + x1) * 0.5;
-    const midZ = (z0 + z1) * 0.5;
-    const dx = x1 - x0;
-    const dz = z1 - z0;
-    const len = Math.hypot(dx, dz);
-    const yaw = -Math.atan2(dz, dx);
-    details.push({ x: midX, y: 0.09, z: midZ, sx: len, sy: 0.16, sz: 2.3, yaw, color: "#cfd6ca" });
-    details.push({
-      x: midX,
-      y: 0.16,
-      z: midZ,
-      sx: len - 0.5,
-      sy: 0.09,
-      sz: 1.7,
-      yaw,
-      color: "#4d7845",
-    });
-    if (landmarks && i < 2) {
-      for (let j = -6; j <= 6; j++) {
-        foliage.push({
-          x: midX + (j * dx) / 14,
-          y: 0.35,
-          z: midZ + (j * dz) / 14,
-          sx: 1.45,
-          sy: 0.58 + 0.13 * Math.sin(j * 3.7),
-          sz: 1.55,
-          yaw,
-          color: j % 2 ? "#638d48" : "#577e37",
-        });
-      }
-    }
-  }
-
   if (landmarks) layJunctionPaint(details, world.roads);
   else laySourcePaint(details);
 
@@ -1003,19 +963,29 @@ export function createFocalStreetscape(
     ? addDaiQuangTheatre(landmarks, infill, details, signs, bulbs, disposables)
     : null;
   let streetTrees: THREE.Group | null = null;
+  let recessedLights: EntranceLight[] = [];
   if (landmarks) {
     const trees: StreetTree[] = [];
     addBoulevard(landmarks.boulevard, details, foliage, signs, trees, bulbs);
+    addSouthMedian(landmarks.median, details, foliage);
     addEasternFrontages(landmarks, byId, details, signs, foliage, trees);
     streetTrees = buildStreetTrees(trees, disposables);
     addIntersectionFacades(landmarks, byId, details, signs, foliage);
+    recessedLights = addIntersectionInfill(
+      landmarks.frontages,
+      infill,
+      details,
+      signs,
+      foliage,
+      bulbs,
+    );
     const leaves = new THREE.IcosahedronGeometry(0.5);
     const green = new THREE.MeshLambertMaterial({ flatShading: true });
     const plants = buildDetailInstancedMesh("focal-streetscape:planters", leaves, green, foliage);
     group.add(plants);
     disposables.push(leaves, green, plants);
   }
-  const setLandmarkNight = addLandmarkSigns(signs, group, disposables);
+  const setLandmarkNight = addLandmarkSigns(signs, group, disposables, recessedLights);
   const unitBox = new THREE.BoxGeometry(1, 1, 1);
   const detailMaterial = new THREE.MeshLambertMaterial();
   disposables.push(unitBox, detailMaterial);

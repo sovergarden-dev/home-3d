@@ -982,7 +982,10 @@ function emptyStyledCounts(): Record<StreetSurfaceStyleClass, number> {
 const compareIds = (first: string, second: string) =>
   first < second ? -1 : first > second ? 1 : 0;
 
-export function planProceduralStreetTrim(world: WorldData): ProceduralStreetTrimPlan {
+export function planProceduralStreetTrim(
+  world: WorldData,
+  laneCounts?: ReadonlyMap<string, 1 | 2 | 3>,
+): ProceduralStreetTrimPlan {
   const styledRoadCounts = emptyStyledCounts();
   const countsByKind: Record<ProceduralStreetTrimKind, number> = {
     inferred_sidewalk: 0,
@@ -1127,13 +1130,16 @@ export function planProceduralStreetTrim(world: WorldData): ProceduralStreetTrim
     const roadY = roadDisplayElevation(road);
     const roadRenderY = roadSurfaceRenderElevation(road);
 
+    const mappedLanes = laneCounts?.get(road.localId);
     if (
       structure !== "tunnel" &&
+      mappedLanes !== 1 &&
       width >= 7 &&
       (road.roadClass === "primary" || road.roadClass === "secondary")
     ) {
       const oneWay = road.direction === "forward" || road.direction === "reverse";
-      const offsets = oneWay && width >= 11 ? [-width / 6, width / 6] : [0];
+      const lanes = mappedLanes ?? (oneWay && width >= 11 ? 3 : 2);
+      const offsets = lanes === 3 ? [-width / 6, width / 6] : [0];
       const dashLen = oneWay ? 3.6 : 4.0;
       const gapLen = oneWay ? 5.4 : 5.5;
       const markHalfWidth = oneWay ? 0.08 : 0.09;

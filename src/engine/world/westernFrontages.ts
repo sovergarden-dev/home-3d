@@ -10,7 +10,10 @@ import {
 } from "./focalDetails";
 import type { LandmarkSign } from "./landmarkSigns";
 
-function bankWing({ footprint, height, levels }: FocalLandmarks["bankWing"], details: DetailBox[]) {
+function bankWing(
+  { bankWing: { footprint, height, levels }, frontages }: FocalLandmarks,
+  details: DetailBox[],
+) {
   const walls = footprintWalls(footprint);
   const floor = height / levels;
   const trim = "#d8e0dc";
@@ -20,6 +23,7 @@ function bankWing({ footprint, height, levels }: FocalLandmarks["bankWing"], det
     const bays = Math.max(1, Math.floor(face.length / 3));
     const pitch = face.length / bays;
     for (let level = 0; level < levels; level++) {
+      if (face === walls[4] && floor * level < frontages.loft.maxY) continue;
       const y = floor * level;
       pushFaceBox(details, face, 0, y + 0.18, 0, 0.1, face.length, 0.22, "#758d91");
       for (let i = 0; i < bays; i++) {
@@ -181,7 +185,38 @@ export function addWesternFrontages(
   signs: LandmarkSign[],
   foliage: DetailBox[],
 ) {
-  bankWing(plan.bankWing, details);
+  bankWing(plan, details);
+  const { loft, arcade } = plan.frontages;
+  const balcony = resolveOutwardFace(loft.footprint, 0, 1)!;
+  const recess = resolveOutwardFace(arcade.footprint, 0, 1)!;
+  const lintel = "#894536";
+  const cream = "#e9d5b4";
+  upstairs(details, foliage, balcony, 0, balcony.length, loft.minY, 3, lintel);
+  pushFaceBox(details, balcony, 0, loft.minY, -0.16, 0.35, balcony.length, 0.34, lintel);
+  pushFaceBox(details, balcony, 0, loft.minY - 0.2, -0.08, 0.33, balcony.length, 0.08, cream);
+  const width = recess.length - 0.3;
+  addShopDisplay(details, recess, width * 0.16, 0, width * 0.68);
+  const door = -width * 0.34;
+  pushFaceBox(details, recess, door, 1.29, 0, 0.18, width * 0.32, 2.58, "#294449");
+  for (const side of [-1, 1]) {
+    pushFaceBox(details, recess, door + side * 0.09, 1.18, 0.18, 0.27, 0.045, 0.55, cream);
+    pushFaceBox(details, recess, (side * width) / 2, 1.58, 0, 0.19, 0.17, 3.16, cream);
+    pushFaceBox(
+      details,
+      recess,
+      side * width * 0.24,
+      loft.minY - 0.06,
+      0.56,
+      1.61,
+      0.18,
+      0.12,
+      "#ffeac0",
+    );
+  }
+  pushFaceBox(details, recess, 0, 2.85, 0, 0.22, width, 0.59, lintel);
+  for (let i = -9; i <= 9; i++) {
+    pushFaceBox(details, recess, (i * width) / 20, 2.83, 0.22, 0.245, 0.2, 0.21, cream);
+  }
   const face = resolveOutwardFace(plan.row.footprint, 0, 1);
   if (!face) return;
   const palette = ["#52694e", "#953d32", "#42647c", "#a16d43", "#52726e"];

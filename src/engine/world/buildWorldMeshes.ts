@@ -1,5 +1,5 @@
 import { addFocalCrossings } from "./focalCrossings";
-import { boulevardMarkings } from "./boulevardMeshes";
+import { JUNCTION_LANES } from "@/world/enrichment/boulevard";
 import {
   createMetricExtrudeUVGenerator,
   paintExtrudedShellColors,
@@ -39,7 +39,11 @@ import type {
 } from "@/world/schema";
 import { assessWallHeight } from "@/world/wallHeight";
 import { confidenceColor } from "@/engine/confidence/wallConfidence";
-import { BUILDING_DISPLAY_NAMES, ROAD_DISPLAY_NAMES } from "@/world/neighborhoodLabels";
+import {
+  BUILDING_DISPLAY_NAMES,
+  ROAD_DISPLAY_NAMES,
+  homeFootwayLabel,
+} from "@/world/neighborhoodLabels";
 import { createBuildingLabelBatches } from "@/engine/world/buildingLabels";
 import {
   HANDCRAFTED_FOCAL_BUILDING_IDS,
@@ -1031,16 +1035,17 @@ function createStrip(
 }
 
 const frozenStreetTrimCache = new WeakMap<WorldData, ProceduralStreetTrimPlan>();
+const illustratedStreetTrimCache = new WeakMap<WorldData, ProceduralStreetTrimPlan>();
 
-function getStreetTrimPlan(world: WorldData): ProceduralStreetTrimPlan {
+function getStreetTrimPlan(world: WorldData, illustrated: boolean): ProceduralStreetTrimPlan {
+  const cache = illustrated ? illustratedStreetTrimCache : frozenStreetTrimCache;
+  const cached = cache.get(world);
+  if (cached) return cached;
+  const computed = planProceduralStreetTrim(world, illustrated ? JUNCTION_LANES : undefined);
   if (Object.isFrozen(world) && Object.isFrozen(world.roads) && Object.isFrozen(world.buildings)) {
-    const cached = frozenStreetTrimCache.get(world);
-    if (cached) return cached;
-    const computed = planProceduralStreetTrim(world);
-    frozenStreetTrimCache.set(world, computed);
-    return computed;
+    cache.set(world, computed);
   }
-  return planProceduralStreetTrim(world);
+  return computed;
 }
 
 function createStreetTrimGroup(
@@ -2624,7 +2629,7 @@ export function buildWorldMeshes(
 
     const planLabels: Array<{ text: string; position: Position2 }> = [];
     world.roads.forEach((road) => {
-      const mapped = ROAD_DISPLAY_NAMES[road.localId]?.[lang];
+      const mapped = (homeFootwayLabel(world, road) ?? ROAD_DISPLAY_NAMES[road.localId])?.[lang];
       const fallback =
         road.roadClass === "alley"
           ? lang === "vi"
@@ -2793,10 +2798,8 @@ export function buildWorldMeshes(
     );
     layers.roads.add(estimatedStructureSidewalkGroup);
   }
-  const streetTrimPlan = getStreetTrimPlan(world);
-  const streetQuads = landmarks
-    ? boulevardMarkings(streetTrimPlan.quads, landmarks.boulevard)
-    : streetTrimPlan.quads;
+  const streetTrimPlan = getStreetTrimPlan(world, landmarks !== null);
+  const streetQuads = streetTrimPlan.quads;
   const streetTrimBatch = createStreetTrimGroup(streetQuads, disposables);
   const estimatedStreetStylingGroup = streetTrimBatch.group;
   if (estimatedStreetStylingGroup) {
@@ -2820,12 +2823,7 @@ export function buildWorldMeshes(
     origin: "estimated_procedural",
     styleClasses: activeStyleClasses,
     styledRoadCounts: streetTrimPlan.styledRoadCounts,
-    countsByKind: {
-      ...streetTrimPlan.countsByKind,
-      lane_marking:
-        streetTrimPlan.countsByKind.lane_marking -
-        (streetTrimPlan.quads.length - streetQuads.length),
-    },
+    countsByKind: { ...streetTrimPlan.countsByKind },
     trimMeshCount: streetTrimBatch.mesh ? 1 : 0,
     raisedSidewalkMeshCount:
       (raisedSidewalkBatches.sourceMesh ? 1 : 0) + (raisedSidewalkBatches.estimatedMesh ? 1 : 0),
@@ -2918,6 +2916,33 @@ export function buildWorldMeshes(
           }
         }
       }
+    }
+    if (landmarks) {
+      const joined = new THREE.Group();
+      joined.name = "illustrated-frontages";
+      for (const { featureId, footprint, minY, maxY } of landmarks.frontages.shells) {
+        const porch = featureId === landmarks.tower.corner.localId;
+        const shell = createSurfaceMeshes(
+          footprint,
+          maxY - minY,
+          minY,
+          houseMaterials.wallPlaster,
+          disposables,
+          porch ? "#eddbbb" : saigonWallColorFor(featureId),
+        );
+        shell.name = featureId;
+        shell.userData = {
+          featureId,
+          featureType: "building",
+          origin: "estimated_procedural",
+          confidence: "inferred",
+          estimated: true,
+          ...(porch ? landmarks.tower.selection : {}),
+        };
+        joined.add(shell);
+      }
+      mergeStaticLayer(joined, disposables, estimatedPickProxies, estimatedMergedMeshes);
+      estimatedMassingGroup.add(joined);
     }
     for (const mergedMesh of estimatedMergedMeshes) {
       mergedMesh.userData["origin"] = "estimated_procedural";

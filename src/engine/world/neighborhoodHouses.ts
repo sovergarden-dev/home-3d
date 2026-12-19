@@ -375,6 +375,9 @@ function computeNeighborhoodLayout(
   if (landmarks) {
     const { footprint, height } = landmarks.bankWing;
     indexSurface("illustrated-bank-wing", footprint, 0, height);
+    for (const shell of landmarks.frontages.shells) {
+      indexSurface(shell.featureId, shell.footprint, shell.minY, shell.maxY);
+    }
   }
 
   for (const building of world.buildings) {
@@ -850,6 +853,31 @@ function computeNeighborhoodLayout(
   };
 
   if (landmarks) {
+    const { loft, townhouse, returnShop, southShop, rear, forecourt } = landmarks.frontages;
+    const apron = footprintWalls(forecourt)[1]!;
+    builders.terrace.addMetricRoofPolygon(
+      forecourt,
+      () => 0.012,
+      apron.ex,
+      apron.ez,
+      3.2,
+      3.2,
+      "#b7ac9b",
+    );
+    for (const shell of [loft, townhouse, returnShop, southShop, rear]) {
+      addHouseRoof(
+        {
+          id: shell.featureId,
+          footprint: shell.footprint,
+          baseElevation: 0,
+          wallHeight: shell.maxY,
+          roofType: shell === southShop || shell === rear ? "corrugated" : "flat",
+          wallColor: saigonWallColorFor(shell.featureId),
+          levels: shell === loft || shell === townhouse ? 2 : 1,
+        },
+        builders,
+      );
+    }
     const awning = world.buildings.find((b) => b.localId === "building-focal-north-awning")!;
     addFocalRoof(awning.parts![1]!, builders);
     const glass = world.buildings.find((b) => b.localId === EAST_GLASS_FRONT)!;
@@ -1857,7 +1885,6 @@ function computeNeighborhoodLayout(
     for (let wIdx = 0; wIdx < walls.length; wIdx += 1) {
       const wall = walls[wIdx]!;
       if (!spec.allowWall(wall) || wall.length < 3.2) continue;
-      if (wallBlockedFraction(building.localId, wall, baseY + 1.5) >= 0.65) continue;
       // Floor-slab drip bands and parapet rim molding along exposed rear/side wings.
       for (let f = 1; f <= spec.floors; f += 1) {
         const bandY = baseY + f * floorH - (f === spec.floors ? 0.14 : 0.06);

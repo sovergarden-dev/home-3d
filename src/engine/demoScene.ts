@@ -17,21 +17,19 @@ import { createAtmosphereLayer } from "./atmosphere";
 import { getAstronomy, phaseMoon } from "@/atmosphere/astronomy";
 import { getEffectiveSeason } from "@/atmosphere/calendar";
 import { buildWorldMeshes, type WorldMeshBundle } from "./world/buildWorldMeshes";
-import { groundSurfaceElevation, getCachedRoadSurfaceIndex } from "./world/streetStyling";
+import {
+  getCachedRaisedSidewalkElevationIndex,
+  groundSurfaceElevation,
+  getCachedRoadSurfaceIndex,
+} from "./world/streetStyling";
 import { createSurroundingsMeshes, type SurroundingsMeshes } from "./world/surroundingsMeshes";
 import { createSurroundingsNightLights } from "./world/nightIllumination";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
-import { planMassing, type MassingPlan } from "@/world/enrichment/planMassing";
+import type { MassingPlan } from "@/world/enrichment/planMassing";
 import { planMassingFacades, type MassingFacadePlan } from "@/world/enrichment/planMassingFacades";
 import { getHomeUrbanInfillPlan } from "@/world/enrichment/homeInfill";
 import { planFocalLandmarks, THEATRE_ID } from "@/world/enrichment/focalLandmarks";
-import { clearCrossingLandings } from "@/world/enrichment/boulevard";
-import {
-  createPlacementContext,
-  planSurroundings,
-  type PlacementContext,
-  type SurroundingsPlan,
-} from "@/world/enrichment/planSurroundings";
+import { getHomeMassingPlan, getHomeSurroundingsPlan } from "@/world/enrichment/homeSurroundings";
 import type { DetailTier } from "@/world/enrichment/schema";
 import {
   isConfidenceVisible,
@@ -59,6 +57,8 @@ import { bindCameraPoseReader, type CameraFlyTarget } from "@/world/cameraPreset
 import { clampCameraPose, interpolateCameraPose, type CameraPose } from "@/memories/camera";
 import {
   FOCAL_BUILDING_SUBTITLES,
+  ILLUSTRATED_FRONTAGES,
+  homeFootwayLabel,
   THEATRE_LABEL,
   resolveBuildingDisplayName,
   resolveRoadDisplayName,
@@ -70,37 +70,12 @@ import { runStartupSequence, type StartupOutcome } from "./startupSequence";
 
 const STARTUP_PROGRAM_POLL_MS = 10;
 const STARTUP_PROGRAM_TIMEOUT_MS = 10_000;
-let cachedHomeMassingPlan: MassingPlan | null = null;
 let cachedHomeFacadePlan: MassingFacadePlan | null = null;
-let cachedHomeSurroundingsContext: PlacementContext | null = null;
-const cachedHomeSurroundingsPlans: Partial<Record<DetailTier, SurroundingsPlan>> = {};
-
-function getHomeMassingPlan(): MassingPlan | null {
-  if (!HOME_ENRICHMENT) return null;
-  cachedHomeMassingPlan ??= planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT);
-  return cachedHomeMassingPlan;
-}
 
 function getHomeFacadePlan(massingPlan: MassingPlan | null): MassingFacadePlan | null {
   if (!HOME_ENRICHMENT || !massingPlan) return null;
   cachedHomeFacadePlan ??= planMassingFacades(HOME_NEIGHBORHOOD, HOME_ENRICHMENT, massingPlan);
   return cachedHomeFacadePlan;
-}
-
-function getHomeSurroundingsPlan(tier: DetailTier): SurroundingsPlan | null {
-  if (!HOME_ENRICHMENT) return null;
-  const existing = cachedHomeSurroundingsPlans[tier];
-  if (existing) return existing;
-  cachedHomeSurroundingsContext ??= createPlacementContext(HOME_NEIGHBORHOOD);
-  const computed = planSurroundings(
-    HOME_NEIGHBORHOOD,
-    HOME_ENRICHMENT,
-    tier,
-    cachedHomeSurroundingsContext,
-  );
-  const fitted = clearCrossingLandings(HOME_NEIGHBORHOOD.roads, computed);
-  cachedHomeSurroundingsPlans[tier] = fitted;
-  return fitted;
 }
 
 export interface SceneRuntime {
@@ -449,13 +424,14 @@ export function buildSelectedFeatureInfo(
   if (selection.featureType === "road") {
     const road = world.roads.find((item) => item.localId === selection.featureId);
     if (!road) return null;
+    const footway = homeFootwayLabel(world, road);
     return {
       id: road.localId,
       kind: "road",
-      nameVi: resolveRoadDisplayName(road.localId, road.roadClass, "vi"),
-      nameEn: resolveRoadDisplayName(road.localId, road.roadClass, "en"),
-      roadClass: road.roadClass,
-      ...(typeof road.carriagewayWidth === "number"
+      nameVi: footway?.vi ?? resolveRoadDisplayName(road.localId, road.roadClass, "vi"),
+      nameEn: footway?.en ?? resolveRoadDisplayName(road.localId, road.roadClass, "en"),
+      ...(footway ? {} : { roadClass: road.roadClass }),
+      ...(!footway && typeof road.carriagewayWidth === "number"
         ? { widthMetres: Math.round(road.carriagewayWidth * 10) / 10 }
         : {}),
       provenanceSource: road.provenance.source,
@@ -466,20 +442,21 @@ export function buildSelectedFeatureInfo(
       selection.featureType === "building-part" && selection.parentFeatureId
         ? selection.parentFeatureId
         : selection.featureId;
-    if (
-      targetId === THEATRE_ID &&
-      world === HOME_NEIGHBORHOOD &&
-      selection.estimatedOrigin === "estimated_procedural"
-    ) {
-      return {
-        id: targetId,
-        kind: "building",
-        nameVi: THEATRE_LABEL.name.vi,
-        nameEn: THEATRE_LABEL.name.en,
-        subtitleVi: THEATRE_LABEL.subtitle.vi,
-        subtitleEn: THEATRE_LABEL.subtitle.en,
-        estimated: true,
-      };
+    if (world === HOME_NEIGHBORHOOD && selection.estimatedOrigin === "estimated_procedural") {
+      const theatre = targetId === THEATRE_ID;
+      const name = theatre ? THEATRE_LABEL.name : ILLUSTRATED_FRONTAGES[targetId];
+      if (name) {
+        return {
+          id: targetId,
+          kind: "building",
+          nameVi: name.vi,
+          nameEn: name.en,
+          ...(theatre
+            ? { subtitleVi: THEATRE_LABEL.subtitle.vi, subtitleEn: THEATRE_LABEL.subtitle.en }
+            : {}),
+          estimated: true,
+        };
+      }
     }
     const building = world.buildings.find((item) => item.localId === targetId);
     if (!building) return null;
@@ -921,7 +898,8 @@ export function createDemoScene(
     const startedAt = performance.now();
     const plan = getHomeSurroundingsPlan(tier);
     if (!plan) return;
-    surroundings = createSurroundingsMeshes(plan);
+    surroundings = createSurroundingsMeshes(plan, getCachedRaisedSidewalkElevationIndex(world));
+    surroundings.setInspecting(isConfidenceVisible());
     bundle.layers.trees.add(surroundings.trees);
     bundle.layers.props.add(surroundings.props);
     surroundingsNightLights = createSurroundingsNightLights(plan);
@@ -2197,6 +2175,7 @@ export function createDemoScene(
     if (disposed || inspecting === previousConfidence) return;
     previousConfidence = inspecting;
     worldBundle?.setConfidenceVisible(inspecting);
+    surroundings?.setInspecting(inspecting);
     const { selectedFeature, setSelectedFeature } = useAppStore.getState();
     if (
       selectedFeature?.kind === "building" &&

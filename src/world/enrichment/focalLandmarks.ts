@@ -4,7 +4,8 @@ import type { Building, PolygonGeometry, Position2, RoadSegment, WorldData } fro
 import { computeInfillFrame, type PlannedInfillBuilding } from "./planUrbanInfill";
 import { getHomeUrbanInfillPlan } from "./homeInfill";
 import type { MassingPlan } from "./planMassing";
-import { planBoulevard } from "./boulevard";
+import { planBoulevard, planSouthMedian } from "./boulevard";
+import { planIntersectionInfill } from "./intersectionInfill";
 
 const SHOP_ROW = "building-osm-300m-primary-way-1587327901-088235559b";
 const NORTH_WALL =
@@ -204,6 +205,7 @@ export function planFocalLandmarks(world: WorldData, massing?: MassingPlan | nul
   return {
     row,
     bankWing: planBankWing(bank, shops),
+    frontages: planIntersectionInfill(world, shops, bank, corner, storey),
     bankCorner: planBankCorner(bank),
     shopCount,
     hall,
@@ -212,6 +214,7 @@ export function planFocalLandmarks(world: WorldData, massing?: MassingPlan | nul
     vaultRise,
     tower,
     boulevard,
+    median: planSouthMedian(world.roads),
     portal: theatrePortal(world.roads.find((road) => road.localId === boulevard[0]!.sideRoadId)!),
     northeast,
     kiosk,
@@ -229,6 +232,8 @@ export function estimatedStreetSolids(world: WorldData, massing?: MassingPlan | 
   const solids = [
     { footprint: plan.bankCorner.footprint, minY: 0, maxY: bankWing.bank.wallHeight },
     { footprint: bankWing.footprint, minY: 0, maxY: bankWing.height },
+    ...plan.frontages.shells,
+    ...plan.median.beds,
     { footprint: row.footprint, minY: row.wallHeight / row.levels, maxY: row.wallHeight },
     { footprint: hall.footprint, minY: 0, maxY: hall.height + vaultRise + 0.65 },
     { footprint: lobby.footprint, minY: 0, maxY: lobby.height + 0.22 },

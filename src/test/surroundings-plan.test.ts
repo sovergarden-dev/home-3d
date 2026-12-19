@@ -4,6 +4,14 @@ import path from "node:path";
 import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import { createSurroundingsMeshes } from "@/engine/world/surroundingsMeshes";
+import { footprintWalls } from "@/engine/world/houseGeometry";
+import {
+  getCachedRaisedSidewalkElevationIndex,
+  sampleRaisedSidewalkElevation,
+} from "@/engine/world/streetStyling";
+import { planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
+import { planMassing } from "@/world/enrichment/planMassing";
+import { pointInPolygon } from "@/world/geometry";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { clearCrossingLandings } from "@/world/enrichment/boulevard";
 import {
@@ -53,9 +61,12 @@ function shuffled<T>(items: readonly T[], seed: number): T[] {
 }
 
 describe("planSurroundings determinism", () => {
-  it("keeps the southern crossing landings clear of trees and parked bikes on all tiers", () => {
+  it("keeps the shop door and southern crossing clear of parked bikes on all tiers", () => {
     const world = HOME_NEIGHBORHOOD;
     const context = createPlacementContext(world);
+    const { frontages } = planFocalLandmarks(world, planMassing(world, layer))!;
+    const shop = footprintWalls(frontages.arcade.footprint).find((wall) => wall.nz > 0.9)!;
+    const sidewalks = getCachedRaisedSidewalkElevationIndex(world);
     const crossing = world.roads.find((road) => road.localId.includes("-way-716738900-"))!;
     const start = new THREE.Vector2(...crossing.polylineENU[0]!);
     const span = new THREE.Vector2(...crossing.polylineENU[1]!).sub(start);
@@ -63,7 +74,30 @@ describe("planSurroundings determinism", () => {
     span.normalize();
     for (const tier of tiers) {
       const base = planSurroundings(world, layer, tier, context);
-      const result = clearCrossingLandings(world.roads, base);
+      const result = clearCrossingLandings(world.roads, base, frontages.loft.footprint);
+      const parked = result.props.filter(
+        (item) =>
+          item.kind === "parked_motorbike" &&
+          pointInPolygon(item.position, frontages.loft.footprint),
+      );
+      expect(parked).toHaveLength(4);
+      for (const bike of parked) {
+        const [x, z] = bike.position;
+        const along = (x - shop.midX) * shop.ex + (z - shop.midZ) * shop.ez;
+        expect(along + shop.length / 2 - 0.35).toBeGreaterThan(1.9);
+        expect(
+          rejectReason(context, bike.position, layer.generator.homeExclusionRadius),
+        ).toBeNull();
+        for (const axle of [-0.75, 0.45]) {
+          expect(
+            sampleRaisedSidewalkElevation(
+              sidewalks,
+              x + Math.cos(bike.heading) * axle,
+              z + Math.sin(bike.heading) * axle,
+            ),
+          ).toBeGreaterThan(0.13);
+        }
+      }
       expect(sha(base)).toBe(GOLDEN[tier].sha256);
       const items = [...result.trees, ...result.props];
       expect(items).toHaveLength(base.trees.length + base.props.length);
@@ -320,6 +354,12 @@ describe("surroundings meshes", () => {
         mesh.raycast(new THREE.Raycaster(), hits);
         expect(hits).toHaveLength(0);
       }
+      const props = meshes.props.getObjectByName("surroundings-props:baked") as THREE.InstancedMesh;
+      meshes.setInspecting(true);
+      expect(props.geometry.drawRange.count).toBeGreaterThan(0);
+      expect(props.geometry.drawRange.count).toBeLessThan(props.geometry.index!.count);
+      meshes.setInspecting(false);
+      expect(props.geometry.drawRange.count).toBeGreaterThanOrEqual(props.geometry.index!.count);
       const disposals = meshes.meshes.map((mesh) => vi.spyOn(mesh, "dispose"));
       meshes.dispose();
       meshes.dispose();

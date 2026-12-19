@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { sampleRaisedSidewalkElevation, type RaisedSidewalkElevationIndex } from "./streetStyling";
 import {
   hash01,
   type PlannedProp,
@@ -7,16 +8,12 @@ import {
   type SurroundingsPlan,
 } from "@/world/enrichment/planSurroundings";
 
-/**
- * Instanced renderer for the surroundings plan: one InstancedMesh per (geometry, material) with
- * per-instance colour, so trees add 4 draw calls and street furniture 3, whatever the count.
- * Decorations are non-pickable and are never colliders.
- */
 export interface SurroundingsMeshes {
   trees: THREE.Group;
   props: THREE.Group;
   meshes: THREE.InstancedMesh[];
   instanceCount: number;
+  setInspecting: (inspecting: boolean) => void;
   dispose: () => void;
 }
 
@@ -25,6 +22,7 @@ interface Part {
   color: number | THREE.Color;
 }
 
+const DETAIL_RADIUS = 85;
 const GREENS = [0x2f6341, 0x3e6e4d, 0x4e8249, 0x416b43];
 const BLOSSOMS = [0xc85232, 0x9b5ea2, 0xd9a738];
 const BIKE_COLOURS = [0xb33a3a, 0x2b2b2b, 0x2f5d9b, 0xe6e6e6, 0x9ea4a8, 0x6b2a2a];
@@ -75,25 +73,25 @@ function treeParts(tree: PlannedTree, trunk: Part[], broad: Part[], round: Part[
   const sy = 0.96 + hash01(`tree-sy|${tree.localId}`) * 0.16;
   const sz = 0.88 + hash01(`tree-sz|${tree.localId}`) * 0.24;
   const palmCrownCenter = h * 0.86;
-  const trunkHeight = tree.archetype === "palm" ? palmCrownCenter : h * 0.5;
+  const trunkHeight = tree.archetype === "palm" ? palmCrownCenter : h * 0.66;
   trunk.push({ matrix: compose(x, trunkHeight / 2, z, 0.32, trunkHeight, 0.32), color: 0x5e4632 });
   const green = pick(GREENS, tree.localId);
   switch (tree.archetype) {
     case "broadleaf":
       broad.push({
-        matrix: compose(x, h * 0.68, z, w * sx, w * 0.55 * sy, w * sz, yaw),
+        matrix: compose(x, h * 0.76, z, w * sx, w * 0.58 * sy, w * sz, yaw),
         color: green,
       });
       break;
     case "round":
       round.push({
-        matrix: compose(x, h * 0.7, z, w * 0.9 * sx, w * 0.8 * sy, w * 0.9 * sz, yaw),
+        matrix: compose(x, h * 0.76, z, w * 0.91 * sx, w * 0.66 * sy, w * 0.91 * sz, yaw),
         color: green,
       });
       break;
     case "flowering":
       round.push({
-        matrix: compose(x, h * 0.66, z, w * 0.95 * sx, w * 0.6 * sy, w * 0.95 * sz, yaw),
+        matrix: compose(x, h * 0.73, z, w * 0.95 * sx, w * 0.61 * sy, w * 0.95 * sz, yaw),
         color: green,
       });
       round.push({
@@ -124,6 +122,78 @@ function treeParts(tree: PlannedTree, trunk: Part[], broad: Part[], round: Part[
   }
 }
 
+function parkedMotorbike(
+  prop: PlannedProp,
+  sidewalks: RaisedSidewalkElevationIndex | undefined,
+  boxes: Part[],
+  wheels: Part[],
+) {
+  const {
+    position: [x, z],
+    heading,
+  } = prop;
+  const wheelHeight = (offset: number) =>
+    sidewalks
+      ? (sampleRaisedSidewalkElevation(
+          sidewalks,
+          x + Math.cos(heading) * offset,
+          z + Math.sin(heading) * offset,
+        ) ?? 0)
+      : 0;
+  const rear = -0.75;
+  const front = 0.45;
+  const rearY = wheelHeight(rear);
+  const frontY = wheelHeight(front);
+  const pitch = Math.atan2(frontY - rearY, front - rear);
+  const base = compose(x, rearY - rear * Math.sin(pitch), z, 1, 1, 1, -heading);
+  base.multiply(new THREE.Matrix4().makeRotationZ(pitch));
+  const body = BIKE_COLOURS[prop.variant % BIKE_COLOURS.length]!;
+  const rubber = 0x20242a;
+  const metal = 0xabb1ae;
+  const detailed = Math.hypot(x, z) < DETAIL_RADIUS;
+  for (const axle of [rear, front]) {
+    wheels.push({ matrix: local(base, axle, 0.25, 0, 0.5, 0.5, 0.13), color: rubber });
+    if (detailed) {
+      wheels.push({ matrix: local(base, axle, 0.25, 0, 0.32, 0.32, 0.138), color: metal });
+      wheels.push({ matrix: local(base, axle, 0.25, 0, 0.2, 0.2, 0.144), color: 0x475055 });
+    }
+  }
+  const part = (
+    px: number,
+    py: number,
+    pz: number,
+    width: number,
+    height: number,
+    depth: number,
+    color: number,
+    tilt = 0,
+  ) => {
+    const pose = new THREE.Matrix4().makeRotationZ(tilt);
+    pose.scale(scratch.scale.set(width, height, depth));
+    pose.setPosition(px, py, pz);
+    boxes.push({ matrix: base.clone().multiply(pose), color });
+  };
+  part(-0.37, 0.35, 0, 0.84, 0.15, 0.25, 0x36393b, 0.16);
+  part(-0.49, 0.58, 0, 0.86, 0.27, 0.37, body, -0.15);
+  part(-0.47, 0.77, 0, 0.88, 0.13, 0.36, 0x332c2b, -0.08);
+  part(0.06, 0.34, 0, 0.58, 0.09, 0.36, rubber);
+  part(0.36, 0.62, 0, 0.13, 0.82, 0.15, metal, 0.24);
+  part(0.25, 0.65, 0, 0.19, 0.65, 0.36, body, -0.18);
+  part(0.27, 1, 0, 0.08, 0.08, 0.69, rubber);
+  part(0.32, 1, 0, 0.21, 0.16, 0.33, body);
+  if (!detailed) return;
+  part(0.43, 1, 0, 0.025, 0.105, 0.225, 0xfbeccb);
+  part(-0.93, 0.64, 0, 0.06, 0.105, 0.25, 0xb62517);
+  part(-0.91, 0.49, 0, 0.04, 0.16, 0.2, 0xd6d2bd, 0.18);
+  part(-0.62, 0.31, 0.17, 0.66, 0.12, 0.11, 0x6d7277, -0.19);
+  part(0.46, 0.54, 0, 0.43, 0.065, 0.18, body, -0.09);
+  for (const sign of [-1, 1]) {
+    part(-0.22, 0.17, sign * 0.115, 0.04, 0.36, 0.04, rubber, -0.3);
+    part(0.29, 1.1, sign * 0.26, 0.02, 0.21, 0.02, metal, -0.19);
+    part(0.31, 1.21, sign * 0.26, 0.04, 0.073, 0.12, rubber);
+  }
+}
+
 function propParts(prop: PlannedProp, cylinder: Part[], box: Part[], cone: Part[]) {
   const [x, z] = prop.position;
   const base = compose(x, 0, z, 1, 1, 1, -prop.heading);
@@ -143,15 +213,6 @@ function propParts(prop: PlannedProp, cylinder: Part[], box: Part[], cone: Part[
       box.push({ matrix: local(base, 0, 0.7, -0.2, 1.4, 0.36, 0.07), color: 0x8c5e3c });
       box.push({ matrix: local(base, 0, 0.21, 0, 1.3, 0.42, 0.4), color: 0x454d52 });
       break;
-    case "parked_motorbike": {
-      const body = BIKE_COLOURS[prop.variant % BIKE_COLOURS.length]!;
-      box.push({ matrix: local(base, 0, 0.42, 0, 1.75, 0.42, 0.34), color: body });
-      box.push({ matrix: local(base, -0.15, 0.72, 0, 0.75, 0.12, 0.3), color: 0x222222 });
-      box.push({ matrix: local(base, 0.72, 0.95, 0, 0.08, 0.08, 0.68), color: 0x333333 });
-      box.push({ matrix: local(base, 0.7, 0.2, 0, 0.42, 0.4, 0.12), color: 0x1d1d1d });
-      box.push({ matrix: local(base, -0.7, 0.2, 0, 0.42, 0.4, 0.12), color: 0x1d1d1d });
-      break;
-    }
     case "vendor_cart": {
       const bodyColour = CART_COLOURS[prop.variant % CART_COLOURS.length]!;
       box.push({ matrix: local(base, 0, 0.62, 0, 1.4, 0.75, 0.8), color: bodyColour });
@@ -200,23 +261,43 @@ function mergeCrownPuffs(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return merged;
 }
 
-function createBroadCrownGeometry(): THREE.BufferGeometry {
-  const center = new THREE.IcosahedronGeometry(1.0, 0);
-  // Orient icosahedron poles onto +/-Y so vertical trunk-to-crown axis spans the full [-1, +1] radius.
+function createLeafyCrown(round: boolean) {
+  const center = new THREE.IcosahedronGeometry(0.68);
   center.rotateZ(Math.atan2(1, (1 + Math.sqrt(5)) * 0.5));
-  center.scale(0.95, 1.0, 0.95);
-  const puffA = new THREE.OctahedronGeometry(0.68, 0);
-  puffA.scale(1.0, 0.84, 0.95);
-  puffA.translate(0.44, 0.16, 0.24);
-  return mergeCrownPuffs([center, puffA]);
-}
-
-function createRoundCrownGeometry(): THREE.BufferGeometry {
-  const center = new THREE.IcosahedronGeometry(1.0, 0);
-  center.scale(0.92, 1.0, 0.92);
-  const puffA = new THREE.OctahedronGeometry(0.62, 0);
-  puffA.translate(0.38, 0.18, -0.24);
-  return mergeCrownPuffs([center, puffA]);
+  center.scale(0.87, 1.04, 0.87);
+  const pieces: THREE.BufferGeometry[] = [];
+  const colors: number[] = [];
+  const add = (part: THREE.BufferGeometry, green = 1, blue = 1) => {
+    pieces.push(part);
+    const vertices = part.getAttribute("position").count;
+    for (let i = 0; i < vertices; i++) colors.push(1, green, blue);
+  };
+  add(center);
+  const fork = new THREE.Vector3(0, -1.14, 0);
+  const reach = round ? 0.44 : 0.53;
+  for (let i = 0; i < 6; i++) {
+    const angle = i * 2.4;
+    const tip = new THREE.Vector3(
+      Math.cos(angle) * reach,
+      i * 0.13 - 0.22,
+      Math.sin(angle) * reach,
+    );
+    const axis = tip.clone().sub(fork);
+    const branch = new THREE.CylinderGeometry(0.022, 0.036, axis.length(), 4, 1, true);
+    branch.translate(0, axis.length() / 2, 0);
+    branch.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(scratch.up, axis.normalize()));
+    branch.translate(fork.x, fork.y, fork.z);
+    add(branch.toNonIndexed(), 0.22, 0.21);
+    branch.dispose();
+    const leaves = new THREE.IcosahedronGeometry(0.47 + 0.08 * Math.cos(angle));
+    leaves.rotateY(angle);
+    leaves.scale(1, round ? 1.1 : 0.9, 1);
+    leaves.translate(tip.x, tip.y, tip.z);
+    add(leaves);
+  }
+  const crown = mergeCrownPuffs(pieces);
+  crown.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+  return crown;
 }
 
 function createConeCrownGeometry(): THREE.BufferGeometry {
@@ -241,7 +322,14 @@ interface PackedBakedProps {
   partCount: number;
 }
 
-const bakedPropsCache = new WeakMap<SurroundingsPlan, PackedBakedProps | null>();
+const bakedPropsCache = new WeakMap<
+  SurroundingsPlan,
+  {
+    sidewalks: RaisedSidewalkElevationIndex | undefined;
+    fixedIndices: number;
+    packed: PackedBakedProps | null;
+  }
+>();
 
 function unpackBakedProps(packed: PackedBakedProps, shared: boolean): THREE.BufferGeometry {
   const geometry = new THREE.BufferGeometry();
@@ -404,19 +492,22 @@ export function bakeStaticParts(geometry: THREE.BufferGeometry, parts: readonly 
   return packed ? unpackBakedProps(packed, false) : null;
 }
 
-export function createSurroundingsMeshes(plan: SurroundingsPlan): SurroundingsMeshes {
+export function createSurroundingsMeshes(
+  plan: SurroundingsPlan,
+  sidewalks?: RaisedSidewalkElevationIndex,
+): SurroundingsMeshes {
   const trees = new THREE.Group();
   trees.name = "surroundings:trees";
   const props = new THREE.Group();
   props.name = "surroundings:props";
   const treeGeometries = {
     trunk: new THREE.CylinderGeometry(0.35, 0.5, 1, 5),
-    broad: createBroadCrownGeometry(),
-    round: createRoundCrownGeometry(),
+    broad: createLeafyCrown(false),
+    round: createLeafyCrown(true),
     cone: createConeCrownGeometry(),
   };
   const treeMaterial = new THREE.MeshLambertMaterial();
-  const propMaterial = new THREE.MeshLambertMaterial({ vertexColors: true });
+  const paintedMaterial = new THREE.MeshLambertMaterial({ vertexColors: true });
 
   const trunk: Part[] = [];
   const broad: Part[] = [];
@@ -431,36 +522,48 @@ export function createSurroundingsMeshes(plan: SurroundingsPlan): SurroundingsMe
     meshes.push(mesh);
   };
   add(trees, instanced("surroundings-tree-trunk", treeGeometries.trunk, treeMaterial, trunk));
-  add(trees, instanced("surroundings-tree-broad", treeGeometries.broad, treeMaterial, broad));
-  add(trees, instanced("surroundings-tree-round", treeGeometries.round, treeMaterial, round));
+  add(trees, instanced("surroundings-tree-broad", treeGeometries.broad, paintedMaterial, broad));
+  add(trees, instanced("surroundings-tree-round", treeGeometries.round, paintedMaterial, round));
   add(trees, instanced("surroundings-tree-cone", treeGeometries.cone, treeMaterial, canopyCone));
 
-  // Bake static street furniture into one 1-instance mesh to avoid per-instance overhead in software WebGL.
-  let packedProps = bakedPropsCache.get(plan);
-  if (packedProps === undefined) {
+  let cache = bakedPropsCache.get(plan);
+  if (!cache || cache.sidewalks !== sidewalks) {
     const cylinder: Part[] = [];
     const box: Part[] = [];
     const umbrella: Part[] = [];
-    plan.props.forEach((prop) => propParts(prop, cylinder, box, umbrella));
-    const propPrototypes = {
-      cylinder: new THREE.CylinderGeometry(0.5, 0.5, 1, 5),
-      box: new THREE.BoxGeometry(1, 1, 1),
-      umbrella: new THREE.ConeGeometry(1, 1, 6),
-    };
-    packedProps = packStaticPropParts([
-      { geometry: propPrototypes.cylinder, parts: cylinder },
-      { geometry: propPrototypes.box, parts: box },
-      { geometry: propPrototypes.umbrella, parts: umbrella },
+    const bodies: Part[] = [];
+    const wheels: Part[] = [];
+    for (const prop of plan.props) {
+      if (prop.kind === "parked_motorbike") parkedMotorbike(prop, sidewalks, bodies, wheels);
+      else propParts(prop, cylinder, box, umbrella);
+    }
+    const unit = new THREE.BoxGeometry();
+    const fixed = [
+      { geometry: new THREE.CylinderGeometry(0.5, 0.5, 1, 5), parts: cylinder },
+      { geometry: unit, parts: box },
+      { geometry: new THREE.ConeGeometry(1, 1, 6), parts: umbrella },
+    ];
+    const tyre = new THREE.CylinderGeometry(0.5, 0.5, 1, 12).rotateX(Math.PI / 2);
+    // The contiguous tail can be hidden with the estimated sidewalk in one draw.
+    const packed = packStaticPropParts([
+      ...fixed,
+      { geometry: unit, parts: bodies },
+      { geometry: tyre, parts: wheels },
     ]);
-    propPrototypes.cylinder.dispose();
-    propPrototypes.box.dispose();
-    propPrototypes.umbrella.dispose();
-    bakedPropsCache.set(plan, packedProps);
+    const fixedIndices = fixed.reduce(
+      (n, { geometry, parts }) => n + geometry.index!.count * parts.length,
+      0,
+    );
+    for (const { geometry } of fixed) geometry.dispose();
+    tyre.dispose();
+    cache = { sidewalks, fixedIndices, packed };
+    bakedPropsCache.set(plan, cache);
   }
+  const { packed: packedProps, fixedIndices } = cache;
   const bakedPropsGeometry = packedProps ? unpackBakedProps(packedProps, true) : null;
   const propPartCount = packedProps?.partCount ?? 0;
   if (bakedPropsGeometry) {
-    const propsMesh = new THREE.InstancedMesh(bakedPropsGeometry, propMaterial, 1);
+    const propsMesh = new THREE.InstancedMesh(bakedPropsGeometry, paintedMaterial, 1);
     propsMesh.name = "surroundings-props:baked";
     propsMesh.userData["nonPickable"] = true;
     propsMesh.userData["surroundings"] = true;
@@ -479,6 +582,9 @@ export function createSurroundingsMeshes(plan: SurroundingsPlan): SurroundingsMe
     props,
     meshes,
     instanceCount: treeInstanceCount + propPartCount,
+    setInspecting(inspecting) {
+      bakedPropsGeometry?.setDrawRange(0, inspecting ? fixedIndices : Infinity);
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -488,7 +594,7 @@ export function createSurroundingsMeshes(plan: SurroundingsPlan): SurroundingsMe
       bakedPropsGeometry?.dispose();
       Object.values(treeGeometries).forEach((geometry) => geometry.dispose());
       treeMaterial.dispose();
-      propMaterial.dispose();
+      paintedMaterial.dispose();
       trees.clear();
       props.clear();
     },

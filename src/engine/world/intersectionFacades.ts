@@ -209,8 +209,8 @@ function restaurant(
     const bays = Math.max(3, Math.round(face.length / 3.3));
     const bay = (face.length - 0.4) / bays;
     if (front) {
-      fascia(details, signs, face, "SIK DAK FOOK", bronze, "#ffebbc");
       if (face.nx > 0.9) {
+        fascia(details, signs, face, "SIK DAK FOOK", bronze, "#ffebbc");
         const cornerSign = wrapCorner(
           details,
           cornerArc(
@@ -237,6 +237,24 @@ function restaurant(
         pushFaceBox(details, face, along, 1.41, 0.02, 0.18, bay - 0.22, 2.72, "#263e45");
         pushFaceBox(details, face, along, 1.41, 0.18, 0.25, 0.09, 2.72, bronze);
         pushFaceBox(details, face, along, 2.16, 0.18, 0.27, bay - 0.22, 0.06, "#cca36d");
+        pushFaceBox(details, face, along, 0.26, 0.18, 0.25, bay - 0.22, 0.24, bronze);
+        pushFaceBox(details, face, along, 0.39, 0.19, 0.26, bay - 0.22, 0.026, "#cca36d");
+        if (face.nz < -0.9) {
+          pushFaceBox(details, face, along, 2.94, 0.02, 0.25, bay, 0.43, bronze);
+          for (const side of [-1, 1]) {
+            pushFaceBox(
+              details,
+              face,
+              along + side * (bay / 2 - 0.14),
+              1.4,
+              0.17,
+              0.26,
+              0.09,
+              2.73,
+              bronze,
+            );
+          }
+        }
         for (const side of [-1, 1]) {
           pushFaceBox(details, face, along + side * 0.13, 1.2, 0.2, 0.27, 0.035, 0.6, "#e4b868");
         }
