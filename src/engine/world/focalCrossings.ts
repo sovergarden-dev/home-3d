@@ -4,6 +4,12 @@ import type { RoadSegment } from "@/world/schema";
 import { junctionCrossings } from "@/world/enrichment/boulevard";
 import type { DetailBox } from "./focalDetails";
 
+export const crossingDepthBias = {
+  polygonOffset: true,
+  polygonOffsetFactor: -3,
+  polygonOffsetUnits: -4,
+};
+
 function addZebraCrosswalk(
   list: DetailBox[],
   centerX: number,
@@ -12,7 +18,7 @@ function addZebraCrosswalk(
   roadDirZ: number,
   crossingWidth: number,
   stripeCount = 6,
-  landingSide?: "start" | "end" | "both",
+  insets?: readonly [number, number],
 ) {
   const len = Math.hypot(roadDirX, roadDirZ) || 1;
   const ux = roadDirX / len;
@@ -22,14 +28,13 @@ function addZebraCrosswalk(
   const pz = ux;
   const yaw = -Math.atan2(pz, px);
   const step = crossingWidth / stripeCount;
-  const stripeW = step * 0.52;
-  const stripeLen = landingSide ? 3 : 2.6;
-  const startOffset = -((stripeCount - 1) * step) * 0.5;
+  const startStep = step - (2 * (insets?.[0] ?? 0)) / stripeCount;
+  const endStep = step - (2 * (insets?.[1] ?? 0)) / stripeCount;
+  const stripeW = Math.min(step * 0.52, Math.min(startStep, endStep) * 0.68);
+  const stripeLen = insets ? 3 : 2.6;
+  const middle = (stripeCount - 1) / 2;
   for (let i = 0; i < stripeCount; i += 1) {
-    const nominal = startOffset + i * step;
-    const nearLanding =
-      landingSide === "both" || (nominal < 0 ? landingSide === "start" : landingSide === "end");
-    const off = nearLanding ? nominal * (1 - 2 / crossingWidth) : nominal;
+    const off = (i - middle) * (i < middle ? startStep : endStep);
     list.push({
       x: centerX + px * off,
       y: 0.048,
@@ -41,6 +46,12 @@ function addZebraCrosswalk(
       color: "#ede8dc",
     });
   }
+  const edge = (distance: number) =>
+    new THREE.Vector2(centerX + px * distance, centerZ + pz * distance);
+  return {
+    start: edge(-middle * startStep - stripeW / 2),
+    end: edge(middle * endStep + stripeW / 2),
+  };
 }
 
 export function layJunctionPaint(details: DetailBox[], roads: readonly RoadSegment[]) {
@@ -52,9 +63,18 @@ export function layJunctionPaint(details: DetailBox[], roads: readonly RoadSegme
   const eastSpan = Math.hypot(b[0] - middle[0], b[1] - middle[1]);
   const dx = b[1] - a[1];
   const dz = a[0] - b[0];
-  addZebraCrosswalk(details, a[0], a[1], dx, dz, westSpan, 7, "end");
-  addZebraCrosswalk(details, middle[0], middle[1], dx, dz, (westSpan + eastSpan) / 2, 7, "both");
-  addZebraCrosswalk(details, b[0], b[1], dx, dz, eastSpan, 7, "start");
+  const bank = addZebraCrosswalk(details, a[0], a[1], dx, dz, westSpan, 7, [0, 1]);
+  const center = addZebraCrosswalk(
+    details,
+    middle[0],
+    middle[1],
+    dx,
+    dz,
+    (westSpan + eastSpan) / 2,
+    7,
+    [1, 1],
+  );
+  const kiosk = addZebraCrosswalk(details, b[0], b[1], dx, dz, eastSpan, 7, [1, 2.25]);
   // The southern median carries a footpath between two separate carriageways.
   for (const [x, z] of south) {
     addZebraCrosswalk(
@@ -67,9 +87,10 @@ export function layJunctionPaint(details: DetailBox[], roads: readonly RoadSegme
       7,
     );
   }
-  for (const [start, end] of approaches) {
-    addZebraCrosswalk(details, end[0], end[1], end[0] - start[0], end[1] - start[1], 7.6);
-  }
+  const arms = approaches.map(([start, end]) =>
+    addZebraCrosswalk(details, end[0], end[1], end[0] - start[0], end[1] - start[1], 7.6),
+  );
+  return { bank, center, kiosk, west: arms[0]!, east: arms[1]! };
 }
 
 export function laySourcePaint(details: DetailBox[]) {
@@ -158,11 +179,7 @@ export function addFocalCrossings(
   details.instanceMatrix.needsUpdate = true;
   details.instanceColor.needsUpdate = true;
 
-  const paint = new THREE.MeshLambertMaterial({
-    polygonOffset: true,
-    polygonOffsetFactor: -3,
-    polygonOffsetUnits: -4,
-  });
+  const paint = new THREE.MeshLambertMaterial(crossingDepthBias);
   const crossings = new THREE.InstancedMesh(details.geometry, paint, stripes.length);
   crossings.name = "focal-streetscape:crossings";
   crossings.receiveShadow = true;

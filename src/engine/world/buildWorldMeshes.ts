@@ -3073,7 +3073,13 @@ export function buildWorldMeshes(
     };
     inspectLandmarks(false);
   }
-  focalStreetscape = createFocalStreetscape(world, disposables, landmarks, infillPlan);
+  focalStreetscape = createFocalStreetscape(
+    world,
+    disposables,
+    landmarks,
+    infillPlan,
+    houseMaterials?.terraceTexture,
+  );
   const storefront = focalStreetscape
     ? addStorefrontJoinery(focalStreetscape.group, disposables)
     : null;

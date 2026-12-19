@@ -1,5 +1,11 @@
 # Quyết định — Codex hiện hành, các pha trước giữ làm lịch sử
 
+## Mặt lát ở bốn góc và hai khoảng chờ phía bắc (20/12/2026)
+
+Các nhóm vạch vẫn đi qua ba tim đường OSM. Phía ki-ốt, khoảng cách ngang từ góc ngoài của vạch cuối đến mép tây của khối nhà trong mô hình tăng từ 0,34 m lên 2,34 m. Bốn góc lát gạch nối vạch sang đường với vỉa hè. Hai khoảng chờ nằm lọt giữa các nhóm vạch, ngang mặt đường để người đi bộ qua được theo cả hai chiều. Mép lát lấy từ biên vạch sau khi điều chỉnh và các cạnh mặt tiền trong gói G1. [Lối bắc trên OSM](https://www.openstreetmap.org/way/723180040)
+
+Mặt lát dùng lại họa tiết gạch sân thượng. Trình dựng áp dụng cùng độ lệch chiều sâu cho gạch và vạch sơn để mặt nhựa không che gạch khi nhìn xiên. Bó vỉa thấp, dải gạch nổi và vị trí chờ là ước lượng phục vụ mô phỏng. Khi bật chế độ kiểm tra độ tin cậy, cảnh ẩn lớp này. Hiện trạng cần đối chiếu theo [phiếu khảo sát B3](T5_SURVEY.md).
+
 ## Lối bắc qua ba phần đường và bốn góc chờ (19/12/2026)
 
 Người đi bộ có thể đi từ góc ngân hàng sang ki-ốt và ngược lại qua ba tim đường trên [lối bắc OSM](https://www.openstreetmap.org/way/723180040). Hai khoảng trống giữa các nhóm vạch là chỗ chờ trong mô phỏng. Tác nhân xét lại pha đèn trước mỗi chặng, có thể phải chờ nhiều chu kỳ. Khi bắt đầu cảnh, người đi bộ xuất hiện trên các lối tiếp cận bên ngoài vùng đèn, tránh chỗ chờ giữa dòng xe.

@@ -1,6 +1,14 @@
 # Nhật ký Codex — Phố Nhà Mình
 
-## Hiện trạng (19/12/2026 — PR #66 hợp nhất tại `8282dc182d3138d9e52d52f48eee3c6f27395b59`)
+## Hiện trạng (20/12/2026 — PR #67 hợp nhất tại `10dac160bbfdf367d1ba63e92a5059d73ecc3097`)
+
+- [PR #67](https://github.com/sovergarden-dev/home-3d/pull/67) khôi phục lối đi bộ phía bắc giữa ngân hàng và ki-ốt theo cả hai chiều khi bật đèn hai pha. Người đi bộ có thể chờ giữa ba phần đường và xét lại đèn trước mỗi chặng. Bốn cột đèn dùng chung vị trí cho hiển thị và kiểm tra va chạm. [Căn cứ](DECISIONS.md)
+- Trong 240 giây mô phỏng có xe lưu thông, bài kiểm thử ghi nhận người đi bộ tới vỉa hè đối diện ở cả hai chiều. Bài kiểm thử đối chiếu pha đèn khi vào từng phần đường, kiểm tra đèn Bắc–Nam đỏ trong suốt thời gian băng qua và đo khoảng cách với xe. Vị trí cột, khoảng chờ và chu kỳ đèn còn chờ khảo sát. Gói giữ trạng thái `REAL_WORLD_NOT_VERIFIED`. [Phiếu khảo sát B3](T5_SURVEY.md)
+- Bản `d6093d5d5a2c5a63b157869f52caf4c5b24e604e` đạt [CI 50523826911](https://github.com/sovergarden-dev/home-3d/actions/runs/50523826911) **4/4**. Cây mã sau hợp nhất trùng với bản đã kiểm thử và đạt [CI 50526986037 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50526986037) **4/4**. Trên main, bài H6 của WebKit chạy trong 11.789 ms, mốc đối chiếu trên cùng máy là 19.530 ms. Vỏ ứng dụng đạt 136.683 byte gzip.
+- Mỗi lượt CI đạt 843 bài Vitest, 283 bài pipeline, 38 bài Chromium và 5 bài PWA. Firefox và WebKit mỗi trình duyệt đạt 37 bài, bỏ qua một bài đo bộ nhớ cần giao thức DevTools của Chromium. Gitleaks sạch ở cả hai lượt. Trên Windows, pipeline đạt 281 bài và bỏ qua hai bài về quyền tệp POSIX.
+- Đã kiểm tra cảnh ngày và đêm trên Chrome 159.0.8154.110 với NVIDIA GTX 1660 Ti, Direct3D 11, driver 32.0.16.1074.
+
+## PR #66 (19/12/2026 — hợp nhất tại `8282dc182d3138d9e52d52f48eee3c6f27395b59`)
 
 - [PR #66](https://github.com/sovergarden-dev/home-3d/pull/66) bổ sung năm khối nhà ước lượng quanh ngã tư, sân lát và mái đón Sik Dak Fook. Vạch sơn và quỹ đạo xe dùng chung số làn OSM. Mô phỏng dành 18 đoạn cho người đi bộ. Sau rà soát độc lập, bản sửa căn bánh xe theo mặt hè tại từng trục, nối vỉa hè đối diện trên đường một chiều và kiểm tra va chạm từng đoạn rẽ ở ki-ốt Đông Bắc. [Căn cứ](DECISIONS.md) · [Phiếu khảo sát](T5_SURVEY.md)
 - [CI 50494904487](https://github.com/sovergarden-dev/home-3d/actions/runs/50494904487) báo lỗi định dạng Prettier trong bài kiểm tra đường ra. Sau khi sửa, head `b14f84ea2fe4f064dd78bcaeb848827ad082328e` đạt [CI 50496456715](https://github.com/sovergarden-dev/home-3d/actions/runs/50496456715) **4/4**. [CI 50498150160 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50498150160) đạt **4/4**. Cây mã sau hợp nhất trùng với head. Trên main, WebKit đổi góc nhìn 20 lần trong 13.309 ms, mốc đối chiếu trên cùng máy là 15.838 ms. Vỏ ứng dụng đạt 136.685 byte gzip.
