@@ -443,7 +443,7 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     const routing = buildRoutingNetwork(
       graph,
       createWorldSafePose(world, massingPlan),
-      null,
+      200,
       world,
     );
     const { boulevard } = planFocalLandmarks(world, massingPlan)!;
@@ -464,6 +464,7 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
         expect(Math.abs(lane.offset)).toBeLessThan(1);
         expect(reachable.has(lane.dId), String(way)).toBe(true);
         expect(pedestrians.continuable[lane.dId], String(way)).toBe(1);
+        expect(pedestrians.exitRank[lane.dId], String(way)).toBeGreaterThanOrEqual(0);
       }
     }
     const sidewalks = pedestrians.lanes.filter(
