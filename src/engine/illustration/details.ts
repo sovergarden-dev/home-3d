@@ -1,4 +1,11 @@
 import * as THREE from "three";
+import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
+import { getHomeSurroundingsPlan } from "@/world/enrichment/homeSurroundings";
+import {
+  ClearanceGrid,
+  createPlacementContext,
+  rejectReason,
+} from "@/world/enrichment/planSurroundings";
 import {
   pointInPolygon,
   polygonsOf,
@@ -10,7 +17,7 @@ import {
 import { HANDCRAFTED_FOCAL_BUILDING_IDS } from "@/engine/world/focalStreetscape";
 import { SpatialGrid } from "@/engine/world/streetStyling";
 import { assessWallHeight } from "@/world/wallHeight";
-import type { Building, BuildingPart, SurfaceGeometry, WorldData } from "@/world/schema";
+import type { Building, BuildingPart, Position2, SurfaceGeometry, WorldData } from "@/world/schema";
 
 export type DetailTier = "low" | "mid" | "high";
 type Shape = "box" | "cylinder" | "sphere";
@@ -352,6 +359,13 @@ export function planIllustrativeDetails(
     }
   }
   let streetCount = 0;
+  const placement = world === HOME_NEIGHBORHOOD ? createPlacementContext(world) : null;
+  const occupied = new ClearanceGrid();
+  const surroundings = placement && getHomeSurroundingsPlan(tier);
+  if (surroundings) {
+    for (const tree of surroundings.trees) occupied.insert(tree.position);
+    for (const prop of surroundings.props) occupied.insert(prop.position);
+  }
   const wireUp = new THREE.Vector3(0, 1, 0);
   const wireDir = new THREE.Vector3();
   for (const road of [...world.roads].sort((a, b) => a.localId.localeCompare(b.localId))) {
@@ -399,22 +413,39 @@ export function planIllustrativeDetails(
       if (blockedByBuilding) continue;
       const base = road.baseElevation ?? 0,
         random = hash(`${road.localId}:${segment}`, seed);
+      const span = Math.min(length * 0.45, 15);
+      const endX = x + dx * span;
+      const endZ = z + dz * span;
+      const tx = x - dx * 3;
+      const tz = z - dz * 3;
+      const seatOffset = random % 2 === 0 ? 2.2 : 2;
+      const seatX = x + dx * seatOffset;
+      const seatZ = z + dz * seatOffset;
+      // Admit both wire anchors and their furniture together, including where another road cuts the kerb.
+      if (placement) {
+        const anchors: Position2[] = [
+          [x, z],
+          [endX, endZ],
+          [tx, tz],
+          [seatX, seatZ],
+        ];
+        if (anchors.some((p) => occupied.hasConflict(p) || rejectReason(placement, p, 0))) continue;
+        for (const anchor of anchors) occupied.insert(anchor);
+      }
       put("electric-pole", "cylinder", x, base + 3.5, z, 0.15, 7, 0.15, 0x79766b);
       put(
         "street-light",
         "box",
-        x + dz * 0.6,
+        x - dz * 0.6,
         base + 6.2,
-        z - dx * 0.6,
+        z + dx * 0.6,
         0.14,
         0.12,
         1.3,
         0x8e9383,
-        Math.atan2(dz, dx),
+        -Math.atan2(dz, dx),
       );
-      put("street-light", "sphere", x + dz, base + 6.05, z - dx, 0.28, 0.16, 0.35, 0xf3d99a);
-      const endX = x + dx * Math.min(length * 0.45, 15),
-        endZ = z + dz * Math.min(length * 0.45, 15);
+      put("street-light", "sphere", x - dz, base + 6.1, z + dx, 0.28, 0.16, 0.35, 0xf3d99a);
       put("electric-pole", "cylinder", endX, base + 3.5, endZ, 0.15, 7, 0.15, 0x79766b);
       for (let step = 0; step < 4; step++) {
         const t0 = step / 4,
@@ -455,9 +486,7 @@ export function planIllustrativeDetails(
         "lagerstroemia",
         "golden-shower",
       ][random % 7]!;
-      const tx = x - dx * 3,
-        tz = z - dz * 3,
-        h = species === "sao" || species === "dau" ? 7 : 5;
+      const h = species === "sao" || species === "dau" ? 7 : 5;
       put(species, "cylinder", tx, base + h / 2, tz, 0.25, h, 0.25, 0x856b4c);
       // Street sidewalk tree planter curb + parked scooter or bench along sidewalk
       put("tree-planter", "cylinder", tx, base + 0.18, tz, 0.9, 0.36, 0.9, 0x9b8e7e);
@@ -465,9 +494,9 @@ export function planIllustrativeDetails(
         put(
           "sidewalk-bench",
           "box",
-          x + dx * 2.2,
+          seatX,
           base + 0.32,
-          z + dz * 2.2,
+          seatZ,
           0.42,
           0.45,
           1.25,
@@ -478,9 +507,9 @@ export function planIllustrativeDetails(
         put(
           "parked-scooter",
           "box",
-          x + dx * 2.0,
+          seatX,
           base + 0.38,
-          z + dz * 2.0,
+          seatZ,
           0.35,
           0.68,
           1.05,

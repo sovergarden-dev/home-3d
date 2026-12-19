@@ -1,6 +1,13 @@
 # Nhật ký Codex — Phố Nhà Mình
 
-## Hiện trạng (18/12/2026 — PR #64 hợp nhất tại `c5eb1bb9282132b463ca4df56f0e56181a75986f`)
+## Hiện trạng (19/12/2026 — PR #65 hợp nhất tại `38037bf31633ef1ad2d5972b0be2e933c2c7c53b`)
+
+- [PR #65](https://github.com/sovergarden-dev/home-3d/pull/65) căn lại bốn lối qua đường, chừa hai đầu vỉa hè phía nam, nối cánh sau ngân hàng với dãy phố phía tây và chỉnh mặt tiền quanh ngã tư. Nhà tâm điểm đang xây được phân biệt với cửa hàng bên cạnh. Cánh nhà, tầng ở và biển cửa hàng vẫn là minh họa. [Căn cứ](DECISIONS.md) · [Phiếu khảo sát](T5_SURVEY.md)
+- [CI 50343320162](https://github.com/sovergarden-dev/home-3d/actions/runs/50343320162) báo quá hạn 5 giây ở bài kiểm tra ngân hàng. Bản sửa dùng chung cảnh khi kiểm tra chuyển lớp, kiểm tra đúng mã công trình trước và sau khi chuyển lớp, giữ các ngưỡng gốc. Head `3631493ce8405aed14474604a763218cb3823df1` đạt [CI 50350939528](https://github.com/sovergarden-dev/home-3d/actions/runs/50350939528) **4/4**. [CI 50357793691 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50357793691) đạt **4/4**. Trên main, WebKit đổi góc nhìn 20 lần trong 13.147 ms, mốc đối chiếu trên cùng máy là 15.790 ms.
+- Mỗi lượt CI xanh đạt 838 bài Vitest, 283 bài pipeline, 38 bài Chromium và 5 bài PWA. Firefox và WebKit mỗi trình duyệt đạt 37 bài, bỏ qua bài đo bộ nhớ cần giao thức DevTools của Chromium. Gitleaks sạch. Trên Windows, pipeline đạt 281 bài và bỏ qua hai bài quyền tệp POSIX.
+- Trên Chrome 159.0.8154.59, GTX 1660 Ti, Direct3D 11, driver 610.74, đã kiểm tra ngày đêm, đi bộ từ hai nhà chờ tới cổng rạp và quay lại, đi xe ôm đến cuối tuyến ở 4× khi bật Giảm chuyển động và xoay khung nhìn. Gói giữ trạng thái `REAL_WORLD_NOT_VERIFIED`.
+
+## PR #64 (18/12/2026 — hợp nhất tại `c5eb1bb9282132b463ca4df56f0e56181a75986f`)
 
 - [PR #64](https://github.com/sovergarden-dev/home-3d/pull/64) sửa va chạm khi đi bộ, ổn định cổng rạp Đại Quang và hành trình xe ôm. Sau review độc lập, đã sửa các trường hợp sát góc tường, khe hẹp ở đầu tuyến và xe đứng chắn đường khi bật Giảm chuyển động. Hình học cổng và vệt chạy vẫn là minh họa, gói giữ `REAL_WORLD_NOT_VERIFIED`. [Giới hạn mô phỏng](DECISIONS.md) · [Phiếu khảo sát T5](T5_SURVEY.md)
 - Head `fcc2455ce6b22916e11a99d67b27d7e3aab345ff` đạt [CI 50310002020](https://github.com/sovergarden-dev/home-3d/actions/runs/50310002020) **4/4**. [CI 50312271471 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50312271471) đạt **4/4**. Cả hai lượt đạt ngay lần đầu. Trên main, WebKit đổi góc nhìn 20 lần trong 16.112 ms, mốc đối chiếu trên cùng máy là 21.404 ms.

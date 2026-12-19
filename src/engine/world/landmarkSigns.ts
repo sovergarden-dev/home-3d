@@ -75,23 +75,24 @@ function paintPoster(ctx: CanvasRenderingContext2D, width: number, height: numbe
   ctx.restore();
 }
 
+export type EntranceLight = Pick<LandmarkSign, "face" | "offset" | "width"> & { floorY?: number };
+
 function entranceLights(
-  signs: LandmarkSign[],
+  entrances: EntranceLight[],
   group: THREE.Group,
   disposables: { dispose(): void }[],
 ) {
-  const entrances = signs.filter((sign) => sign.lightEntrance);
   if (!entrances.length) return null;
   const texture = createLightPoolTexture();
   if (!texture) return null;
   const washes: THREE.PlaneGeometry[] = [];
-  for (const { face, offset, width } of entrances) {
+  for (const { face, offset, width, floorY = 0.215 } of entrances) {
     const yaw = Math.atan2(face.nx, face.nz);
     const spread = Math.min(face.length, width * 1.45);
     const sidewalk = new THREE.PlaneGeometry(spread + 1.5, 4.8);
     sidewalk.rotateX(-Math.PI / 2);
     sidewalk.rotateY(yaw);
-    sidewalk.translate(face.midX + face.nx * 1.35, 0.215, face.midZ + face.nz * 1.35);
+    sidewalk.translate(face.midX + face.nx * 1.35, floorY, face.midZ + face.nz * 1.35);
     const door = new THREE.PlaneGeometry(spread, 5.4);
     door.rotateY(yaw);
     door.translate(face.midX + face.nx * offset, 2.42, face.midZ + face.nz * offset);
@@ -121,6 +122,7 @@ export function addLandmarkSigns(
   signs: LandmarkSign[],
   group: THREE.Group,
   disposables: { dispose(): void }[],
+  recessedLights: EntranceLight[],
 ) {
   if (!signs.length) return null;
   const width = 768;
@@ -201,7 +203,11 @@ export function addLandmarkSigns(
   boards.raycast = () => {};
   group.add(boards);
   disposables.push(geometry, material);
-  const lights = entranceLights(signs, group, disposables);
+  const lights = entranceLights(
+    [...signs.filter((sign) => sign.lightEntrance), ...recessedLights],
+    group,
+    disposables,
+  );
   return (night: boolean) => {
     material.emissiveIntensity = night ? 1.18 : 0.18;
     if (lights) lights.visible = night;

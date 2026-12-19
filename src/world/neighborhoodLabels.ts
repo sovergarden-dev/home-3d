@@ -1,4 +1,5 @@
-import type { RoadClass } from "./schema";
+import { isHomeFootway } from "./enrichment/boulevard";
+import type { RoadClass, RoadSegment, WorldData } from "./schema";
 
 export interface LocalizedLabel {
   readonly vi: string;
@@ -96,6 +97,29 @@ export const THEATRE_LABEL = {
   },
 };
 
+export const ILLUSTRATED_FRONTAGES: Record<string, LocalizedLabel> = {
+  "illustration-west-shop": {
+    vi: "Nhà phố cạnh Sacombank",
+    en: "Shophouse beside Sacombank",
+  },
+  "illustration-east-townhouse": {
+    vi: "Nhà ống cạnh sân rào",
+    en: "Townhouse beside the fenced yard",
+  },
+  "illustration-apartment-shop": {
+    vi: "Nhà thấp sát chung cư",
+    en: "Low-rise building beside the apartments",
+  },
+  "illustration-south-shop": {
+    vi: "Nhà phố phía nam nhà hàng",
+    en: "Shophouse south of the restaurant",
+  },
+  "illustration-rear-wing": {
+    vi: "Nhà thấp phía sau nhà hàng",
+    en: "Low-rise building behind the restaurant",
+  },
+};
+
 export const BUILDING_DISPLAY_NAMES: Record<string, LocalizedLabel> = {
   "building-neighbour-west": { vi: "Nhà ống 3 tầng", en: "3F Townhouse" },
   "building-neighbour-east": { vi: "Nhà phố 4 tầng", en: "4F Townhouse" },
@@ -186,6 +210,17 @@ export const FOCAL_BUILDING_SUBTITLES: Record<string, LocalizedLabel> = {
     en: "Apartment building with curved balconies",
   },
 };
+
+export function homeFootwayLabel(world: WorldData, road: RoadSegment): LocalizedLabel | undefined {
+  if (!isHomeFootway(world, road.roadClass)) return undefined;
+  if (road.localId === "road-osm-300m-primary-way-1468659814-1bcc870cb2") {
+    return { vi: "Vỉa hè", en: "Sidewalk" };
+  }
+  if (road.localId === "road-osm-300m-primary-way-716735611-17a3acdd03") {
+    return { vi: "Lối sang đường cũ", en: "Former pedestrian crossing" };
+  }
+  return { vi: "Lối sang đường", en: "Pedestrian crossing" };
+}
 
 export function resolveRoadDisplayName(
   localId: string,

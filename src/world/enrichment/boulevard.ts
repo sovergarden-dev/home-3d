@@ -1,12 +1,47 @@
-import type { PolygonGeometry, Position2, RoadSegment } from "@/world/schema";
+import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
+import { pointInPolygon } from "@/world/geometry";
+import type { PolygonGeometry, Position2, RoadClass, RoadSegment, WorldData } from "@/world/schema";
 import type { SurroundingsPlan } from "./planSurroundings";
 
 export const CENTRAL_CARRIAGEWAY = "road-osm-300m-primary-way-1539068826-4fcded68d1";
 const SOUTH_CROSSING = "road-osm-300m-primary-way-716738900-26a3e409fd";
+const WEST_ARM = "road-osm-300m-primary-way-706575585-0162a47d57";
+export const EAST_ARM = "road-osm-300m-primary-way-720034787-5f2878ec44";
+export const NORTHEAST_APPROACH = "road-osm-300m-primary-way-1486203687-e187516186";
+export const COURT_SHOP_ID = `infill-v1-${WEST_ARM}-s1-R-6`;
+const NORTH_EXTENSION = "road-osm-300m-primary-way-466671837-35de416ee8";
+const CENTRAL_LINKS = [
+  "road-osm-300m-primary-way-722622674-a77fde5389",
+  "road-osm-300m-primary-way-722622675-f090e1d84a",
+] as const;
+export const CAR_AND_BUS_ROADS: ReadonlySet<string> = new Set([
+  CENTRAL_CARRIAGEWAY,
+  NORTH_EXTENSION,
+]);
+export const MOTORBIKE_RESTRICTED_LINKS: ReadonlySet<string> = new Set(CENTRAL_LINKS);
 const SINGLE_LANE_ROADS = [
   "road-osm-300m-primary-way-326848001-b1ab121f47",
   "road-osm-300m-primary-way-466671836-ff4216d06e",
 ];
+// G1 normalizes carriageway widths. Keep the lane counts from the corresponding OSM ways.
+export const JUNCTION_LANES: ReadonlyMap<string, 1 | 2 | 3> = new Map([
+  [SINGLE_LANE_ROADS[0]!, 1],
+  [SINGLE_LANE_ROADS[1]!, 1],
+  [CENTRAL_CARRIAGEWAY, 2],
+  [NORTH_EXTENSION, 2],
+  [CENTRAL_LINKS[0], 1],
+  [CENTRAL_LINKS[1], 1],
+  [NORTHEAST_APPROACH, 1],
+  ["road-osm-300m-primary-way-466671834-d059a29bb9", 2],
+  ["road-osm-300m-primary-way-32575864-1047ada6fe", 3],
+  [WEST_ARM, 2],
+  [EAST_ARM, 3],
+]);
+// All 18 G1 alley records correspond to footways. Other packages can have drivable alleys.
+export function isHomeFootway(world: WorldData | undefined, roadClass: RoadClass) {
+  return world === HOME_NEIGHBORHOOD && roadClass === "alley";
+}
+
 export const PLATFORM_HALF_WIDTH = 2.7;
 export const BED_HALF_WIDTH = 1;
 export const SHELTER = {
@@ -27,8 +62,8 @@ interface IslandFrame {
 
 export function junctionCrossings(roads: readonly RoadSegment[]) {
   const path = (id: string) => roads.find((road) => road.localId === id)!.polylineENU;
-  const west = path("road-osm-300m-primary-way-706575585-0162a47d57");
-  const east = path("road-osm-300m-primary-way-720034787-5f2878ec44");
+  const west = path(WEST_ARM);
+  const east = path(EAST_ARM);
   return {
     north: path("road-osm-300m-primary-way-723180040-4af1651a39"),
     south: path(SOUTH_CROSSING),
@@ -42,8 +77,13 @@ export function junctionCrossings(roads: readonly RoadSegment[]) {
 export function clearCrossingLandings(
   roads: readonly RoadSegment[],
   plan: SurroundingsPlan,
+  shop?: PolygonGeometry,
 ): SurroundingsPlan {
-  const { south } = junctionCrossings(roads);
+  const { south, approaches } = junctionCrossings(roads);
+  const [inside, outside] = approaches[0];
+  const dx = outside[0] - inside[0];
+  const dz = outside[1] - inside[1];
+  const step = 0.45 / Math.hypot(dx, dz);
   const east = south[0]!;
   const west = south[1]!;
   const length = Math.hypot(west[0] - east[0], west[1] - east[1]);
@@ -54,6 +94,15 @@ export function clearCrossingLandings(
   ): T {
     if (item.origin !== "estimated_procedural") return item;
     const [x, z] = item.position;
+    if (
+      shop &&
+      "kind" in item &&
+      item.kind === "parked_motorbike" &&
+      pointInPolygon(item.position, shop)
+    ) {
+      // Shift the whole row along the kerb, away from the double door.
+      return { ...item, position: [x + dx * step, z + dz * step] };
+    }
     const along = (x - east[0]) * ux + (z - east[1]) * uz;
     const side = (x - east[0]) * uz - (z - east[1]) * ux;
     if (Math.abs(side) > 2.3) return item;
@@ -112,11 +161,41 @@ export function planBoulevard(roads: readonly RoadSegment[]) {
         ),
       );
     }
-    return { face, stop, beds, width, obstacles, sideRoadId: SINGLE_LANE_ROADS[index]!, span };
+    return { face, stop, beds, width, obstacles, sideRoadId: SINGLE_LANE_ROADS[index]! };
   });
 }
 
 export type TrafficIsland = ReturnType<typeof planBoulevard>[number];
+
+export function planSouthMedian(roads: readonly RoadSegment[]) {
+  const midpoint = (id: string): Position2 => {
+    const [a, b] = roads.find((road) => road.localId === id)!.polylineENU;
+    return [(a![0] + b![0]) / 2, (a![1] + b![1]) / 2];
+  };
+  const [midX, midZ] = midpoint(SOUTH_CROSSING);
+  const [x, z] = midpoint("road-osm-300m-primary-way-716735608-aea36c5654");
+  const span = Math.hypot(x - midX, z - midZ);
+  const ex = (x - midX) / span;
+  const ez = (z - midZ) / span;
+  const face = { midX, midZ, ex, ez, nx: -ez, nz: ex, yaw: -Math.atan2(ez, ex), length: span };
+  const bed = (start: number, end: number) => ({
+    start,
+    end,
+    footprint: islandFootprint(face, start, end, -BED_HALF_WIDTH, BED_HALF_WIDTH),
+    minY: 0,
+    maxY: 0.7,
+  });
+  const clearance = 4;
+  const gap = 1.5;
+  const count = 6;
+  const pitch = (span - 2 * clearance + gap) / count;
+  const beds = [bed(-12, -clearance)];
+  for (let i = 0; i < count; i++) {
+    const start = clearance + i * pitch;
+    beds.push(bed(start, start + pitch - gap));
+  }
+  return { face, beds };
+}
 
 function islandFootprint(
   face: IslandFrame,

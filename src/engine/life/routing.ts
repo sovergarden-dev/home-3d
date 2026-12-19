@@ -1,4 +1,11 @@
-import { CENTRAL_CARRIAGEWAY } from "@/world/enrichment/boulevard";
+import {
+  CAR_AND_BUS_ROADS,
+  EAST_ARM,
+  isHomeFootway,
+  JUNCTION_LANES,
+  MOTORBIKE_RESTRICTED_LINKS,
+  NORTHEAST_APPROACH,
+} from "@/world/enrichment/boulevard";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import { LIFE_DIMENSIONS, type LifeKind } from "./dimensions";
 import type { LifeEdge, LifeGraph, LifeNode } from "./graph";
@@ -1773,6 +1780,8 @@ export function buildRoutingNetwork(
     return null;
   };
 
+  const home = world === HOME_NEIGHBORHOOD;
+
   const suitableAccess = (edge: LifeEdge, kind: LifeKind, dir: 1 | -1): boolean => {
     const dims = LIFE_DIMENSIONS[kind];
     if (edge.length < dims.length + 0.5) return false;
@@ -1783,13 +1792,10 @@ export function buildRoutingNetwork(
       return false;
     }
     if (!isWalkerKind(kind)) {
-      if (
-        world === HOME_NEIGHBORHOOD &&
-        edge.roadId === CENTRAL_CARRIAGEWAY &&
-        kind !== "car" &&
-        kind !== "bus"
-      ) {
-        return false;
+      if (isHomeFootway(world, edge.roadClass)) return false;
+      if (home) {
+        if (CAR_AND_BUS_ROADS.has(edge.roadId) && kind !== "car" && kind !== "bus") return false;
+        if (kind === "motorbike" && MOTORBIKE_RESTRICTED_LINKS.has(edge.roadId)) return false;
       }
       const twoWayTooNarrow = edge.direction === "both" && edge.width * 0.48 < dims.width + 0.12;
       const oneWayTooNarrow = edge.direction !== "both" && edge.width * 0.96 < dims.width + 0.16;
@@ -2052,6 +2058,8 @@ export function buildRoutingNetwork(
         const degFrom = physicalDeg[fromNode]!;
         const degTo = physicalDeg[toNode]!;
         const accessOk = suitableAccess(edge, kind, dir);
+        const onFootway = walker && isHomeFootway(world, edge.roadClass);
+        const cornerLanding = home && kind === "pedestrian" && edge.roadId === NORTHEAST_APPROACH;
         const edgeRoad = roadById.get(edge.roadId);
         const edgeDeckY = roadDeckY(edgeRoad);
         const isRaisedDeck =
@@ -2264,18 +2272,45 @@ export function buildRoutingNetwork(
             samplePieceChain(candPieces, candLen, pose, discardChainMeta);
             rT = Math.hypot(pose.x - centerX, pose.z - centerZ);
           }
+          // On the short kiosk approach the two turns replace the ends of the straight sidewalk.
+          let walkablePieces = candPieces;
+          if (cornerLanding && candPieces.length === 1 && candPieces[0]!.kind === 0) {
+            const line = candPieces[0]!;
+            const { isPerimeterEntry, isPerimeterExit } = resolvePerimeterEndpoints(
+              candPieces,
+              candLen,
+              rF,
+              rT,
+              cachedWalkerLane,
+            );
+            const { trimStart, trimEnd } = resolveTrimRange(
+              candLen,
+              offsetVal,
+              isPerimeterEntry,
+              isPerimeterExit,
+            );
+            walkablePieces = [
+              linePiece(
+                line.p0x + line.t0x * (isPerimeterEntry ? 0 : trimStart),
+                line.p0z + line.t0z * (isPerimeterEntry ? 0 : trimStart),
+                line.p1x - line.t1x * (isPerimeterExit ? 0 : trimEnd),
+                line.p1z - line.t1z * (isPerimeterExit ? 0 : trimEnd),
+                0,
+              ),
+            ];
+          }
           let geoSafe =
             laneAccessOk &&
             pieceChainSafe(
-              candPieces,
+              walkablePieces,
               kind,
               edgeDeckY,
               edgeDeckY,
               edgeRoad,
               edgeRoad,
-              cachedWalkerLane?.safeSamples,
+              cornerLanding ? undefined : cachedWalkerLane?.safeSamples,
             );
-          if (geoSafe && walker) {
+          if (geoSafe && walker && !onFootway) {
             if (cachedWalkerLane) {
               if (cachedWalkerLane.overlapsOtherRoad === null) {
                 cachedWalkerLane.overlapsOtherRoad = sidewalkOverlapsOtherRoad(candPieces, edge);
@@ -2343,6 +2378,10 @@ export function buildRoutingNetwork(
         let chosenOffset: number;
         if (kind === "vendor") {
           chosenOffset = edge.width / 2 + Math.max(0.36, dims.halfWidth);
+        } else if (onFootway) {
+          chosenOffset = edge.width / 6;
+        } else if (cornerLanding) {
+          chosenOffset = dir * (edge.width / 2 + dims.halfWidth);
         } else if (structureCandidates.length > 0) {
           chosenOffset = edge.width / 2 + structureCandidates[0]!;
         } else if (walker) {
@@ -2364,10 +2403,19 @@ export function buildRoutingNetwork(
               );
           chosenOffset = edge.width / 2 + kerbOffset;
         } else {
-          chosenOffset =
-            edge.direction !== "both"
-              ? 0
-              : Math.min(Math.max(0, edge.width * 0.48 - dims.halfWidth), edge.width / 4);
+          const laneCount = home ? JUNCTION_LANES.get(edge.roadId) : undefined;
+          if (edge.direction === "both" || laneCount === 2) {
+            chosenOffset = Math.min(
+              Math.max(0, edge.width * 0.48 - dims.halfWidth),
+              edge.width / 4,
+            );
+          } else if (laneCount === 3 && kind === "motorbike") {
+            chosenOffset = edge.width / 3;
+          } else if (home && edge.roadId === EAST_ARM && kind === "car") {
+            chosenOffset = -edge.width / 3;
+          } else {
+            chosenOffset = 0;
+          }
         }
         let walkerCand = walker ? getWalkerLaneCandidate(chosenOffset) : undefined;
         let pieces = walkerCand
@@ -2375,7 +2423,14 @@ export function buildRoutingNetwork(
           : buildDirectedLanePieces(edge, dir, chosenOffset, aLat, baseSpeed);
         let evaluated = evaluateCandidate(pieces, chosenOffset, walkerCand);
 
-        if (!evaluated.isSafe && laneAccessOk && walker && kind !== "vendor") {
+        if (
+          !evaluated.isSafe &&
+          laneAccessOk &&
+          walker &&
+          !onFootway &&
+          !cornerLanding &&
+          kind !== "vendor"
+        ) {
           const clampDeck = (off: number) =>
             Math.max(dims.halfWidth, Math.min(deckW - dims.halfWidth, off));
           const minOffDeck = Math.max(0.35, dims.halfWidth);
@@ -2394,6 +2449,15 @@ export function buildRoutingNetwork(
                     clampDeck(dims.halfWidth),
                   ]
                 : [Math.max(minOffDeck, fallbackSidewalkWidth / 2), minOffDeck];
+          // A divided road can have only one clear sidewalk between consecutive crossings.
+          if (
+            home &&
+            kind === "pedestrian" &&
+            JUNCTION_LANES.has(edge.roadId) &&
+            edge.direction !== "both"
+          ) {
+            fallbackKerbOffsets.push(-edge.width - minOffDeck);
+          }
           for (const kerbOffset of fallbackKerbOffsets) {
             chosenOffset = edge.width / 2 + kerbOffset;
             walkerCand = getWalkerLaneCandidate(chosenOffset);

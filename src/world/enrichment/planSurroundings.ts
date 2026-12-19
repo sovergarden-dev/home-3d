@@ -471,7 +471,7 @@ interface Candidate<T> {
 
 const INSTANCE_CLEARANCE = 1.0;
 
-class ClearanceGrid {
+export class ClearanceGrid {
   private readonly columns = new Map<number, Map<number, Position2[]>>();
   private readonly cellSize: number;
 

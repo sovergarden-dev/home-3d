@@ -3,8 +3,8 @@ import {
   PLATFORM_HALF_WIDTH,
   SHELTER,
   type TrafficIsland,
+  type planSouthMedian,
 } from "@/world/enrichment/boulevard";
-import type { StreetTrimQuad } from "./streetStyling";
 import { pushFaceBox, type DetailBox } from "./focalDetails";
 import type { LandmarkSign } from "./landmarkSigns";
 import type { StreetTree } from "./streetTrees";
@@ -13,18 +13,6 @@ const curb = "#cac5b5";
 const enamel = "#155957";
 const metal = "#718585";
 const deck = 0.19;
-
-export function boulevardMarkings(quads: readonly StreetTrimQuad[], islands: TrafficIsland[]) {
-  return quads.filter((quad) => {
-    if (quad.kind !== "lane_marking") return true;
-    const island = islands.find((item) => item.sideRoadId === quad.roadId);
-    if (!island) return true;
-    const { face, span } = island;
-    const x = (quad.aLeft[0] + quad.bRight[0]) / 2 - face.midX;
-    const z = (quad.aLeft[1] + quad.bRight[1]) / 2 - face.midZ;
-    return Math.abs(x * face.ex + z * face.ez) > span / 2;
-  });
-}
 
 function addShelter(
   island: TrafficIsland,
@@ -164,6 +152,49 @@ function addShelter(
       pushFaceBox(details, frame, board + i * 0.24, y, -0.63, SHELTER.board.front, 0.08, 0.09, ink);
     }
     pushFaceBox(details, frame, board, y - 0.17, -0.65, -0.63, 0.9, 0.07, metal);
+  }
+}
+
+export function addSouthMedian(
+  { face, beds }: ReturnType<typeof planSouthMedian>,
+  details: DetailBox[],
+  foliage: DetailBox[],
+) {
+  const width = BED_HALF_WIDTH;
+  for (const { start, end } of beds) {
+    const length = end - start;
+    const center = (start + end) / 2;
+    pushFaceBox(details, face, center, 0.09, -width, width, length, 0.18, curb);
+    pushFaceBox(
+      details,
+      face,
+      center,
+      0.19,
+      -width + 0.14,
+      width - 0.14,
+      length - 0.3,
+      0.05,
+      "#5d753e",
+    );
+    const count = Math.ceil(length / 1.1);
+    for (let i = 0; i < count; i++) {
+      const x = start + ((i + 0.5) / count) * length;
+      const side = Math.sin(x) * 0.18;
+      pushFaceBox(
+        foliage,
+        face,
+        x,
+        0.37,
+        side - 0.85,
+        side + 0.85,
+        1.68,
+        0.63,
+        i % 2 ? "#638d48" : "#577e37",
+      );
+      if (i % 3 === 1) {
+        pushFaceBox(foliage, face, x, 0.59, side - 0.37, side + 0.37, 0.71, 0.2, "#c28540");
+      }
+    }
   }
 }
 

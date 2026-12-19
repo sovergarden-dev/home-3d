@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import { confidenceColor } from "@/engine/confidence/wallConfidence";
+import { buildSelectedFeatureInfo } from "@/engine/demoScene";
 import { createLifeRenderer } from "@/engine/life/rendering";
 import { buildLifeGraph } from "@/engine/life/graph";
 import { buildPovRoute } from "@/engine/life/pov";
@@ -24,6 +25,7 @@ import {
   signedRingArea,
   surfaceAreaIntersects,
   surfaceCentroid,
+  validateSurfaceGeometry,
 } from "@/world/geometry";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing } from "@/world/enrichment/planMassing";
@@ -114,6 +116,49 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     expect(planFocalLandmarks(HOME_NEIGHBORHOOD, null)).toBeNull();
     expect(planFocalLandmarks(SYNTHETIC_NEIGHBORHOOD, massingPlan)).toBeNull();
     expect(planFocalLandmarks(structuredClone(HOME_NEIGHBORHOOD), massingPlan)).toBeNull();
+  });
+
+  it("fits the four corners around the source buildings and leaves both porches walkable", () => {
+    const { massingPlan, infillPlan } = canonicalPlans();
+    const plan = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
+    const { shells, loft, canopy, posts } = plan.frontages;
+    const safe = createWorldSafePose(HOME_NEIGHBORHOOD, massingPlan);
+    const sources = [...HOME_NEIGHBORHOOD.buildings, ...infillPlan.items].map(
+      (item) => item.geometry,
+    );
+    const neighbours = [plan.bankWing, plan.portal, plan.hall, plan.lobby, plan.service];
+    for (const [index, shell] of shells.entries()) {
+      const { footprint, minY, maxY } = shell;
+      expect(validateSurfaceGeometry(footprint)).toEqual([]);
+      expect(sources.some((source) => surfaceAreaIntersects(source, footprint))).toBe(false);
+      for (const other of [...neighbours, ...shells.slice(0, index)]) {
+        if ("minY" in other && (other.maxY <= minY || other.minY >= maxY)) continue;
+        expect(surfaceAreaIntersects(other.footprint, footprint)).toBe(false);
+      }
+      if (minY === 0) expect(safe(...surfaceCentroid(footprint), 0, "pedestrian", 0)).toBe(false);
+    }
+    const shop = footprintWalls(loft.footprint).find((wall) => wall.nz > 0.9)!;
+    expect(safe(shop.midX - shop.nx, shop.midZ - shop.nz, 0, "pedestrian", 0)).toBe(true);
+    expect(safe(...surfaceCentroid(canopy.footprint), 0, "pedestrian", 0)).toBe(true);
+    const bvh = buildCollisionBvh(HOME_NEIGHBORHOOD, [], shells);
+    const walk = resolveMovement(
+      bvh,
+      { x: shop.midX + shop.nx, z: shop.midZ + shop.nz, minY: 0, maxY: 1.8 },
+      { x: -2 * shop.nx, z: -2 * shop.nz },
+    );
+    expect(walk.collisions).toBe(0);
+    expect(
+      resolveMovement(
+        bvh,
+        { ...walk.position, minY: 0, maxY: 1.8 },
+        { x: -2 * shop.nx, z: -2 * shop.nz },
+      ).collisions,
+    ).toBeGreaterThan(0);
+    for (const post of posts) {
+      const center = surfaceCentroid(post.footprint);
+      expect(pointInPolygon(center, canopy.footprint)).toBe(true);
+      expect(safe(...center, 0, "pedestrian", 0)).toBe(false);
+    }
   });
 
   function bankRearProbe(bank: Building): [number, number] {
@@ -391,19 +436,32 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     }
   }, 20000);
 
-  it("keeps the central carriageway for cars and buses while retaining the sidewalk links", () => {
+  it("keeps the central carriageway for cars and buses and connects both directions of each crossing before signal filtering", () => {
     const { massingPlan } = canonicalPlans();
     const world = HOME_NEIGHBORHOOD;
     const graph = buildLifeGraph(world);
-    const routing = buildRoutingNetwork(
-      graph,
-      createWorldSafePose(world, massingPlan),
-      null,
-      world,
-    );
+    const routing = buildRoutingNetwork(graph, createWorldSafePose(world, massingPlan), 200, world);
     const { boulevard } = planFocalLandmarks(world, massingPlan)!;
     const central = "road-osm-300m-primary-way-1539068826-4fcded68d1";
     const pedestrians = routing.forKind("pedestrian");
+    const reachable = new Set(pedestrians.entryDIds);
+    for (const id of reachable) {
+      for (const link of pedestrians.transitions[id]!) reachable.add(link.toDId);
+    }
+    for (const way of [723180040, 716738900, 716735608]) {
+      const crossing = pedestrians.lanes.filter(
+        (lane) =>
+          pedestrians.suitableDir[lane.dId] &&
+          graph.edges[lane.edgeId]!.roadId.includes(`-way-${way}-`),
+      );
+      expect(new Set(crossing.map((lane) => lane.dir))).toEqual(new Set([-1, 1]));
+      for (const lane of crossing) {
+        expect(Math.abs(lane.offset)).toBeLessThan(1);
+        expect(reachable.has(lane.dId), String(way)).toBe(true);
+        expect(pedestrians.continuable[lane.dId], String(way)).toBe(1);
+        expect(pedestrians.exitRank[lane.dId], String(way)).toBeGreaterThanOrEqual(0);
+      }
+    }
     const sidewalks = pedestrians.lanes.filter(
       (lane) => pedestrians.suitableDir[lane.dId] && graph.edges[lane.edgeId]!.roadId === central,
     );
@@ -420,6 +478,8 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       );
       expect(arrives && leaves).toBe(true);
     }
+    const paths = world.roads.filter((road) => road.roadClass === "alley");
+    expect(paths).toHaveLength(18);
     for (const kind of ["motorbike", "bicycle", "tricycle", "car", "bus"] as const) {
       const { lanes, suitableDir, transitions } = routing.forKind(kind);
       const accepted = new Set(
@@ -428,6 +488,30 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
           .map((lane) => graph.edges[lane.edgeId]!.roadId),
       );
       expect(accepted.has(central), kind).toBe(kind === "car" || kind === "bus");
+      expect(
+        paths.filter((road) => accepted.has(road.localId)),
+        kind,
+      ).toEqual([]);
+      if (kind === "motorbike") {
+        for (const way of [466671837, 722622674, 722622675]) {
+          expect([...accepted].some((id) => id.includes(`-way-${way}-`))).toBe(false);
+        }
+      }
+      const positions = [
+        [466671834, 3],
+        [706575585, 2.25],
+        [32575864, kind === "motorbike" ? 4 : 0],
+        [720034787, kind === "car" ? -3 : kind === "motorbike" ? 3 : 0],
+      ] as const;
+      for (const [way, expectedOffset] of positions) {
+        const offsets = lanes
+          .filter(
+            (lane) =>
+              suitableDir[lane.dId] && graph.edges[lane.edgeId]!.roadId.includes(`-way-${way}-`),
+          )
+          .map((lane) => lane.offset);
+        expect(new Set(offsets), kind).toEqual(new Set([expectedOffset]));
+      }
       const links = transitions.flat();
       const roadId = (laneId: number) => graph.edges[lanes[laneId]!.edgeId]!.roadId;
       for (const { sideRoadId } of boulevard) {
@@ -446,6 +530,26 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
           kind,
         ).toBe(true);
       }
+    }
+  });
+
+  it("keeps a continuous path across both ends of the southern planted median", () => {
+    const { massingPlan } = canonicalPlans();
+    const world = HOME_NEIGHBORHOOD;
+    const safe = createWorldSafePose(world, massingPlan);
+    const { median } = planFocalLandmarks(world, massingPlan)!;
+    for (const way of [716738900, 716735608]) {
+      const [a, b] = world.roads.find((road) => road.localId.includes(`-way-${way}-`))!.polylineENU;
+      const angle = Math.atan2(b![1] - a![1], b![0] - a![0]);
+      for (let i = 0; i <= 40; i++) {
+        const x = a![0] + ((b![0] - a![0]) * i) / 40;
+        const z = a![1] + ((b![1] - a![1]) * i) / 40;
+        expect(safe(x, z, angle, "pedestrian", 0)).toBe(true);
+      }
+    }
+    expect(median.beds).toHaveLength(7);
+    for (const bed of median.beds) {
+      expect(safe(...surfaceCentroid(bed.footprint), 0, "pedestrian", 0)).toBe(false);
     }
   });
 
@@ -500,7 +604,7 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     }
   });
 
-  it("switches between the illustrated and source buildings on both northern corners", () => {
+  it("keeps bilingual crossings and picks only the visible junction buildings when switching layers", () => {
     const { factory, dispose } = sharedMaterials();
     const { massingPlan, facadePlan, infillPlan } = canonicalPlans();
     const bundle = buildWorldMeshes(
@@ -531,8 +635,45 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
         (b) => b.localId === "building-focal-corner-nw",
       )!;
       const annex = { featureId: bank.localId, estimatedOrigin: "estimated_procedural" };
+      const labels = () => bundle.layers.labels.children.map((item) => item.userData["label"]);
+      expect(labels()).toContain("Lối sang đường");
+      expect(labels()).toContain("Vỉa hè");
+      bundle.setLabelLanguage("en");
+      expect(labels()).toContain("Pedestrian crossing");
+      expect(labels()).toContain("Sidewalk");
+      const crossing = HOME_NEIGHBORHOOD.roads.find((road) =>
+        road.localId.includes("-716738900-"),
+      )!;
+      const [a, b] = crossing.polylineENU;
+      const hit = pickAt((a![0] + b![0]) / 2, (a![1] + b![1]) / 2);
+      expect(hit?.featureId).toBe(crossing.localId);
+      const info = buildSelectedFeatureInfo(HOME_NEIGHBORHOOD, hit!);
+      expect(info).toMatchObject({ nameVi: "Lối sang đường", nameEn: "Pedestrian crossing" });
+      expect(info?.roadClass).toBeUndefined();
+      bundle.setLabelLanguage("vi");
       const rear = bankRearProbe(bank);
-      const rowId = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!.row.sourceBuildingId;
+      const { row, frontages } = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
+      const rowId = row.sourceBuildingId;
+      const roofTargets = [
+        frontages.loft,
+        frontages.townhouse,
+        frontages.returnShop,
+        frontages.southShop,
+        frontages.rear,
+        frontages.canopy,
+      ];
+      for (const shell of roofTargets) {
+        const hit = pickAt(...surfaceCentroid(shell.footprint));
+        expect(hit).toMatchObject({
+          featureId: shell.featureId,
+          estimatedOrigin: "estimated_procedural",
+        });
+        expect(buildSelectedFeatureInfo(HOME_NEIGHBORHOOD, hit!)).toMatchObject({
+          estimated: true,
+          nameVi: expect.stringMatching(/\S/),
+          nameEn: expect.stringMatching(/\S/),
+        });
+      }
       const shops = { featureId: rowId, estimatedLevels: 2, estimatedWallHeight: 6.6 };
       expect(pickAt(...rear)).toMatchObject(annex);
       expect(pickRoof(rowId)).toMatchObject(shops);
@@ -583,6 +724,9 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       bundle.setConfidenceVisible(true);
       expect(pickRoof(corner, 0)?.featureId).toBe("building-focal-corner-ne-yard");
       expect(pickAt(...rear)?.featureId).not.toBe(bank.localId);
+      for (const shell of roofTargets) {
+        expect(pickAt(...surfaceCentroid(shell.footprint))?.featureId).not.toBe(shell.featureId);
+      }
       const sourceRow = pickRoof(rowId);
       expect(sourceRow?.featureId).toBe(rowId);
       expect(sourceRow?.estimatedOrigin).toBeUndefined();

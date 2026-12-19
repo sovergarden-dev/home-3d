@@ -203,6 +203,7 @@ describe("surveyed street openings", () => {
       }
       const dash = new THREE.Matrix4();
       const point = new THREE.Vector3();
+      const laneLines: PaintFootprint[] = [];
       let checkedDashes = 0;
       for (let index = 0; index < dashes.count; index++) {
         dashes.getMatrixAt(index, dash);
@@ -217,12 +218,34 @@ describe("surveyed street openings", () => {
         const marking = paintFootprint(dashes.geometry.boundingBox!, dash);
         if (marking.halfX.cross(marking.halfZ) === 0) continue;
         checkedDashes++;
+        laneLines.push(marking);
         expect(
           stripeFootprints.some((stripe) => sharesPaintArea(marking, stripe)),
           `Ground marking ${index}`,
         ).toBe(false);
       }
       expect(checkedDashes).toBeGreaterThan(0);
+      const dividers = (way: number, startIndex: number, endIndex: number) => {
+        const road = HOME_NEIGHBORHOOD.roads.find((item) => item.localId.includes(`-way-${way}-`))!;
+        const start = new THREE.Vector2(...road.polylineENU.at(startIndex)!);
+        const axis = new THREE.Vector2(...road.polylineENU.at(endIndex)!).sub(start).normalize();
+        const offsets = new Set<number>();
+        for (const { center } of laneLines) {
+          const delta = center.clone().sub(start);
+          const along = axis.dot(delta);
+          const offset = axis.cross(delta);
+          if (along > 6 && along < 48 && Math.abs(offset) < road.carriagewayWidth! / 2 - 0.3) {
+            offsets.add(Math.round(offset * 100) / 100);
+          }
+        }
+        return [...offsets].sort((a, b) => a - b);
+      };
+      expect(dividers(466671834, 1, 2)).toEqual([0]);
+      expect(dividers(32575864, 2, 1)).toEqual([-2, 2]);
+      expect(dividers(720034787, -2, -3)).toEqual([-1.5, 1.5]);
+      expect(dividers(706575585, 1, 2)).toEqual([0]);
+      expect(dividers(326848001, -2, -3)).toEqual([]);
+      expect(dividers(466671836, 0, 1)).toEqual([]);
     } finally {
       world.dispose();
     }
