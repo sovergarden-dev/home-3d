@@ -440,12 +440,7 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     const { massingPlan } = canonicalPlans();
     const world = HOME_NEIGHBORHOOD;
     const graph = buildLifeGraph(world);
-    const routing = buildRoutingNetwork(
-      graph,
-      createWorldSafePose(world, massingPlan),
-      200,
-      world,
-    );
+    const routing = buildRoutingNetwork(graph, createWorldSafePose(world, massingPlan), 200, world);
     const { boulevard } = planFocalLandmarks(world, massingPlan)!;
     const central = "road-osm-300m-primary-way-1539068826-4fcded68d1";
     const pedestrians = routing.forKind("pedestrian");
