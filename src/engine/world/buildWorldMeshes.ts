@@ -1,5 +1,6 @@
 import { addFocalCrossings } from "./focalCrossings";
 import { JUNCTION_LANES } from "@/world/enrichment/boulevard";
+import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import {
   createMetricExtrudeUVGenerator,
   paintExtrudedShellColors,
@@ -1035,15 +1036,16 @@ function createStrip(
 }
 
 const frozenStreetTrimCache = new WeakMap<WorldData, ProceduralStreetTrimPlan>();
-const illustratedStreetTrimCache = new WeakMap<WorldData, ProceduralStreetTrimPlan>();
 
-function getStreetTrimPlan(world: WorldData, illustrated: boolean): ProceduralStreetTrimPlan {
-  const cache = illustrated ? illustratedStreetTrimCache : frozenStreetTrimCache;
-  const cached = cache.get(world);
+function getStreetTrimPlan(world: WorldData): ProceduralStreetTrimPlan {
+  const cached = frozenStreetTrimCache.get(world);
   if (cached) return cached;
-  const computed = planProceduralStreetTrim(world, illustrated ? JUNCTION_LANES : undefined);
+  const computed = planProceduralStreetTrim(
+    world,
+    world === HOME_NEIGHBORHOOD ? JUNCTION_LANES : undefined,
+  );
   if (Object.isFrozen(world) && Object.isFrozen(world.roads) && Object.isFrozen(world.buildings)) {
-    cache.set(world, computed);
+    frozenStreetTrimCache.set(world, computed);
   }
   return computed;
 }
@@ -2798,7 +2800,7 @@ export function buildWorldMeshes(
     );
     layers.roads.add(estimatedStructureSidewalkGroup);
   }
-  const streetTrimPlan = getStreetTrimPlan(world, landmarks !== null);
+  const streetTrimPlan = getStreetTrimPlan(world);
   const streetQuads = streetTrimPlan.quads;
   const streetTrimBatch = createStreetTrimGroup(streetQuads, disposables);
   const estimatedStreetStylingGroup = streetTrimBatch.group;

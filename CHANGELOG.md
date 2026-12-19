@@ -21,6 +21,7 @@
 ### Fixed
 
 - Keep decorative poles and planters clear of traffic and existing street furniture. Align lamp arms with their posts and attach both ends of each wire.
+- Align lane markings with vehicle paths even when estimated buildings are unavailable. Seat each parked tyre at its own pavement height and connect pedestrian approaches to the crossings before signal filtering.
 - Label pedestrian crossings and sidewalks in both languages, and keep simulated vehicles off those paths.
 - Align traffic and lane markings with mapped lane counts. Keep both crossings through the southern median clear.
 

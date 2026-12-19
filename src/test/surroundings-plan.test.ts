@@ -332,6 +332,37 @@ describe("planSurroundings density and placement", () => {
 });
 
 describe("surroundings meshes", () => {
+  it("rests both tyres on the sampled pavement across a kerb step", () => {
+    const plan = planSurroundings(HOME_NEIGHBORHOOD, layer, "low");
+    const sidewalks = getCachedRaisedSidewalkElevationIndex(HOME_NEIGHBORHOOD);
+    for (const bike of plan.props.filter((item) => item.kind === "parked_motorbike")) {
+      const [x, z] = bike.position;
+      const dx = Math.cos(bike.heading);
+      const dz = Math.sin(bike.heading);
+      const heights = [-0.75, 0.45].map(
+        (offset) => sampleRaisedSidewalkElevation(sidewalks, x + dx * offset, z + dz * offset) ?? 0,
+      );
+      if (Math.abs(heights[0]! - heights[1]!) < 0.1) continue;
+      const meshes = createSurroundingsMeshes({ ...plan, props: [bike], trees: [] }, sidewalks);
+      try {
+        const mesh = meshes.props.getObjectByName("surroundings-props:baked") as THREE.Mesh;
+        const positions = mesh.geometry.getAttribute("position");
+        const contact = [Infinity, Infinity];
+        for (let i = 0; i < positions.count; i++) {
+          const along = (positions.getX(i) - x) * dx + (positions.getZ(i) - z) * dz;
+          const side = along < -0.15 ? 0 : 1;
+          contact[side] = Math.min(contact[side]!, positions.getY(i));
+        }
+        expect(contact[0]).toBeCloseTo(heights[0]!, 4);
+        expect(contact[1]).toBeCloseTo(heights[1]!, 4);
+        return;
+      } finally {
+        meshes.dispose();
+      }
+    }
+    throw new Error("No parked bike spans the kerb");
+  });
+
   it("renders every tier with at most 7 instanced draws and disposes owned resources", () => {
     for (const tier of tiers) {
       const plan = planSurroundings(HOME_NEIGHBORHOOD, layer, tier);

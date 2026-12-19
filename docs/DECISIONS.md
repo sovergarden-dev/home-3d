@@ -17,6 +17,8 @@ Lớp minh họa ghép năm khối vào phần trống quanh các công trình �
 
 Bốn xe đỗ dưới phần nhà nhô ra được dịch dọc bó vỉa để chừa cửa. Bánh xe đặt theo mặt hè tại từng trục. Xe đỗ và cây là vật trang trí theo [quy ước về vật thể ven đường](SURROUNDINGS_GOLDEN.md). Khi bật kiểm tra độ tin cậy, cảnh ẩn các phần ghép, xe máy đỗ và vùng cản bổ sung của chế độ đi bộ. Tọa độ, ranh lô, chiều cao và hiện trạng công trình vẫn chờ khảo sát, nghiệm thu. Gói G1 giữ `REAL_WORLD_NOT_VERIFIED`.
 
+Đồ thị đi bộ xét cả vỉa hè đối diện trên các nhánh một chiều ở giao lộ nếu phía đi thuận bị chắn. Tại ki-ốt Đông Bắc, hai đoạn rẽ thay thế hai đầu của đoạn thẳng. Mỗi đoạn rẽ được kiểm tra va chạm riêng. Trước khi lọc theo đèn, có đường vào và ra ở cả hai hướng cho lối phía bắc và hai lối phía nam. Khi chạy với đèn hai pha, mô phỏng loại các đoạn rẽ cắt cả hai luồng xe, nên người đi bộ tự động chưa đi xuyên qua lối phía bắc. Người dùng vẫn có thể điều khiển đi bộ qua đây.
+
 ## Mặt phố và các lối sang đường tại ngã tư (18/12/2026)
 
 - **A, E1 và G.** Đường bao ngân hàng trong bản OSM đã ghim và khối góc trong gói chủ nhà chồng lên nhau một phần. OSM cho thấy ngân hàng và dãy phố giáp nhau ở cạnh phía sau. Cảnh giữ mặt tiền của chủ nhà và nối phần sau bằng một cánh nhà minh họa thấp hơn một tầng. Các đỉnh ghép lấy từ cạnh chung trước khi thu mặt bằng dãy phố và từ tường sau ngân hàng. Hẻm phía rạp vẫn thông. Khi xem độ tin cậy, cánh nhà và vùng cản của nó cùng ẩn. [Ngân hàng](https://www.openstreetmap.org/way/1491399184) · [Dãy phố](https://www.openstreetmap.org/way/1587327901)

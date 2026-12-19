@@ -983,10 +983,11 @@ describe("static mesh merge by material", () => {
       "street-trim:instanced",
     ) as THREE.InstancedMesh;
     expect(instancedTrim).toBeInstanceOf(THREE.InstancedMesh);
-    expect(instancedTrim.count).toBe(1185);
+    expect(instancedTrim.count).toBe(1111);
     expect(instancedTrim.geometry.getAttribute("normal").getY(0)).toBeGreaterThan(0.99);
 
     const plan = planProceduralStreetTrim(HOME_NEIGHBORHOOD);
+    expect(plan.quads).toHaveLength(1185);
     const mark = plan.quads.find((quad) => quad.kind === "lane_marking")!;
     const cx = (mark.aLeft[0] + mark.bRight[0]) / 2;
     const cz = (mark.aLeft[1] + mark.bRight[1]) / 2;

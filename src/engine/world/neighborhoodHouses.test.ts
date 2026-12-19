@@ -436,7 +436,7 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     }
   }, 20000);
 
-  it("keeps the central carriageway for cars and buses while retaining the sidewalk links", () => {
+  it("keeps the central carriageway for cars and buses and connects both directions of each crossing before signal filtering", () => {
     const { massingPlan } = canonicalPlans();
     const world = HOME_NEIGHBORHOOD;
     const graph = buildLifeGraph(world);
@@ -449,6 +449,10 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     const { boulevard } = planFocalLandmarks(world, massingPlan)!;
     const central = "road-osm-300m-primary-way-1539068826-4fcded68d1";
     const pedestrians = routing.forKind("pedestrian");
+    const reachable = new Set(pedestrians.entryDIds);
+    for (const id of reachable) {
+      for (const link of pedestrians.transitions[id]!) reachable.add(link.toDId);
+    }
     for (const way of [723180040, 716738900, 716735608]) {
       const crossing = pedestrians.lanes.filter(
         (lane) =>
@@ -456,7 +460,11 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
           graph.edges[lane.edgeId]!.roadId.includes(`-way-${way}-`),
       );
       expect(new Set(crossing.map((lane) => lane.dir))).toEqual(new Set([-1, 1]));
-      for (const lane of crossing) expect(Math.abs(lane.offset)).toBeLessThan(1);
+      for (const lane of crossing) {
+        expect(Math.abs(lane.offset)).toBeLessThan(1);
+        expect(reachable.has(lane.dId), String(way)).toBe(true);
+        expect(pedestrians.continuable[lane.dId], String(way)).toBe(1);
+      }
     }
     const sidewalks = pedestrians.lanes.filter(
       (lane) => pedestrians.suitableDir[lane.dId] && graph.edges[lane.edgeId]!.roadId === central,

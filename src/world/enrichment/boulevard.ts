@@ -7,6 +7,7 @@ export const CENTRAL_CARRIAGEWAY = "road-osm-300m-primary-way-1539068826-4fcded6
 const SOUTH_CROSSING = "road-osm-300m-primary-way-716738900-26a3e409fd";
 const WEST_ARM = "road-osm-300m-primary-way-706575585-0162a47d57";
 export const EAST_ARM = "road-osm-300m-primary-way-720034787-5f2878ec44";
+export const NORTHEAST_APPROACH = "road-osm-300m-primary-way-1486203687-e187516186";
 export const COURT_SHOP_ID = `infill-v1-${WEST_ARM}-s1-R-6`;
 const NORTH_EXTENSION = "road-osm-300m-primary-way-466671837-35de416ee8";
 const CENTRAL_LINKS = [
@@ -30,7 +31,7 @@ export const JUNCTION_LANES: ReadonlyMap<string, 1 | 2 | 3> = new Map([
   [NORTH_EXTENSION, 2],
   [CENTRAL_LINKS[0], 1],
   [CENTRAL_LINKS[1], 1],
-  ["road-osm-300m-primary-way-1486203687-e187516186", 1],
+  [NORTHEAST_APPROACH, 1],
   ["road-osm-300m-primary-way-466671834-d059a29bb9", 2],
   ["road-osm-300m-primary-way-32575864-1047ada6fe", 3],
   [WEST_ARM, 2],

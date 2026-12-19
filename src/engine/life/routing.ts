@@ -4,6 +4,7 @@ import {
   isHomeFootway,
   JUNCTION_LANES,
   MOTORBIKE_RESTRICTED_LINKS,
+  NORTHEAST_APPROACH,
 } from "@/world/enrichment/boulevard";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import { LIFE_DIMENSIONS, type LifeKind } from "./dimensions";
@@ -2058,6 +2059,7 @@ export function buildRoutingNetwork(
         const degTo = physicalDeg[toNode]!;
         const accessOk = suitableAccess(edge, kind, dir);
         const onFootway = walker && isHomeFootway(world, edge.roadClass);
+        const cornerLanding = home && kind === "pedestrian" && edge.roadId === NORTHEAST_APPROACH;
         const edgeRoad = roadById.get(edge.roadId);
         const edgeDeckY = roadDeckY(edgeRoad);
         const isRaisedDeck =
@@ -2270,16 +2272,43 @@ export function buildRoutingNetwork(
             samplePieceChain(candPieces, candLen, pose, discardChainMeta);
             rT = Math.hypot(pose.x - centerX, pose.z - centerZ);
           }
+          // On the short kiosk approach the two turns replace the ends of the straight sidewalk.
+          let walkablePieces = candPieces;
+          if (cornerLanding && candPieces.length === 1 && candPieces[0]!.kind === 0) {
+            const line = candPieces[0]!;
+            const { isPerimeterEntry, isPerimeterExit } = resolvePerimeterEndpoints(
+              candPieces,
+              candLen,
+              rF,
+              rT,
+              cachedWalkerLane,
+            );
+            const { trimStart, trimEnd } = resolveTrimRange(
+              candLen,
+              offsetVal,
+              isPerimeterEntry,
+              isPerimeterExit,
+            );
+            walkablePieces = [
+              linePiece(
+                line.p0x + line.t0x * (isPerimeterEntry ? 0 : trimStart),
+                line.p0z + line.t0z * (isPerimeterEntry ? 0 : trimStart),
+                line.p1x - line.t1x * (isPerimeterExit ? 0 : trimEnd),
+                line.p1z - line.t1z * (isPerimeterExit ? 0 : trimEnd),
+                0,
+              ),
+            ];
+          }
           let geoSafe =
             laneAccessOk &&
             pieceChainSafe(
-              candPieces,
+              walkablePieces,
               kind,
               edgeDeckY,
               edgeDeckY,
               edgeRoad,
               edgeRoad,
-              cachedWalkerLane?.safeSamples,
+              cornerLanding ? undefined : cachedWalkerLane?.safeSamples,
             );
           if (geoSafe && walker && !onFootway) {
             if (cachedWalkerLane) {
@@ -2351,6 +2380,8 @@ export function buildRoutingNetwork(
           chosenOffset = edge.width / 2 + Math.max(0.36, dims.halfWidth);
         } else if (onFootway) {
           chosenOffset = edge.width / 6;
+        } else if (cornerLanding) {
+          chosenOffset = dir * (edge.width / 2 + dims.halfWidth);
         } else if (structureCandidates.length > 0) {
           chosenOffset = edge.width / 2 + structureCandidates[0]!;
         } else if (walker) {
@@ -2392,7 +2423,14 @@ export function buildRoutingNetwork(
           : buildDirectedLanePieces(edge, dir, chosenOffset, aLat, baseSpeed);
         let evaluated = evaluateCandidate(pieces, chosenOffset, walkerCand);
 
-        if (!evaluated.isSafe && laneAccessOk && walker && !onFootway && kind !== "vendor") {
+        if (
+          !evaluated.isSafe &&
+          laneAccessOk &&
+          walker &&
+          !onFootway &&
+          !cornerLanding &&
+          kind !== "vendor"
+        ) {
           const clampDeck = (off: number) =>
             Math.max(dims.halfWidth, Math.min(deckW - dims.halfWidth, off));
           const minOffDeck = Math.max(0.35, dims.halfWidth);
@@ -2411,6 +2449,15 @@ export function buildRoutingNetwork(
                     clampDeck(dims.halfWidth),
                   ]
                 : [Math.max(minOffDeck, fallbackSidewalkWidth / 2), minOffDeck];
+          // A divided road can have only one clear sidewalk between consecutive crossings.
+          if (
+            home &&
+            kind === "pedestrian" &&
+            JUNCTION_LANES.has(edge.roadId) &&
+            edge.direction !== "both"
+          ) {
+            fallbackKerbOffsets.push(-edge.width - minOffDeck);
+          }
           for (const kerbOffset of fallbackKerbOffsets) {
             chosenOffset = edge.width / 2 + kerbOffset;
             walkerCand = getWalkerLaneCandidate(chosenOffset);

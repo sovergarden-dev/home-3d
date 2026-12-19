@@ -46,7 +46,7 @@ Bộ dựng khối ước tính bỏ qua 15 công trình khảo sát đã đư�
 | `planProceduralStreetTrim` |               1102 |               83 |                    — | `2be6fda7293d9f6e0eab2a9ee34019de3671f8c05d40ecdf05b9de5daeda1969` |
 | `planRaisedSidewalks`      |                  — |                — |                  413 | `77c717e1006d369c1d58d7459641c18d5320d8e88f0bba93381a5b674ee0440c` |
 
-138 tuyến có `surface: "unknown"` được minh họa bằng 35 `primary_asphalt`, 26 `secondary_asphalt`, 20 `residential_asphalt` (11 `residential` và 9 `unknown`), 39 `service_pavement` và 18 `alley_concrete`. Cả 1.185 tứ giác chi tiết dùng chung `street-trim:instanced`, tắt nhận bóng và bỏ qua thao tác chọn.
+138 tuyến có `surface: "unknown"` được minh họa bằng 35 `primary_asphalt`, 26 `secondary_asphalt`, 20 `residential_asphalt` (11 `residential` và 9 `unknown`), 39 `service_pavement` và 18 `alley_concrete`. Bộ sinh mặc định tạo 1.185 tứ giác. Cảnh G1 dùng số làn riêng của từng nhánh giao lộ ngay cả khi thiếu lớp khối nhà, nên có 1.028 tứ giác vạch làn và 83 tứ giác viền ngõ. Cả 1.111 tứ giác dùng chung `street-trim:instanced`, tắt nhận bóng và bỏ qua thao tác chọn.
 
 Bật `setConfidenceVisible(true)` sẽ hiện vỉa hè có nguồn `raised-sidewalks:source` (`origin: "source"`) và ẩn vỉa hè ước tính `raised-sidewalks:mesh` (`origin: "estimated_procedural"`, một lưới trong `HOME_NEIGHBORHOOD`). Mặt vỉa hè cao 0,14 m, dải bó vỉa rộng 0,18 m nằm trong bề rộng vỉa hè. Các cạnh sắc có pháp tuyến hướng ra ngoài. Dốc dài 0,6 m hạ bằng mặt đường tại chỗ qua đường. Khoảng trống được kiểm từ mép bó vỉa đến hết mặt sau, với 0 trường hợp giao nhà.
 

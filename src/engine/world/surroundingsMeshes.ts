@@ -145,17 +145,30 @@ function parkedMotorbike(
   const rearY = wheelHeight(rear);
   const frontY = wheelHeight(front);
   const pitch = Math.atan2(frontY - rearY, front - rear);
-  const base = compose(x, rearY - rear * Math.sin(pitch), z, 1, 1, 1, -heading);
-  base.multiply(new THREE.Matrix4().makeRotationZ(pitch));
+  const ground = compose(x, 0, z, 1, 1, 1, -heading);
+  const axleMidpoint = (rear + front) / 2;
+  const radius = 0.25;
+  const base = ground
+    .clone()
+    .multiply(new THREE.Matrix4().makeTranslation(axleMidpoint, radius + (frontY + rearY) / 2, 0))
+    .multiply(new THREE.Matrix4().makeRotationZ(pitch))
+    .multiply(new THREE.Matrix4().makeTranslation(-axleMidpoint, -radius, 0));
   const body = BIKE_COLOURS[prop.variant % BIKE_COLOURS.length]!;
   const rubber = 0x20242a;
   const metal = 0xabb1ae;
   const detailed = Math.hypot(x, z) < DETAIL_RADIUS;
-  for (const axle of [rear, front]) {
-    wheels.push({ matrix: local(base, axle, 0.25, 0, 0.5, 0.5, 0.13), color: rubber });
+  for (const [axle, height] of [
+    [rear, rearY],
+    [front, frontY],
+  ] as const) {
+    const hub = height + radius;
+    wheels.push({
+      matrix: local(ground, axle, hub, 0, 2 * radius, 2 * radius, 0.13),
+      color: rubber,
+    });
     if (detailed) {
-      wheels.push({ matrix: local(base, axle, 0.25, 0, 0.32, 0.32, 0.138), color: metal });
-      wheels.push({ matrix: local(base, axle, 0.25, 0, 0.2, 0.2, 0.144), color: 0x475055 });
+      wheels.push({ matrix: local(ground, axle, hub, 0, 0.32, 0.32, 0.138), color: metal });
+      wheels.push({ matrix: local(ground, axle, hub, 0, 0.2, 0.2, 0.144), color: 0x475055 });
     }
   }
   const part = (
