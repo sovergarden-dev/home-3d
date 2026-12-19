@@ -11,6 +11,8 @@
 
 ## Khu vực trước rạp Đại Quang
 
+Ngày 19/12/2026, dự án đối chiếu các mặt bằng còn khuyết, thuộc tính làn xe và phân loại lối đi qua OpenStreetMap API 0.6 và các tệp nguồn đã ghim. Hình minh họa dùng cạnh nhà trong gói cùng các đường bao của [© OpenStreetMap contributors, ODbL 1.0](https://www.openstreetmap.org/copyright) và [Google Open Buildings, CC BY 4.0](https://sites.research.google/open-buildings/). Hai đường bao bên hông và sau nhà hàng là mục 475 và 502, đếm từ 0 trong mảng `features` của `open-buildings-350m.offsets.json`. Các phần minh họa đã được thu vào theo nhà có sẵn. [Chi tiết từng góc và nguồn của từng tuyến](DECISIONS.md#các-khoảng-trống-ở-bốn-góc-và-luồng-xe-qua-ngã-tư-19122026)
+
 Ngày 18/12/2026, dự án đối chiếu cạnh tiếp giáp của ngân hàng với dãy phố và các nút sang đường bằng bản OSM đã ghim cùng OpenStreetMap API 0.6. Dữ liệu thuộc [© OpenStreetMap contributors, ODbL 1.0](https://www.openstreetmap.org/copyright). Cánh nhà phía sau, cách chia nhịp, tầng ở, vật liệu và biển cửa hàng là minh họa. [Đối tượng và giới hạn sử dụng](DECISIONS.md#mặt-phố-và-các-lối-sang-đường-tại-ngã-tư-18122026)
 
 Ngày 18/12/2026, dự án đối chiếu thuộc tính khu đất, số làn, hướng lưu thông, phương tiện và tiện ích trạm xe buýt qua OpenStreetMap API 0.6. Dữ liệu thuộc [© OpenStreetMap contributors, ODbL 1.0](https://www.openstreetmap.org/copyright). Hình dáng nhà chờ, dải cây, cổng và hàng rào do mã dựng cảnh tạo ra. [Danh sách đối tượng OSM và cách sử dụng](DECISIONS.md#sân-đông-bắc-và-đường-trước-rạp-đại-quang-18122026)

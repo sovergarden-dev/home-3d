@@ -4,9 +4,13 @@
 
 ### Added
 
+- Add five selectable, estimated buildings around the junction and a walkable tiled forecourt with a column-supported canopy at Sik Dak Fook.
+
 - Add two sheltered bus stops and planted traffic islands near Đại Quang with collision boundaries for walking and traffic.
 
 ### Changed
+
+- Fit parked scooters to sidewalk height, branch the trees near the junction and light recessed entrances from their doorways.
 
 - Illustrate the bank wing and residential shop row west of the junction, refine the southeast balconies and shopfronts, and distinguish the house under construction from the adjacent lighting shops.
 
@@ -15,6 +19,10 @@
 - Document the T5 field survey with photo references, measurement endpoints, evidence quality and acceptance checks.
 
 ### Fixed
+
+- Keep decorative poles and planters clear of traffic and existing street furniture. Align lamp arms with their posts and attach both ends of each wire.
+- Label pedestrian crossings and sidewalks in both languages, and keep simulated vehicles off those paths.
+- Align traffic and lane markings with mapped lane counts. Keep both crossings through the southern median clear.
 
 - Align the four pedestrian crossings with the pinned OSM road nodes, clear the southern landings and keep the bank's straight window frames clear of its curved sign.
 
