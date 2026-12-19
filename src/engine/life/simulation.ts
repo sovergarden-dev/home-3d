@@ -1,6 +1,8 @@
 import type { SurfaceGeometry, WorldData } from "@/world/schema";
 import type { MassingPlan, PlannedMassingItem } from "@/world/enrichment/planMassing";
 import { estimatedStreetSolids } from "@/world/enrichment/focalLandmarks";
+import { junctionTrafficRoads } from "@/world/enrichment/boulevard";
+import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import {
   createPitchedRoofPrism,
   pitchedRoofSliceAt,
@@ -38,6 +40,7 @@ import {
   type TransitionLink,
 } from "./routing";
 import {
+  createRoadSurfaceIndex,
   getCachedRaisedSidewalkElevationIndex,
   getCachedRoadSurfaceIndex,
   hasGroundLayerGrades,
@@ -49,7 +52,6 @@ import {
   isRaisedRoadDeck,
   roadDisplayElevation,
   roadSurfaceRenderElevation,
-  sampleRoadCarriagewayAxes,
   sampleRoadCarriagewayAxesForBox,
   sampleRoadSurfaceElevation,
   SIDEWALK_PEDESTRIAN_HEADROOM_METRES,
@@ -1229,6 +1231,7 @@ const computeCrosswalkAdmissionCutoff = (
   );
 
 interface WorldSignalNetworkContext {
+  readonly signalSurfaces: RoadSurfaceIndex | null;
   readonly roadRenderYByEdge: Float64Array;
   readonly roadDisplayYByEdge: Float64Array;
   readonly roadLayerByEdge: Int32Array;
@@ -1274,9 +1277,13 @@ const cachedWorldSignalContexts = new WeakMap<WorldData, Map<string, WorldSignal
 function buildWorldSignalNetworkContext(
   world: WorldData,
   graph: LifeGraph,
-  roadSurfaceIndex: RoadSurfaceIndex | null,
+  physicalSurfaces: RoadSurfaceIndex | null,
   signalIntersection: SignalIntersectionConfig | undefined,
 ): WorldSignalNetworkContext {
+  const roadSurfaceIndex =
+    physicalSurfaces && signalIntersection && world === HOME_NEIGHBORHOOD
+      ? createRoadSurfaceIndex({ ...world, roads: junctionTrafficRoads(world) })
+      : physicalSurfaces;
   const roadById = new Map(world.roads.map((road) => [road.localId, road]));
   const roadRenderYByEdge = Float64Array.from(graph.edges, (edge) => {
     const road = roadById.get(edge.roadId);
@@ -1671,6 +1678,7 @@ function buildWorldSignalNetworkContext(
   });
 
   return {
+    signalSurfaces: roadSurfaceIndex,
     roadRenderYByEdge,
     roadDisplayYByEdge,
     roadLayerByEdge,
@@ -2378,10 +2386,10 @@ export function createLifeSimulation(
     node: number,
     axisResolver?: RoadSignalAxisResolver,
   ): number => {
-    if (!roadSurfaceIndex) return 0;
+    if (!signalContext.signalSurfaces) return 0;
     const dims = LIFE_DIMENSIONS[kind];
     return sampleRoadCarriagewayAxesForBox(
-      roadSurfaceIndex,
+      signalContext.signalSurfaces,
       x,
       z,
       rotation,

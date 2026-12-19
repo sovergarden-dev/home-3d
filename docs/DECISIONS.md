@@ -1,5 +1,13 @@
 # Quyết định — Codex hiện hành, các pha trước giữ làm lịch sử
 
+## Lối bắc qua ba phần đường và bốn góc chờ (19/12/2026)
+
+Người đi bộ có thể đi từ góc ngân hàng sang ki-ốt và ngược lại qua ba tim đường trên [lối bắc OSM](https://www.openstreetmap.org/way/723180040). Hai khoảng trống giữa các nhóm vạch là chỗ chờ trong mô phỏng. Tác nhân xét lại pha đèn trước mỗi chặng, có thể phải chờ nhiều chu kỳ. Khi bắt đầu cảnh, người đi bộ xuất hiện trên các lối tiếp cận bên ngoài vùng đèn, tránh chỗ chờ giữa dòng xe.
+
+Gói G1 dùng chung bề rộng quy ước cho nhiều nhánh có số làn khác nhau. Nếu tính toàn bộ mặt lát và lối đi bộ như đường xe chạy, vùng rẽ chéo phủ cả chỗ sang đường. Khi xét đèn, mô phỏng dùng số làn ở bảng phân làn bên dưới và tính tới 1,5 m ngoài tim làn ngoài cùng, tối đa tới mép mặt đường. Bộ lọc khi lập tuyến và khi di chuyển cùng dùng vùng này. Đoạn rẽ xung đột với cả hai luồng xe vẫn bị loại. Phạm vi đèn trong mô hình rộng 16 m tính từ tâm giao lộ để bao gồm cả đầu phía ki-ốt.
+
+Hai chiều đi bộ có đường chờ riêng ở các góc. Bốn trụ đèn dùng chung vị trí cho hình ảnh và va chạm khi bật lớp minh họa. Bài kiểm thử theo dõi từng người từ góc xuất phát qua ba phần đường đến góc đối diện. Trong 240 giây mô phỏng, bài kiểm thử đối chiếu pha đèn khi người đi bộ bước vào từng phần đường, kiểm tra đèn Bắc–Nam đỏ trong thời gian họ còn ở đó và đo khoảng cách với xe. Bề rộng, thời lượng pha đèn, vị trí cột và chỗ chờ là thông số mô phỏng. Cần khảo sát tại chỗ theo [mục B3](T5_SURVEY.md) để xác định hiện trạng.
+
 ## Các khoảng trống ở bốn góc và luồng xe qua ngã tư (19/12/2026)
 
 Lớp minh họa ghép năm khối vào phần trống quanh các công trình đã có. Diện tích dưới đây là diện tích chiếu bằng trong mô hình, đã đối chiếu với đường bao mở trước khi thu mép hiển thị. Mặt đứng, cách chia tầng, cửa, cột, mái và vật liệu đều là ước lượng. [Phiếu đối chiếu A–H](T5_SURVEY.md)
@@ -17,7 +25,7 @@ Lớp minh họa ghép năm khối vào phần trống quanh các công trình �
 
 Bốn xe đỗ dưới phần nhà nhô ra được dịch dọc bó vỉa để chừa cửa. Bánh xe đặt theo mặt hè tại từng trục. Xe đỗ và cây là vật trang trí theo [quy ước về vật thể ven đường](SURROUNDINGS_GOLDEN.md). Khi bật kiểm tra độ tin cậy, cảnh ẩn các phần ghép, xe máy đỗ và vùng cản bổ sung của chế độ đi bộ. Tọa độ, ranh lô, chiều cao và hiện trạng công trình vẫn chờ khảo sát, nghiệm thu. Gói G1 giữ `REAL_WORLD_NOT_VERIFIED`.
 
-Đồ thị đi bộ xét cả vỉa hè đối diện trên các nhánh một chiều ở giao lộ nếu phía đi thuận bị chắn. Tại ki-ốt Đông Bắc, hai đoạn rẽ thay thế hai đầu của đoạn thẳng. Mỗi đoạn rẽ được kiểm tra va chạm riêng. Trước khi lọc theo đèn, có đường vào và ra ở cả hai hướng cho lối phía bắc và hai lối phía nam. Khi chạy với đèn hai pha, mô phỏng loại các đoạn rẽ cắt cả hai luồng xe, nên người đi bộ tự động chưa đi xuyên qua lối phía bắc. Người dùng vẫn có thể điều khiển đi bộ qua đây.
+Đồ thị đi bộ xét cả vỉa hè đối diện trên các nhánh một chiều ở giao lộ nếu phía đi thuận bị chắn. Tại ki-ốt Đông Bắc, hai đoạn rẽ thay thế hai đầu của đoạn thẳng. Mỗi đoạn rẽ được kiểm tra va chạm riêng. Trước khi lọc theo đèn, có đường vào và ra ở cả hai hướng cho lối phía bắc và hai lối phía nam.
 
 ## Mặt phố và các lối sang đường tại ngã tư (18/12/2026)
 

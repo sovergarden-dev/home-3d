@@ -4,10 +4,14 @@ import type { PolygonGeometry, Position2, RoadClass, RoadSegment, WorldData } fr
 import type { SurroundingsPlan } from "./planSurroundings";
 
 export const CENTRAL_CARRIAGEWAY = "road-osm-300m-primary-way-1539068826-4fcded68d1";
+export const NORTH_CROSSING = "road-osm-300m-primary-way-723180040-4af1651a39";
 const SOUTH_CROSSING = "road-osm-300m-primary-way-716738900-26a3e409fd";
 const WEST_ARM = "road-osm-300m-primary-way-706575585-0162a47d57";
 export const EAST_ARM = "road-osm-300m-primary-way-720034787-5f2878ec44";
 export const NORTHEAST_APPROACH = "road-osm-300m-primary-way-1486203687-e187516186";
+export const NORTHWEST_APPROACH = "road-osm-300m-primary-way-326848001-b1ab121f47";
+export const SOUTHWEST_APPROACH = "road-osm-300m-primary-way-466671834-d059a29bb9";
+export const SOUTHEAST_APPROACH = "road-osm-300m-primary-way-32575864-1047ada6fe";
 export const COURT_SHOP_ID = `infill-v1-${WEST_ARM}-s1-R-6`;
 const NORTH_EXTENSION = "road-osm-300m-primary-way-466671837-35de416ee8";
 const CENTRAL_LINKS = [
@@ -19,10 +23,7 @@ export const CAR_AND_BUS_ROADS: ReadonlySet<string> = new Set([
   NORTH_EXTENSION,
 ]);
 export const MOTORBIKE_RESTRICTED_LINKS: ReadonlySet<string> = new Set(CENTRAL_LINKS);
-const SINGLE_LANE_ROADS = [
-  "road-osm-300m-primary-way-326848001-b1ab121f47",
-  "road-osm-300m-primary-way-466671836-ff4216d06e",
-];
+const SINGLE_LANE_ROADS = [NORTHWEST_APPROACH, "road-osm-300m-primary-way-466671836-ff4216d06e"];
 // G1 normalizes carriageway widths. Keep the lane counts from the corresponding OSM ways.
 export const JUNCTION_LANES: ReadonlyMap<string, 1 | 2 | 3> = new Map([
   [SINGLE_LANE_ROADS[0]!, 1],
@@ -32,14 +33,27 @@ export const JUNCTION_LANES: ReadonlyMap<string, 1 | 2 | 3> = new Map([
   [CENTRAL_LINKS[0], 1],
   [CENTRAL_LINKS[1], 1],
   [NORTHEAST_APPROACH, 1],
-  ["road-osm-300m-primary-way-466671834-d059a29bb9", 2],
-  ["road-osm-300m-primary-way-32575864-1047ada6fe", 3],
+  [SOUTHWEST_APPROACH, 2],
+  [SOUTHEAST_APPROACH, 3],
   [WEST_ARM, 2],
   [EAST_ARM, 3],
 ]);
 // All 18 G1 alley records correspond to footways. Other packages can have drivable alleys.
 export function isHomeFootway(world: WorldData | undefined, roadClass: RoadClass) {
   return world === HOME_NEIGHBORHOOD && roadClass === "alley";
+}
+
+// G1's paved strips overlap across the median. Bound signal conflicts by the outer lane centres plus 1.5 m on each side.
+export function junctionTrafficRoads(world: WorldData): RoadSegment[] {
+  return world.roads
+    .filter((road) => !isHomeFootway(world, road.roadClass))
+    .map((road) => {
+      const lanes = JUNCTION_LANES.get(road.localId);
+      const width = road.carriagewayWidth;
+      if (!lanes || !width) return road;
+      const outerOffset = (width * (lanes - 1)) / (2 * lanes);
+      return { ...road, carriagewayWidth: Math.min(width, 2 * outerOffset + 3) };
+    });
 }
 
 export const PLATFORM_HALF_WIDTH = 2.7;
@@ -65,7 +79,7 @@ export function junctionCrossings(roads: readonly RoadSegment[]) {
   const west = path(WEST_ARM);
   const east = path(EAST_ARM);
   return {
-    north: path("road-osm-300m-primary-way-723180040-4af1651a39"),
+    north: path(NORTH_CROSSING),
     south: path(SOUTH_CROSSING),
     approaches: [
       [west[0]!, west[1]!],

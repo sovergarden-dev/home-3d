@@ -24,6 +24,12 @@
 
 Nếu còn thời gian, nối các dải ảnh dọc bốn hướng ra khỏi giao lộ trong phạm vi khoảng 150 m. Ghi tên đường và vị trí đứng trong hồ sơ riêng, ưu tiên các mặt tiền bị che trong lượt đầu.
 
+## B3 · Đối chiếu lối phía bắc giữa ngân hàng và ki-ốt
+
+- Từ hai vỉa hè, chụp toàn cảnh lối sang đường theo cả hai hướng. Đánh dấu trên sơ đồ điểm hạ vỉa, mép vạch đầu và cuối, vị trí cột đèn và chỗ xe thường dừng. Ghi riêng phần bị xe che.
+- Quan sát xem giữa các phần đường có đảo chờ, khoảng sơn trống hay vạch liên tục. Ghi bề rộng lối thực sự đi được ở đầu phía ngân hàng, đầu phía ki-ốt và hai góc đối diện. Chỉ đo từ nơi được phép tiếp cận.
+- Ghi thời điểm đèn đổi màu trong ba chu kỳ liên tiếp, đèn riêng cho người đi bộ nếu có và hướng xe còn được phép rẽ. Ghi người đi hết một lượt hay chờ giữa đường. Đối chiếu riêng giờ thường và giờ đông xe nếu có thể.
+
 ## Phiếu ghi cho từng điểm
 
 | Trường | Điền tại chỗ |

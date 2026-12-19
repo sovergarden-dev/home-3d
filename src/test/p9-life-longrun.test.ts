@@ -9,6 +9,7 @@ import {
   computeSignalApproachState,
   createSignalConnectorEntrySResolver,
   createSupportSeamTracker,
+  HOME_SIGNAL_INTERSECTION,
   laneReverseYieldMinS,
   resolveWalkerSurfaceElevation,
   samplePieceChain,
@@ -662,7 +663,7 @@ it("keeps home-neighborhood spawning/despawning strictly at perimeter portals wi
       motorbikeToCarRatio: 6,
       pedestriansPer100m: 3.5,
       coreFocusRadius: 200,
-      signalIntersection: { centerX: -17, centerZ: 19, innerRadius: 14 },
+      signalIntersection: HOME_SIGNAL_INTERSECTION,
     },
     planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!),
   );
@@ -685,6 +686,109 @@ it("keeps home-neighborhood spawning/despawning strictly at perimeter portals wi
   ).length;
   expect(pedNearIntersection).toBeGreaterThan(0);
   sim.dispose();
+}, 45_000);
+
+it("walks the north crossing in both directions during protected phases with live traffic", () => {
+  const world = HOME_NEIGHBORHOOD;
+  const crossing = world.roads.find((road) => road.localId.includes("-way-723180040-"))!;
+  expect(crossing.polylineENU).toHaveLength(3);
+  const sim = createLifeSimulation(
+    world,
+    90421,
+    {
+      motorbikeToCarRatio: 6,
+      pedestriansPer100m: 3.5,
+      coreFocusRadius: 200,
+      signalIntersection: HOME_SIGNAL_INTERSECTION,
+    },
+    planMassing(world, HOME_ENRICHMENT!),
+  );
+  const [west, middle, east] = crossing.polylineENU;
+  const dx = east![0] - west![0];
+  const dz = east![1] - west![1];
+  const length = Math.hypot(dx, dz);
+  const angle = Math.atan2(dz, dx);
+  const occupiedPart = (agent: LifeAgent) => {
+    const { halfLength, halfWidth } = LIFE_DIMENSIONS[agent.kind];
+    return crossing.polylineENU.findIndex(
+      ([x, z], index) =>
+        !orientedBoxesSeparated(
+          agent.x,
+          agent.z,
+          agent.rotation,
+          halfLength,
+          halfWidth,
+          x,
+          z,
+          angle,
+          index === 1 ? 4.5 : 1.5,
+          1.5,
+        ),
+    );
+  };
+  const visits = new Map<number, number[]>();
+  const occupied = new Map<number, number>();
+  const traversals = new Set<string>();
+  const passingVehicles = new Set<number>();
+  let closestVehicle = Infinity;
+  try {
+    for (let frame = 0; frame < 30 * 240; frame++) {
+      const phase = resolveTrafficSignalPhase(sim.clock);
+      sim.update(1 / 30, { tier: "mid", hour: 15.5, weather: "sunny" });
+      const traffic = sim.agents.filter(
+        (agent) =>
+          agent.active &&
+          vehicles.has(agent.kind) &&
+          Math.hypot(agent.x - middle![0], agent.z - middle![1]) < 22,
+      );
+      for (const vehicle of traffic) {
+        if (vehicle.speed > 0 && occupiedPart(vehicle) >= 0) passingVehicles.add(vehicle.id);
+      }
+      for (const walker of sim.agents) {
+        if (walker.kind !== "pedestrian") continue;
+        const x = walker.x - west![0];
+        const z = walker.z - west![1];
+        const along = (x * dx + z * dz) / length;
+        const lateral = Math.abs((x * dz - z * dx) / length);
+        const onApproach = along < -2 || along > length + 2;
+        if (
+          !walker.active ||
+          walker.ending ||
+          lateral > (onApproach ? 4 : 1.5) ||
+          along < -7 ||
+          along > length + 7
+        ) {
+          visits.delete(walker.id);
+          occupied.delete(walker.id);
+          continue;
+        }
+        for (const vehicle of traffic) {
+          closestVehicle = Math.min(closestVehicle, minObbDistance(walker, vehicle));
+        }
+        const part = occupiedPart(walker);
+        const previous = occupied.get(walker.id);
+        occupied.set(walker.id, part);
+        if (part >= 0) {
+          expect(phase.ns).toBe("red");
+          if (part !== previous) expect(phase.ew).toBe("green");
+        }
+        // Only the outer pavements complete a walk. Waiting between carriageways preserves progress.
+        if (part < 0 && along >= -4 && along <= length + 4) continue;
+        const stop = along < -4 ? -1 : along > length + 4 ? 3 : part;
+        const path = visits.get(walker.id) ?? [];
+        if (path.at(-1) === stop) continue;
+        path.push(stop);
+        visits.set(walker.id, path);
+        if (path.length === 5) traversals.add(path.join(","));
+      }
+    }
+    expect(passingVehicles.size).toBeGreaterThan(0);
+    expect(closestVehicle).toBeLessThan(10);
+    expect(closestVehicle).toBeGreaterThan(0);
+    expect(traversals).toEqual(new Set(["-1,0,1,2,3", "3,2,1,0,-1"]));
+  } finally {
+    sim.dispose();
+  }
 }, 45_000);
 
 it("keeps vehicles out of interior cul-de-sac spurs while walkers round turnaround cleanly without interior despawns", () => {

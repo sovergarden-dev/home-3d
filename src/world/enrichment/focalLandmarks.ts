@@ -16,6 +16,13 @@ export const YARD_FRONTAGES: ReadonlySet<string> = new Set([
   "building-focal-south-838e6ff5",
 ]);
 export const THEATRE_ID = "illustration-dai-quang";
+export const SIGNAL_BASE_WIDTH = 0.42;
+export const JUNCTION_SIGNALS = [
+  { x: -3.5, z: 13.2, armX: 0, armZ: 1 },
+  { x: 0.7, z: 24.9, armX: -1, armZ: 0 },
+  { x: -32.3, z: 14.4, armX: 1, armZ: 0 },
+  { x: -33.2, z: 25.1, armX: 0, armZ: -1 },
+] as const;
 
 function wing(x: number, z: number, width: number, depth: number, height: number) {
   const west = x - width / 2;
@@ -241,6 +248,10 @@ export function estimatedStreetSolids(world: WorldData, massing?: MassingPlan | 
     { footprint: portal.footprint, minY: 0, maxY: portal.height },
     { footprint: tower.corner.geometry, minY: tower.start, maxY: tower.roofTop },
   ];
+  for (const { x, z } of JUNCTION_SIGNALS) {
+    const base = wing(x, z, SIGNAL_BASE_WIDTH, SIGNAL_BASE_WIDTH, 5.6);
+    solids.push({ footprint: base.footprint, minY: 0, maxY: base.height });
+  }
   for (const island of boulevard) {
     for (const footprint of island.obstacles) solids.push({ footprint, minY: 0, maxY: 3 });
   }

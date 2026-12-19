@@ -12,6 +12,7 @@ function addZebraCrosswalk(
   roadDirZ: number,
   crossingWidth: number,
   stripeCount = 6,
+  landingSide?: "start" | "end" | "both",
 ) {
   const len = Math.hypot(roadDirX, roadDirZ) || 1;
   const ux = roadDirX / len;
@@ -22,10 +23,13 @@ function addZebraCrosswalk(
   const yaw = -Math.atan2(pz, px);
   const step = crossingWidth / stripeCount;
   const stripeW = step * 0.52;
-  const stripeLen = 2.6;
+  const stripeLen = landingSide ? 3 : 2.6;
   const startOffset = -((stripeCount - 1) * step) * 0.5;
   for (let i = 0; i < stripeCount; i += 1) {
-    const off = startOffset + i * step;
+    const nominal = startOffset + i * step;
+    const nearLanding =
+      landingSide === "both" || (nominal < 0 ? landingSide === "start" : landingSide === "end");
+    const off = nearLanding ? nominal * (1 - 2 / crossingWidth) : nominal;
     list.push({
       x: centerX + px * off,
       y: 0.048,
@@ -46,10 +50,11 @@ export function layJunctionPaint(details: DetailBox[], roads: readonly RoadSegme
   const b = north[2]!;
   const westSpan = Math.hypot(middle[0] - a[0], middle[1] - a[1]);
   const eastSpan = Math.hypot(b[0] - middle[0], b[1] - middle[1]);
-  const spans = [westSpan, (westSpan + eastSpan) / 2, eastSpan];
-  for (const [i, [x, z]] of north.entries()) {
-    addZebraCrosswalk(details, x, z, b[1] - a[1], a[0] - b[0], spans[i]!, 7);
-  }
+  const dx = b[1] - a[1];
+  const dz = a[0] - b[0];
+  addZebraCrosswalk(details, a[0], a[1], dx, dz, westSpan, 7, "end");
+  addZebraCrosswalk(details, middle[0], middle[1], dx, dz, (westSpan + eastSpan) / 2, 7, "both");
+  addZebraCrosswalk(details, b[0], b[1], dx, dz, eastSpan, 7, "start");
   // The southern median carries a footpath between two separate carriageways.
   for (const [x, z] of south) {
     addZebraCrosswalk(

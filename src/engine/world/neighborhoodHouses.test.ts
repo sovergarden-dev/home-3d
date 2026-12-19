@@ -15,7 +15,7 @@ import { buildRoutingNetwork } from "@/engine/life/routing";
 import { buildCollisionBvh, resolveMovement } from "@/engine/life/collision";
 import { createLifeSimulation, createWorldSafePose } from "@/engine/life/simulation";
 import { pickFeature } from "@/engine/interaction/featurePicking";
-import { planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
+import { JUNCTION_SIGNALS, planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import {
   pointInPolygon,
   polygonsOf,
@@ -289,6 +289,18 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       const gap = (camera.position.x - x) * nx + (camera.position.z - z) * nz;
       expect(gap).toBeCloseTo(0.92, 3);
       pov.move({ x: 0, z: 0 });
+      for (const inspect of [false, true, false]) {
+        setConfidenceVisible(inspect);
+        runtime.configure();
+        for (const { x, z } of JUNCTION_SIGNALS) {
+          camera.position.x = x;
+          camera.position.z = z;
+          pov.update(0);
+          const moved = Math.hypot(camera.position.x - x, camera.position.z - z);
+          if (inspect) expect(moved).toBeCloseTo(0, 5);
+          else expect(moved).toBeGreaterThan(0.2);
+        }
+      }
       setConfidenceVisible(true);
       runtime.configure();
       camera.position.x = plan.hall.x;
@@ -533,10 +545,14 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
     }
   });
 
-  it("keeps a continuous path across both ends of the southern planted median", () => {
+  it("blocks signal bases and keeps a continuous path across both ends of the southern planted median", () => {
     const { massingPlan } = canonicalPlans();
     const world = HOME_NEIGHBORHOOD;
     const safe = createWorldSafePose(world, massingPlan);
+    expect(JUNCTION_SIGNALS).toHaveLength(4);
+    for (const { x, z } of JUNCTION_SIGNALS) {
+      expect(safe(x, z, 0, "pedestrian", 0.02)).toBe(false);
+    }
     const { median } = planFocalLandmarks(world, massingPlan)!;
     for (const way of [716738900, 716735608]) {
       const [a, b] = world.roads.find((road) => road.localId.includes(`-way-${way}-`))!.polylineENU;
@@ -678,6 +694,15 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       expect(pickAt(...rear)).toMatchObject(annex);
       expect(pickRoof(rowId)).toMatchObject(shops);
       const trees = bundle.layers.trees.getObjectByName("focal-streetscape:street-trees")!;
+      const signals = bundle.group.getObjectByName("focal-streetscape:signal-lenses")!;
+      for (const inspect of [false, true, false]) {
+        bundle.setConfidenceVisible(inspect);
+        let visible = false;
+        bundle.group.traverseVisible((item) => {
+          if (item === signals) visible = true;
+        });
+        expect(visible).toBe(!inspect);
+      }
       bundle.setLayerVisible("buildings", false);
       expect(trees.visible).toBe(false);
       bundle.setLayerVisible("buildings", true);
