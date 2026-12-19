@@ -33,6 +33,7 @@ import {
   HANDCRAFTED_FOCAL_BUILDING_IDS,
 } from "@/engine/world/focalStreetscape";
 import { createLifeSimulation, resolveTrafficSignalPhase } from "@/engine/life/simulation";
+import { HOME_SIGNAL_INTERSECTION } from "@/engine/life/routing";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing } from "@/world/enrichment/planMassing";
 import {
@@ -651,7 +652,7 @@ describe("private-world default and reset camera frame", () => {
         motorbikeToCarRatio: 6,
         pedestriansPer100m: 3.5,
         coreFocusRadius: 200,
-        signalIntersection: { centerX: -17, centerZ: 19, innerRadius: 14 },
+        signalIntersection: HOME_SIGNAL_INTERSECTION,
       },
       planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!),
     );

@@ -2,7 +2,12 @@ import * as THREE from "three";
 import { resolveTrafficSignalPhase, type TrafficSignalPhase } from "@/engine/life/simulation";
 import { surfaceCentroid } from "@/world/geometry";
 import type { SurfaceGeometry, WorldData } from "@/world/schema";
-import { YARD_FRONTAGES, type FocalLandmarks } from "@/world/enrichment/focalLandmarks";
+import {
+  JUNCTION_SIGNALS,
+  SIGNAL_BASE_WIDTH,
+  YARD_FRONTAGES,
+  type FocalLandmarks,
+} from "@/world/enrichment/focalLandmarks";
 import type { UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
 import { addDaiQuangTheatre } from "./daiQuangTheatre";
 import { layJunctionPaint, laySourcePaint } from "./focalCrossings";
@@ -351,8 +356,19 @@ function addTrafficSignalPole(
   const yaw = -Math.atan2(az, ax);
   // Concrete plinth + upright mast + cantilevered cross arm
   details.push(
-    { x, y: 0.22, z, sx: 0.42, sy: 0.44, sz: 0.42, yaw: 0, color: "#a6adb2" },
+    {
+      x,
+      y: 0.22,
+      z,
+      sx: SIGNAL_BASE_WIDTH,
+      sy: 0.44,
+      sz: SIGNAL_BASE_WIDTH,
+      yaw: 0,
+      color: "#a6adb2",
+    },
+    { x, y: 0.465, z, sx: 0.29, sy: 0.05, sz: 0.29, yaw: 0, color: "#333d44" },
     { x, y: 2.85, z, sx: 0.16, sy: 5.5, sz: 0.16, yaw: 0, color: "#4c545b" },
+    { x, y: 5.46, z, sx: 0.23, sy: 0.22, sz: 0.23, yaw: 0, color: "#333d44" },
     {
       x: x + ax * 1.45,
       y: 5.45,
@@ -377,6 +393,16 @@ function addTrafficSignalPole(
     const ly = 5.32 - i * 0.27;
     const aspect = aspects[i]!;
     const color = lensColors[i]!;
+    details.push({
+      x: hx,
+      y: ly + 0.13,
+      z: hz,
+      sx: 0.33,
+      sy: 0.025,
+      sz: 0.72,
+      yaw,
+      color: "#202628",
+    });
     lenses.push({ x: hx + px * 0.165, y: ly, z: hz + pz * 0.165, axis, aspect, color });
     lenses.push({ x: hx - px * 0.165, y: ly, z: hz - pz * 0.165, axis, aspect, color });
   }
@@ -867,11 +893,9 @@ export function createFocalStreetscape(
     addRooftopEquipment(details, cx, roofY, cz, yaw);
   }
 
-  // 4 sidewalk-safe traffic signal poles at Châu Văn Liêm × Trần Hưng Đạo corners
-  addTrafficSignalPole(details, lenses, -2.1, 14.1, 0, 1);
-  addTrafficSignalPole(details, lenses, 0.6, 24.4, -1, 0);
-  addTrafficSignalPole(details, lenses, -33.4, 14.2, 1, 0);
-  addTrafficSignalPole(details, lenses, -31.8, 25.0, 0, -1);
+  for (const { x, z, armX, armZ } of JUNCTION_SIGNALS) {
+    addTrafficSignalPole(details, lenses, x, z, armX, armZ);
+  }
 
   // 2 blue-white Vietnamese street-name signs on sidewalks near the intersection
   details.push(

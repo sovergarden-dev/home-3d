@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing } from "@/world/enrichment/planMassing";
+import { JUNCTION_SIGNALS, SIGNAL_BASE_WIDTH } from "@/world/enrichment/focalLandmarks";
 import { segmentsIntersect, surfaceBounds } from "@/world/geometry";
 import { buildWorldMeshes } from "./buildWorldMeshes";
 
@@ -169,6 +170,22 @@ describe("surveyed street openings", () => {
           ({ center }) => Math.abs(direction.cross(center.clone().sub(start))) < 0.01,
         );
         expect(north).toHaveLength(21);
+        for (const { x, z } of JUNCTION_SIGNALS) {
+          const half = SIGNAL_BASE_WIDTH / 2 + 0.25;
+          const base = {
+            center: new THREE.Vector2(x, z),
+            halfX: new THREE.Vector2(half, 0),
+            halfZ: new THREE.Vector2(0, half),
+          };
+          expect(stripeFootprints.some((stripe) => sharesPaintArea(stripe, base))).toBe(false);
+        }
+        for (const [index, node] of path.slice(1).entries()) {
+          const midpoint = new THREE.Vector2(...path[index]!).lerp(new THREE.Vector2(...node), 0.5);
+          const clearance = Math.min(
+            ...north.map(({ center, halfX }) => center.distanceTo(midpoint) - halfX.length()),
+          );
+          expect(clearance).toBeGreaterThan(0.75);
+        }
         const nearest = Math.min(...north.map(({ center }) => center.x - eastWall));
         expect(nearest).toBeGreaterThan(0.6);
         expect(nearest).toBeLessThan(2.5);

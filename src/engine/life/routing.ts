@@ -4,7 +4,11 @@ import {
   isHomeFootway,
   JUNCTION_LANES,
   MOTORBIKE_RESTRICTED_LINKS,
+  NORTH_CROSSING,
   NORTHEAST_APPROACH,
+  NORTHWEST_APPROACH,
+  SOUTHEAST_APPROACH,
+  SOUTHWEST_APPROACH,
 } from "@/world/enrichment/boulevard";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import { LIFE_DIMENSIONS, type LifeKind } from "./dimensions";
@@ -205,7 +209,7 @@ export interface SignalIntersectionConfig {
 export const HOME_SIGNAL_INTERSECTION: SignalIntersectionConfig = {
   centerX: -17,
   centerZ: 19,
-  innerRadius: 14,
+  innerRadius: 16,
   elevationLayer: 0,
   structure: "surface",
 };
@@ -2059,7 +2063,20 @@ export function buildRoutingNetwork(
         const degTo = physicalDeg[toNode]!;
         const accessOk = suitableAccess(edge, kind, dir);
         const onFootway = walker && isHomeFootway(world, edge.roadClass);
-        const cornerLanding = home && kind === "pedestrian" && edge.roadId === NORTHEAST_APPROACH;
+        const homeWalker = home && kind === "pedestrian";
+        const cornerLanding = homeWalker && edge.roadId === NORTHEAST_APPROACH;
+        const bankLanding =
+          homeWalker &&
+          edge.roadId === NORTHWEST_APPROACH &&
+          isNodeInSignalIntersection(graph.nodes[edge.from]!, HOME_SIGNAL_INTERSECTION);
+        const westPavement =
+          homeWalker &&
+          edge.roadId === SOUTHWEST_APPROACH &&
+          isNodeInSignalIntersection(graph.nodes[edge.from]!, HOME_SIGNAL_INTERSECTION);
+        const eastPavement =
+          homeWalker &&
+          edge.roadId === SOUTHEAST_APPROACH &&
+          isNodeInSignalIntersection(graph.nodes[edge.to]!, HOME_SIGNAL_INTERSECTION);
         const edgeRoad = roadById.get(edge.roadId);
         const edgeDeckY = roadDeckY(edgeRoad);
         const isRaisedDeck =
@@ -2210,6 +2227,12 @@ export function buildRoutingNetwork(
             );
           }
           const maxTrimSum = Math.max(0, candLen - 0.5);
+          // Keep the short wait between successive turns on the corner, clear of the transverse lanes.
+          if (bankLanding || cornerLanding) {
+            const inset = Math.min(maxTrimSum, bankLanding ? 1 : 5.3);
+            reqStart = dir > 0 ? inset : maxTrimSum - inset;
+            reqEnd = maxTrimSum - reqStart;
+          }
           let trimStart = reqStart;
           let trimEnd = reqEnd;
           if (trimStart + trimEnd > maxTrimSum && trimStart + trimEnd > 1e-5) {
@@ -2378,10 +2401,17 @@ export function buildRoutingNetwork(
         let chosenOffset: number;
         if (kind === "vendor") {
           chosenOffset = edge.width / 2 + Math.max(0.36, dims.halfWidth);
+        } else if (homeWalker && edge.roadId === NORTH_CROSSING) {
+          // The two walking lines pass north of the diagonal turning lanes, inside the marked strip.
+          chosenOffset = -0.36 - dir * 0.63;
         } else if (onFootway) {
           chosenOffset = edge.width / 6;
-        } else if (cornerLanding) {
-          chosenOffset = dir * (edge.width / 2 + dims.halfWidth);
+        } else if (eastPavement) {
+          // Leave two walking lines between the outer motorbike lane and the apartment wall.
+          chosenOffset = dir > 0 ? edge.width / 2 - 0.35 : -edge.width / 2 - 0.4;
+        } else if (cornerLanding || bankLanding || westPavement) {
+          const outer = edge.width / 2 + dims.halfWidth;
+          chosenOffset = dir > 0 ? outer - 1 : -outer;
         } else if (structureCandidates.length > 0) {
           chosenOffset = edge.width / 2 + structureCandidates[0]!;
         } else if (walker) {
@@ -3011,8 +3041,15 @@ export function buildRoutingNetwork(
 
     for (let dId = 0; dId < dCount; dId++) {
       if (!continuable[dId]) continue;
-      spawnableDIds.push(dId);
-      if (lanes[dId]!.isPerimeterEntry) entryDIds.push(dId);
+      const lane = lanes[dId]!;
+      // Short links inside the signal box are waiting places entered from a protected turn.
+      const insideJunction =
+        home &&
+        kind === "pedestrian" &&
+        isNodeInSignalIntersection(graph.nodes[lane.fromNode]!, HOME_SIGNAL_INTERSECTION) &&
+        isNodeInSignalIntersection(graph.nodes[lane.toNode]!, HOME_SIGNAL_INTERSECTION);
+      if (!insideJunction || lane.isPerimeterEntry) spawnableDIds.push(dId);
+      if (lane.isPerimeterEntry) entryDIds.push(dId);
       const list = transitions[dId]!;
       if (list.length === 0) continue;
       const rankFrom = exitRank[dId]!;
