@@ -4,6 +4,8 @@ import { confidenceColor } from "@/engine/confidence/wallConfidence";
 import { buildSelectedFeatureInfo } from "@/engine/demoScene";
 import { createLifeRenderer } from "@/engine/life/rendering";
 import { buildLifeGraph } from "@/engine/life/graph";
+import { LIFE_DIMENSIONS } from "@/engine/life/dimensions";
+import { junctionTrafficRoads, SOUTHEAST_APPROACH } from "@/world/enrichment/boulevard";
 import { buildPovRoute } from "@/engine/life/pov";
 import { createLifeRuntime } from "@/engine/life/runtime";
 import { useAppStore } from "@/state/appStore";
@@ -11,7 +13,12 @@ import { getLifeStatus, updateLifeStatus } from "@/engine/life/session";
 import { isConfidenceVisible, setConfidenceVisible } from "@/world/featureSelection";
 import { addDaiQuangTheatre } from "./daiQuangTheatre";
 import type { LandmarkSign } from "./landmarkSigns";
-import { buildRoutingNetwork } from "@/engine/life/routing";
+import {
+  buildRoutingNetwork,
+  HOME_SIGNAL_INTERSECTION,
+  isNodeInSignalIntersection,
+  sampleCurvePiece,
+} from "@/engine/life/routing";
 import { buildCollisionBvh, resolveMovement } from "@/engine/life/collision";
 import { createLifeSimulation, createWorldSafePose } from "@/engine/life/simulation";
 import { pickFeature } from "@/engine/interaction/featurePicking";
@@ -472,6 +479,33 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
         expect(reachable.has(lane.dId), String(way)).toBe(true);
         expect(pedestrians.continuable[lane.dId], String(way)).toBe(1);
         expect(pedestrians.exitRank[lane.dId], String(way)).toBeGreaterThanOrEqual(0);
+        if (way === 723180040) continue;
+        const from = graph.nodes[lane.fromNode]!;
+        const to = graph.nodes[lane.toNode]!;
+        const origin = new THREE.Vector2(from.x, from.z);
+        const axis = new THREE.Vector2(to.x, to.z).sub(origin).normalize();
+        const outerTurns = new Set<string>();
+        const pose = { x: 0, z: 0, tx: 0, tz: 0, angle: 0, vCap: 0 };
+        for (const links of pedestrians.transitions) {
+          for (const link of links) {
+            const entering = link.toDId === lane.dId;
+            if (!entering && link.fromDId !== lane.dId) continue;
+            if (!reachable.has(link.fromDId) || !pedestrians.continuable[link.toDId]) continue;
+            const node = entering ? from : to;
+            const direction = entering ? -1 : 1;
+            for (const piece of routing.connectors[link.connectorId]!.pieces) {
+              for (let s = 0; s <= piece.len; s += 0.1) {
+                sampleCurvePiece(piece, s, pose);
+                const delta = new THREE.Vector2(pose.x - node.x, pose.z - node.z);
+                const along = direction * delta.dot(axis);
+                if (Math.abs(along) > 5.12) continue;
+                expect(Math.abs(delta.cross(axis)), String(way)).toBeLessThan(1.1);
+                if (along > 5) outerTurns.add(entering ? "enter" : "leave");
+              }
+            }
+          }
+        }
+        expect(outerTurns, String(way)).toEqual(new Set(["enter", "leave"]));
       }
     }
     const sidewalks = pedestrians.lanes.filter(
@@ -489,6 +523,24 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
         (link) => graph.edges[pedestrians.lanes[link.toDId]!.edgeId]!.roadId !== central,
       );
       expect(arrives && leaves).toBe(true);
+    }
+    const approach = junctionTrafficRoads(world).find(
+      (road) => road.localId === SOUTHEAST_APPROACH,
+    )!;
+    const signalHalfWidth = approach.carriagewayWidth! / 2;
+    const waitingLines = pedestrians.lanes.filter(
+      (lane) =>
+        pedestrians.continuable[lane.dId] &&
+        graph.edges[lane.edgeId]!.roadId === SOUTHEAST_APPROACH &&
+        [lane.fromNode, lane.toNode].some((node) =>
+          isNodeInSignalIntersection(graph.nodes[node]!, HOME_SIGNAL_INTERSECTION),
+        ),
+    );
+    expect(waitingLines).toHaveLength(2);
+    for (const lane of waitingLines) {
+      expect(Math.abs(lane.offset) - LIFE_DIMENSIONS.pedestrian.halfWidth).toBeGreaterThan(
+        signalHalfWidth,
+      );
     }
     const paths = world.roads.filter((road) => road.roadClass === "alley");
     expect(paths).toHaveLength(18);
@@ -523,6 +575,11 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
           )
           .map((lane) => lane.offset);
         expect(new Set(offsets), kind).toEqual(new Set([expectedOffset]));
+        if (way === 32575864) {
+          expect(Math.abs(expectedOffset) + LIFE_DIMENSIONS[kind].halfWidth).toBeLessThan(
+            signalHalfWidth,
+          );
+        }
       }
       const links = transitions.flat();
       const roadId = (laneId: number) => graph.edges[lanes[laneId]!.edgeId]!.roadId;

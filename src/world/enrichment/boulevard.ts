@@ -6,6 +6,8 @@ import type { SurroundingsPlan } from "./planSurroundings";
 export const CENTRAL_CARRIAGEWAY = "road-osm-300m-primary-way-1539068826-4fcded68d1";
 export const NORTH_CROSSING = "road-osm-300m-primary-way-723180040-4af1651a39";
 const SOUTH_CROSSING = "road-osm-300m-primary-way-716738900-26a3e409fd";
+const FAR_SOUTH_CROSSING = "road-osm-300m-primary-way-716735608-aea36c5654";
+export const SOUTHERN_FOOTWAYS: ReadonlySet<string> = new Set([SOUTH_CROSSING, FAR_SOUTH_CROSSING]);
 const WEST_ARM = "road-osm-300m-primary-way-706575585-0162a47d57";
 export const EAST_ARM = "road-osm-300m-primary-way-720034787-5f2878ec44";
 export const NORTHEAST_APPROACH = "road-osm-300m-primary-way-1486203687-e187516186";
@@ -43,7 +45,7 @@ export function isHomeFootway(world: WorldData | undefined, roadClass: RoadClass
   return world === HOME_NEIGHBORHOOD && roadClass === "alley";
 }
 
-// G1's paved strips overlap across the median. Bound signal conflicts by the outer lane centres plus 1.5 m on each side.
+// G1's paved strips overlap across the median. Only motorbikes use the outer lane beside the southeast waiting line.
 export function junctionTrafficRoads(world: WorldData): RoadSegment[] {
   return world.roads
     .filter((road) => !isHomeFootway(world, road.roadClass))
@@ -52,7 +54,8 @@ export function junctionTrafficRoads(world: WorldData): RoadSegment[] {
       const width = road.carriagewayWidth;
       if (!lanes || !width) return road;
       const outerOffset = (width * (lanes - 1)) / (2 * lanes);
-      return { ...road, carriagewayWidth: Math.min(width, 2 * outerOffset + 3) };
+      const margin = road.localId === SOUTHEAST_APPROACH ? 1.3 : 1.5;
+      return { ...road, carriagewayWidth: Math.min(width, 2 * (outerOffset + margin)) };
     });
 }
 
@@ -81,6 +84,7 @@ export function junctionCrossings(roads: readonly RoadSegment[]) {
   return {
     north: path(NORTH_CROSSING),
     south: path(SOUTH_CROSSING),
+    farSouth: path(FAR_SOUTH_CROSSING),
     approaches: [
       [west[0]!, west[1]!],
       [east.at(-1)!, east.at(-2)!],
@@ -93,16 +97,17 @@ export function clearCrossingLandings(
   plan: SurroundingsPlan,
   shop?: PolygonGeometry,
 ): SurroundingsPlan {
-  const { south, approaches } = junctionCrossings(roads);
+  const { south, farSouth, approaches } = junctionCrossings(roads);
   const [inside, outside] = approaches[0];
   const dx = outside[0] - inside[0];
   const dz = outside[1] - inside[1];
   const step = 0.45 / Math.hypot(dx, dz);
-  const east = south[0]!;
-  const west = south[1]!;
-  const length = Math.hypot(west[0] - east[0], west[1] - east[1]);
-  const ux = (west[0] - east[0]) / length;
-  const uz = (west[1] - east[1]) / length;
+  // The two footways are digitised in opposite directions. Use the same east-to-west frame.
+  const crossings = [south, farSouth].map((path) => {
+    const [east, west] = path[0]![0] > path[1]![0] ? [path[0]!, path[1]!] : [path[1]!, path[0]!];
+    const length = Math.hypot(west[0] - east[0], west[1] - east[1]);
+    return { east, length, ux: (west[0] - east[0]) / length, uz: (west[1] - east[1]) / length };
+  });
   function place<T extends SurroundingsPlan["trees"][number] | SurroundingsPlan["props"][number]>(
     item: T,
   ): T {
@@ -117,15 +122,24 @@ export function clearCrossingLandings(
       // Shift the whole row along the kerb, away from the double door.
       return { ...item, position: [x + dx * step, z + dz * step] };
     }
-    const along = (x - east[0]) * ux + (z - east[1]) * uz;
-    const side = (x - east[0]) * uz - (z - east[1]) * ux;
-    if (Math.abs(side) > 2.3) return item;
-    const edge = along < 0 ? -along : along - length;
-    if (edge < 6 || edge > 8) return item;
-    // The east pavement narrows behind the landing. Keep its tree clear of the shop wall.
-    const inset = along < 0 ? 0.35 : 0;
-    const position: Position2 = [x + 4 * uz + inset * ux, z - 4 * ux + inset * uz];
-    return { ...item, position };
+    for (const { east, length, ux, uz } of crossings) {
+      const along = (x - east[0]) * ux + (z - east[1]) * uz;
+      const side = (x - east[0]) * uz - (z - east[1]) * ux;
+      const onMedian = Math.abs(along - length / 2) < 4;
+      const edge = Math.max(-along, along - length);
+      if (!onMedian && (edge < 6 || edge > 8)) continue;
+      const tree = "archetype" in item;
+      if (Math.abs(side) > (onMedian && tree ? 4.5 : 2.6)) continue;
+      let shift = 4;
+      if (onMedian) shift = (side < 0 ? -1 : 1) * (tree ? 4 : 2.5);
+      else if ("kind" in item && item.kind === "electric_pole") shift = 1.75;
+      let inset = 0;
+      if (tree && onMedian) inset = length / 2 - along;
+      else if (tree && along < 0) inset = 0.35;
+      const position: Position2 = [x + shift * uz + inset * ux, z - shift * ux + inset * uz];
+      return { ...item, position };
+    }
+    return item;
   }
   return { ...plan, trees: plan.trees.map(place), props: plan.props.map(place) };
 }
@@ -187,7 +201,7 @@ export function planSouthMedian(roads: readonly RoadSegment[]) {
     return [(a![0] + b![0]) / 2, (a![1] + b![1]) / 2];
   };
   const [midX, midZ] = midpoint(SOUTH_CROSSING);
-  const [x, z] = midpoint("road-osm-300m-primary-way-716735608-aea36c5654");
+  const [x, z] = midpoint(FAR_SOUTH_CROSSING);
   const span = Math.hypot(x - midX, z - midZ);
   const ex = (x - midX) / span;
   const ez = (z - midZ) / span;

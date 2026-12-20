@@ -61,17 +61,12 @@ function shuffled<T>(items: readonly T[], seed: number): T[] {
 }
 
 describe("planSurroundings determinism", () => {
-  it("keeps the shop door and southern crossing clear of parked bikes on all tiers", () => {
+  it("keeps the shop door and both southern crossings clear on all tiers", () => {
     const world = HOME_NEIGHBORHOOD;
     const context = createPlacementContext(world);
-    const { frontages } = planFocalLandmarks(world, planMassing(world, layer))!;
+    const { frontages, median } = planFocalLandmarks(world, planMassing(world, layer))!;
     const shop = footprintWalls(frontages.arcade.footprint).find((wall) => wall.nz > 0.9)!;
     const sidewalks = getCachedRaisedSidewalkElevationIndex(world);
-    const crossing = world.roads.find((road) => road.localId.includes("-way-716738900-"))!;
-    const start = new THREE.Vector2(...crossing.polylineENU[0]!);
-    const span = new THREE.Vector2(...crossing.polylineENU[1]!).sub(start);
-    const length = span.length();
-    span.normalize();
     for (const tier of tiers) {
       const base = planSurroundings(world, layer, tier, context);
       const result = clearCrossingLandings(world.roads, base, frontages.loft.footprint);
@@ -101,15 +96,29 @@ describe("planSurroundings determinism", () => {
       expect(sha(base)).toBe(GOLDEN[tier].sha256);
       const items = [...result.trees, ...result.props];
       expect(items).toHaveLength(base.trees.length + base.props.length);
-      for (const item of items) {
-        const offset = new THREE.Vector2(...item.position).sub(start);
-        const along = offset.dot(span);
-        if (along < -8 || along > length + 8) continue;
-        expect(Math.abs(offset.cross(span))).toBeGreaterThan(1.3);
-        if (item.origin === "estimated_procedural") {
-          expect(
-            rejectReason(context, item.position, layer.generator.homeExclusionRadius),
-          ).toBeNull();
+      for (const way of [716738900, 716735608]) {
+        const crossing = world.roads.find((road) => road.localId.includes(`-way-${way}-`))!;
+        const start = new THREE.Vector2(...crossing.polylineENU[0]!);
+        const span = new THREE.Vector2(...crossing.polylineENU[1]!).sub(start);
+        const length = span.length();
+        span.normalize();
+        for (const item of items) {
+          const offset = new THREE.Vector2(...item.position).sub(start);
+          const along = offset.dot(span);
+          if (along < -8 || along > length + 8) continue;
+          const onMedian = Math.abs(along - length / 2) < 4;
+          if (onMedian && "archetype" in item && !base.trees.includes(item)) {
+            expect(median.beds.some((bed) => pointInPolygon(item.position, bed.footprint))).toBe(
+              true,
+            );
+          }
+          const clearance = onMedian && "archetype" in item ? 4.5 : 2.6;
+          expect(Math.abs(offset.cross(span)), `${way} ${tier}`).toBeGreaterThan(clearance);
+          if (item.origin === "estimated_procedural") {
+            expect(
+              rejectReason(context, item.position, layer.generator.homeExclusionRadius),
+            ).toBeNull();
+          }
         }
       }
     }

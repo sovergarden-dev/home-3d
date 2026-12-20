@@ -89,7 +89,7 @@ function warningTiles(builder: HouseGeometry, center: Vector2, along: Vector2) {
   }
 }
 
-function waitingArea(builder: HouseGeometry, start: Vector2, end: Vector2) {
+function waitingArea(builder: HouseGeometry, start: Vector2, end: Vector2, offset: number) {
   const center = start.clone().lerp(end, 0.5);
   const axis = end.clone().sub(start).normalize();
   const normal = new Vector2(-axis.y, axis.x);
@@ -99,7 +99,17 @@ function waitingArea(builder: HouseGeometry, start: Vector2, end: Vector2) {
   const outline = [point(-half, -1.5), point(half, -1.5), point(half, 1.5), point(-half, 1.5)];
   pave(builder, outline, axis);
   edging(builder, [...outline, outline[0]!]);
-  for (const side of [-1, 1]) warningTiles(builder, point(side * (half - 0.32), -0.35), axis);
+  for (const side of [-1, 1]) warningTiles(builder, point(side * (half - 0.32), offset), axis);
+}
+
+function curbLanding(builder: HouseGeometry, edge: Vector2, outward: Vector2) {
+  const normal = new Vector2(-outward.y, outward.x);
+  const point = (depth: number, width: number) =>
+    edge.clone().addScaledVector(outward, depth).addScaledVector(normal, width);
+  const curb = [point(0.2, -1.5), point(0.2, 1.5)];
+  pave(builder, [...curb, point(0.9, 1.5), point(0.9, -1.5)], outward);
+  edging(builder, curb);
+  warningTiles(builder, point(0.5, 0), outward);
 }
 
 function cornerPair(
@@ -163,7 +173,7 @@ function cornerPair(
 }
 
 export function buildCrossingLandings(
-  { bank, center, kiosk, west, east }: Crossings,
+  { bank, center, kiosk, west, east, medianCrossings }: Crossings,
   buildings: ReadonlyMap<string, Building>,
 ) {
   const builder = new HouseGeometry();
@@ -176,7 +186,13 @@ export function buildCrossingLandings(
     west,
   );
   cornerPair(builder, buildings.get("building-focal-corner-ne")!, kiosk.end, axis, east);
-  waitingArea(builder, bank.end, center.start);
-  waitingArea(builder, center.end, kiosk.start);
+  waitingArea(builder, bank.end, center.start, -0.35);
+  waitingArea(builder, center.end, kiosk.start, -0.35);
+  for (const { first, last } of medianCrossings) {
+    const forward = last.end.clone().sub(first.start).normalize();
+    waitingArea(builder, first.end, last.start, 0);
+    curbLanding(builder, last.end, forward);
+    curbLanding(builder, first.start, forward.clone().negate());
+  }
   return builder.build()!;
 }

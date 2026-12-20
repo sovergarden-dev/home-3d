@@ -20,6 +20,8 @@
 
 ### Fixed
 
+- Mark both crossings on the southern boulevard, clear the waiting areas and keep pedestrian turns inside the painted strips at both ends of the median.
+
 - Set the northern stripes back from the kiosk and connect both ends to the side crossings with tiled corner landings. Mark the two waiting areas between traffic streams.
 
 - Restore bidirectional pedestrian traffic across the northern crossing under two-phase signals, separate the waiting areas and keep the four signal bases clear of the marked paths.
