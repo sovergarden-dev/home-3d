@@ -1,5 +1,11 @@
 # Quyết định — Codex hiện hành, các pha trước giữ làm lịch sử
 
+## Hai lối qua đường phía nam (20/12/2026)
+
+Hai đường đi bộ trong gói G1 nối các tim đường ở hai đầu dải phân cách. Mỗi lối có hai nhóm vạch, một khoảng chờ lát gạch giữa đường và hai dải cảnh báo sát vỉa hè ngoài. Vạch, mép lát và khoảng trống cho người đi bộ cùng dựa vào trục từng lối. Cây minh họa và hàng xe máy đỗ được dịch dọc lề để chừa đường qua. [Lối gần ngã tư](https://www.openstreetmap.org/way/716738900) · [Lối gần vòng xoay](https://www.openstreetmap.org/way/716735608)
+
+Người đi bộ bắt đầu rẽ ở mép lối sang đường, cách trục một nửa bề rộng lối trong gói. Gần vòng xoay, các đoạn rẽ thay thế hai đầu đường thẳng trên vỉa hè. Khi kiểm tra lối đi, mô phỏng xét phần thẳng thực sự sử dụng và kiểm tra va chạm riêng trên từng đoạn rẽ. Số vạch, vật liệu, bề rộng thông thủy và vị trí cây, xe đỗ là chi tiết minh họa. Gói giữ trạng thái `REAL_WORLD_NOT_VERIFIED`. [Phiếu đối chiếu B4](T5_SURVEY.md)
+
 ## Mặt lát ở bốn góc và hai khoảng chờ phía bắc (20/12/2026)
 
 Các nhóm vạch vẫn đi qua ba tim đường OSM. Phía ki-ốt, khoảng cách ngang từ góc ngoài của vạch cuối đến mép tây của khối nhà trong mô hình tăng từ 0,34 m lên 2,34 m. Bốn góc lát gạch nối vạch sang đường với vỉa hè. Hai khoảng chờ nằm lọt giữa các nhóm vạch, ngang mặt đường để người đi bộ qua được theo cả hai chiều. Mép lát lấy từ biên vạch sau khi điều chỉnh và các cạnh mặt tiền trong gói G1. [Lối bắc trên OSM](https://www.openstreetmap.org/way/723180040)
@@ -10,7 +16,7 @@ Mặt lát dùng lại họa tiết gạch sân thượng. Trình dựng áp d�
 
 Người đi bộ có thể đi từ góc ngân hàng sang ki-ốt và ngược lại qua ba tim đường trên [lối bắc OSM](https://www.openstreetmap.org/way/723180040). Hai khoảng trống giữa các nhóm vạch là chỗ chờ trong mô phỏng. Tác nhân xét lại pha đèn trước mỗi chặng, có thể phải chờ nhiều chu kỳ. Khi bắt đầu cảnh, người đi bộ xuất hiện trên các lối tiếp cận bên ngoài vùng đèn, tránh chỗ chờ giữa dòng xe.
 
-Gói G1 dùng chung bề rộng quy ước cho nhiều nhánh có số làn khác nhau. Nếu tính toàn bộ mặt lát và lối đi bộ như đường xe chạy, vùng rẽ chéo phủ cả chỗ sang đường. Khi xét đèn, mô phỏng dùng số làn ở bảng phân làn bên dưới và tính tới 1,5 m ngoài tim làn ngoài cùng, tối đa tới mép mặt đường. Bộ lọc khi lập tuyến và khi di chuyển cùng dùng vùng này. Đoạn rẽ xung đột với cả hai luồng xe vẫn bị loại. Phạm vi đèn trong mô hình rộng 16 m tính từ tâm giao lộ để bao gồm cả đầu phía ki-ốt.
+Gói G1 dùng chung bề rộng quy ước cho nhiều nhánh có số làn khác nhau. Nếu tính toàn bộ mặt lát và lối đi bộ như đường xe chạy, vùng rẽ chéo phủ cả chỗ sang đường. Khi xét đèn, mô phỏng dùng số làn ở bảng phân làn bên dưới và tính tới 1,5 m ngoài tim làn ngoài cùng, tối đa tới mép mặt đường. Riêng nhánh đông nam, xe máy đi cách tim đường 4 m. Từ 20/12/2026, biên ngoài vùng xét đèn ở nhánh này cách tim làn xe máy 1,3 m để chừa chỗ chờ trước nhà góc. Bộ lọc khi lập tuyến và khi di chuyển cùng dùng vùng này. Đoạn rẽ xung đột với cả hai luồng xe vẫn bị loại. Phạm vi đèn trong mô hình rộng 16 m tính từ tâm giao lộ để bao gồm cả đầu phía ki-ốt.
 
 Hai chiều đi bộ có đường chờ riêng ở các góc. Bốn trụ đèn dùng chung vị trí cho hình ảnh và va chạm khi bật lớp minh họa. Bài kiểm thử theo dõi từng người từ góc xuất phát qua ba phần đường đến góc đối diện. Trong 240 giây mô phỏng, bài kiểm thử đối chiếu pha đèn khi người đi bộ bước vào từng phần đường, kiểm tra đèn Bắc–Nam đỏ trong thời gian họ còn ở đó và đo khoảng cách với xe. Bề rộng, thời lượng pha đèn, vị trí cột và chỗ chờ là thông số mô phỏng. Cần khảo sát tại chỗ theo [mục B3](T5_SURVEY.md) để xác định hiện trạng.
 

@@ -8,6 +8,7 @@ import {
   NORTHEAST_APPROACH,
   NORTHWEST_APPROACH,
   SOUTHEAST_APPROACH,
+  SOUTHERN_FOOTWAYS,
   SOUTHWEST_APPROACH,
 } from "@/world/enrichment/boulevard";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
@@ -1785,6 +1786,23 @@ export function buildRoutingNetwork(
   };
 
   const home = world === HOME_NEIGHBORHOOD;
+  const medianEnds = new Map<number, number>();
+  const roundaboutApproaches = new Set<number>();
+  if (home) {
+    for (const edge of graph.edges) {
+      if (!SOUTHERN_FOOTWAYS.has(edge.roadId)) continue;
+      medianEnds.set(edge.from, edge.width / 2);
+      medianEnds.set(edge.to, edge.width / 2);
+    }
+    for (const edge of graph.edges) {
+      if (edge.roadId !== SOUTHWEST_APPROACH && edge.roadId !== SOUTHEAST_APPROACH) continue;
+      if (medianEnds.has(edge.from) === medianEnds.has(edge.to)) continue;
+      const otherNode = medianEnds.has(edge.from) ? edge.to : edge.from;
+      if (!isNodeInSignalIntersection(graph.nodes[otherNode]!, HOME_SIGNAL_INTERSECTION)) {
+        roundaboutApproaches.add(edge.id);
+      }
+    }
+  }
 
   const suitableAccess = (edge: LifeEdge, kind: LifeKind, dir: 1 | -1): boolean => {
     const dims = LIFE_DIMENSIONS[kind];
@@ -2077,6 +2095,7 @@ export function buildRoutingNetwork(
           homeWalker &&
           edge.roadId === SOUTHEAST_APPROACH &&
           isNodeInSignalIntersection(graph.nodes[edge.to]!, HOME_SIGNAL_INTERSECTION);
+        const roundaboutApproach = homeWalker && roundaboutApproaches.has(edge.id);
         const edgeRoad = roadById.get(edge.roadId);
         const edgeDeckY = roadDeckY(edgeRoad);
         const isRaisedDeck =
@@ -2227,6 +2246,11 @@ export function buildRoutingNetwork(
             );
           }
           const maxTrimSum = Math.max(0, candLen - 0.5);
+          // Turn beside the tactile strip instead of following the vehicle turning radius.
+          if (homeWalker && !onFootway) {
+            reqStart = medianEnds.get(fromNode) ?? reqStart;
+            reqEnd = medianEnds.get(toNode) ?? reqEnd;
+          }
           // Keep the short wait between successive turns on the corner, clear of the transverse lanes.
           if (bankLanding || cornerLanding) {
             const inset = Math.min(maxTrimSum, bankLanding ? 1 : 5.3);
@@ -2295,9 +2319,13 @@ export function buildRoutingNetwork(
             samplePieceChain(candPieces, candLen, pose, discardChainMeta);
             rT = Math.hypot(pose.x - centerX, pose.z - centerZ);
           }
-          // On the short kiosk approach the two turns replace the ends of the straight sidewalk.
+          // The turns at the kiosk and roundabout replace the ends of the straight sidewalk.
           let walkablePieces = candPieces;
-          if (cornerLanding && candPieces.length === 1 && candPieces[0]!.kind === 0) {
+          if (
+            (cornerLanding || roundaboutApproach) &&
+            candPieces.length === 1 &&
+            candPieces[0]!.kind === 0
+          ) {
             const line = candPieces[0]!;
             const { isPerimeterEntry, isPerimeterExit } = resolvePerimeterEndpoints(
               candPieces,
@@ -2331,10 +2359,12 @@ export function buildRoutingNetwork(
               edgeDeckY,
               edgeRoad,
               edgeRoad,
-              cornerLanding ? undefined : cachedWalkerLane?.safeSamples,
+              walkablePieces === candPieces ? cachedWalkerLane?.safeSamples : undefined,
             );
           if (geoSafe && walker && !onFootway) {
-            if (cachedWalkerLane) {
+            if (roundaboutApproach) {
+              geoSafe = !sidewalkOverlapsOtherRoad(walkablePieces, edge);
+            } else if (cachedWalkerLane) {
               if (cachedWalkerLane.overlapsOtherRoad === null) {
                 cachedWalkerLane.overlapsOtherRoad = sidewalkOverlapsOtherRoad(candPieces, edge);
               }
@@ -2406,6 +2436,14 @@ export function buildRoutingNetwork(
           chosenOffset = -0.36 - dir * 0.63;
         } else if (onFootway) {
           chosenOffset = edge.width / 6;
+        } else if (roundaboutApproach) {
+          // The eastern shop wall narrows the approach beyond the last crossing.
+          const half = edge.width / 2;
+          if (edge.roadId === SOUTHEAST_APPROACH) {
+            chosenOffset = dir > 0 ? half + dims.halfWidth - 1 : -half;
+          } else {
+            chosenOffset = dir > 0 ? half + 1.25 : -half - 0.35;
+          }
         } else if (eastPavement) {
           // Leave two walking lines between the outer motorbike lane and the apartment wall.
           chosenOffset = dir > 0 ? edge.width / 2 - 0.35 : -edge.width / 2 - 0.4;
@@ -3048,7 +3086,9 @@ export function buildRoutingNetwork(
         kind === "pedestrian" &&
         isNodeInSignalIntersection(graph.nodes[lane.fromNode]!, HOME_SIGNAL_INTERSECTION) &&
         isNodeInSignalIntersection(graph.nodes[lane.toNode]!, HOME_SIGNAL_INTERSECTION);
-      if (!insideJunction || lane.isPerimeterEntry) spawnableDIds.push(dId);
+      // These short approaches are checked between their turns and entered from the connecting walk.
+      const turnOnly = kind === "pedestrian" && roundaboutApproaches.has(lane.edgeId);
+      if ((!insideJunction && !turnOnly) || lane.isPerimeterEntry) spawnableDIds.push(dId);
       if (lane.isPerimeterEntry) entryDIds.push(dId);
       const list = transitions[dId]!;
       if (list.length === 0) continue;

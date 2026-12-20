@@ -31,6 +31,11 @@ Nếu còn thời gian, nối các dải ảnh dọc bốn hướng ra khỏi gi
 - Ở mỗi góc, ghi vị trí chân đèn so với mép lát, chỗ hạ vỉa và dải gạch nổi nếu có. Phía ki-ốt, đo từ góc vạch gần cửa nhất tới mặt cửa, ghi riêng vật cản khi cửa mở. Phía ngân hàng, kiểm tra lối đi có liên tục đến nhà kế bên hay không.
 - Ghi thời điểm đèn đổi màu trong ba chu kỳ liên tiếp, đèn riêng cho người đi bộ nếu có và hướng xe còn được phép rẽ. Ghi người đi hết một lượt hay chờ giữa đường. Đối chiếu riêng giờ thường và giờ đông xe nếu có thể.
 
+## B4 · Hai đầu dải phân cách phía nam
+
+- Ghi B4a cho lối gần ngã tư và B4b cho lối gần vòng xoay. Từ vỉa hè mỗi bên, chụp trọn hướng đi tới dải phân cách và đánh dấu vị trí người đi bộ bắt đầu rẽ.
+- Ghi riêng từng bên đường có vạch sơn, chỗ hạ vỉa, đèn dành cho người đi bộ hay dải gạch nổi hay không. Đo bề rộng lối thông giữa hai bồn cây nếu tiếp cận được an toàn. Ghi vị trí cây, cột và xe đỗ che tầm nhìn hoặc buộc người đi bộ đi vòng.
+
 ## Phiếu ghi cho từng điểm
 
 | Trường | Điền tại chỗ |

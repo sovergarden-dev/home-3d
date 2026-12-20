@@ -55,7 +55,7 @@ function addZebraCrosswalk(
 }
 
 export function layJunctionPaint(details: DetailBox[], roads: readonly RoadSegment[]) {
-  const { north, south, approaches } = junctionCrossings(roads);
+  const { north, south, farSouth, approaches } = junctionCrossings(roads);
   const a = north[0]!;
   const middle = north[1]!;
   const b = north[2]!;
@@ -75,22 +75,17 @@ export function layJunctionPaint(details: DetailBox[], roads: readonly RoadSegme
     [1, 1],
   );
   const kiosk = addZebraCrosswalk(details, b[0], b[1], dx, dz, eastSpan, 7, [1, 2.25]);
-  // The southern median carries a footpath between two separate carriageways.
-  for (const [x, z] of south) {
-    addZebraCrosswalk(
-      details,
-      x,
-      z,
-      south[1]![1] - south[0]![1],
-      south[0]![0] - south[1]![0],
-      10.2,
-      7,
-    );
-  }
+  const medianCrossings = [south, farSouth].map((path) => {
+    const from = path[0]!;
+    const to = path[1]!;
+    const mark = ([x, z]: typeof from) =>
+      addZebraCrosswalk(details, x, z, to[1] - from[1], from[0] - to[0], 11, 7, [0, 0]);
+    return { first: mark(from), last: mark(to) };
+  });
   const arms = approaches.map(([start, end]) =>
     addZebraCrosswalk(details, end[0], end[1], end[0] - start[0], end[1] - start[1], 7.6),
   );
-  return { bank, center, kiosk, west: arms[0]!, east: arms[1]! };
+  return { bank, center, kiosk, west: arms[0]!, east: arms[1]!, medianCrossings };
 }
 
 export function laySourcePaint(details: DetailBox[]) {

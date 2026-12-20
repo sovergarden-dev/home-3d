@@ -91,7 +91,7 @@ describe("surveyed street openings", () => {
 
   it.each([
     { view: "source", illustrated: false, count: 40 },
-    { view: "illustrated", illustrated: true, count: 47 },
+    { view: "illustrated", illustrated: true, count: 61 },
   ])("separates $view crossings from dashes", ({ illustrated, count }) => {
     const world = buildWorldMeshes(
       HOME_NEIGHBORHOOD,
@@ -171,6 +171,7 @@ describe("surveyed street openings", () => {
         const crossingNodes = [
           ...path,
           ...crossing(716738900),
+          ...crossing(716735608),
           crossing(706575585)[1]!,
           crossing(720034787).at(-2)!,
         ];
@@ -180,6 +181,28 @@ describe("surveyed street openings", () => {
             ...stripeFootprints.map(({ center }) => center.distanceTo(point)),
           );
           expect(distance).toBeLessThan(0.8);
+        }
+        for (const way of [716738900, 716735608]) {
+          const [a, b] = crossing(way);
+          const origin = new THREE.Vector2(...a!);
+          const axis = new THREE.Vector2(...b!).sub(origin);
+          const length = axis.length();
+          axis.normalize();
+          const onPath = stripeFootprints.filter(
+            ({ center }) => Math.abs(axis.cross(center.clone().sub(origin))) < 0.01,
+          );
+          for (const node of [a!, b!]) {
+            const at = new THREE.Vector2(...node);
+            expect(onPath.filter(({ center }) => center.distanceTo(at) < 6)).toHaveLength(7);
+          }
+          for (const offset of [-0.5, 0.5]) {
+            const line = origin
+              .clone()
+              .add(new THREE.Vector2(-axis.y, axis.x).multiplyScalar(offset));
+            for (const distance of [-5.75, 5.75, length / 2, length - 5.75, length + 5.75]) {
+              expect(paved(line.clone().addScaledVector(axis, distance)), String(way)).toBe(true);
+            }
+          }
         }
         const bank = HOME_NEIGHBORHOOD.buildings.find(
           (b) => b.localId === "building-focal-corner-nw",
