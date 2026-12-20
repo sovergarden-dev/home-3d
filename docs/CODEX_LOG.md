@@ -1,6 +1,13 @@
 # Nhật ký Codex — Phố Nhà Mình
 
-## Hiện trạng (20/12/2026 — PR #67 hợp nhất tại `10dac160bbfdf367d1ba63e92a5059d73ecc3097`)
+## Hiện trạng (20/12/2026 — PR #68 hợp nhất tại `97abd459ae9241470cb4a75276136d5d2543284d`)
+
+- [PR #68](https://github.com/sovergarden-dev/home-3d/pull/68) nối các vạch sang đường với vỉa hè ở bốn góc và lát hai khoảng chờ trên lối bắc. Khoảng cách ngang từ góc vạch gần ki-ốt nhất tới mép tây khối nhà trong mô hình tăng từ 0,34 m lên 2,34 m. Vật liệu và vị trí chờ cần kiểm tra thực địa. Gói giữ trạng thái `REAL_WORLD_NOT_VERIFIED`. [Căn cứ](DECISIONS.md) · [Phiếu khảo sát B3](T5_SURVEY.md)
+- Bản `b90793e794f152d8eb2f830acfe827e633ad9466` đạt [CI 50548985251](https://github.com/sovergarden-dev/home-3d/actions/runs/50548985251) **4/4**. Cây mã sau hợp nhất trùng với bản đã kiểm thử và đạt [CI 50550930477 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50550930477) **4/4**. Trên main, WebKit đổi góc nhìn 20 lần trong 16.386 ms, mốc đối chiếu cùng máy là 19.515 ms. Vỏ ứng dụng đạt 136.686 byte gzip.
+- Mỗi lượt CI đạt 843 bài Vitest, 283 bài pipeline, 38 bài Chromium và 5 bài PWA. Firefox và WebKit mỗi trình duyệt đạt 37 bài và bỏ qua một bài đo bộ nhớ cần giao thức DevTools của Chromium. Gitleaks sạch. Trên Windows, pipeline đạt 281 bài và bỏ qua hai bài về quyền tệp POSIX. Sau rà soát độc lập, thông báo lỗi kiểm tra chân đèn dùng số thứ tự cột và hướng góc đế.
+- Trong 600 giây mô phỏng với 200 tác nhân, 15 lượt đi trọn lối bắc đúng pha đèn gồm 9 lượt sang đông và 6 lượt sang tây. Cả 72 xe quan sát được đều đi ngoài vùng lát. Trên Chrome 159.0.8154.110, GTX 1660 Ti, Direct3D 11, driver 32.0.16.1074, mẫu ban đêm với 800 tác nhân dùng 74 lệnh vẽ và 395.118 tam giác.
+
+## PR #67 (20/12/2026 — hợp nhất tại `10dac160bbfdf367d1ba63e92a5059d73ecc3097`)
 
 - [PR #67](https://github.com/sovergarden-dev/home-3d/pull/67) khôi phục lối đi bộ phía bắc giữa ngân hàng và ki-ốt theo cả hai chiều khi bật đèn hai pha. Người đi bộ có thể chờ giữa ba phần đường và xét lại đèn trước mỗi chặng. Bốn cột đèn dùng chung vị trí cho hiển thị và kiểm tra va chạm. [Căn cứ](DECISIONS.md)
 - Trong 240 giây mô phỏng có xe lưu thông, bài kiểm thử ghi nhận người đi bộ tới vỉa hè đối diện ở cả hai chiều. Bài kiểm thử đối chiếu pha đèn khi vào từng phần đường, kiểm tra đèn Bắc–Nam đỏ trong suốt thời gian băng qua và đo khoảng cách với xe. Vị trí cột, khoảng chờ và chu kỳ đèn còn chờ khảo sát. Gói giữ trạng thái `REAL_WORLD_NOT_VERIFIED`. [Phiếu khảo sát B3](T5_SURVEY.md)
