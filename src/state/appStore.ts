@@ -18,9 +18,13 @@ export function resolveSceneDetailTier(
   preference: SceneDetailPreference,
   maxTextureSize: number,
   viewportWidth: number,
+  viewportHeight = viewportWidth,
 ): DetailTier {
   if (preference !== "auto") return preference;
-  return maxTextureSize <= 4096 || viewportWidth < 768 ? "low" : "mid";
+  const shortSide = Math.min(viewportWidth, viewportHeight);
+  const longSide = Math.max(viewportWidth, viewportHeight);
+  const compact = shortSide < 600 || (shortSide < 768 && longSide < 1024);
+  return maxTextureSize <= 4096 || compact ? "low" : "mid";
 }
 
 export function nextDetailTier(current: DetailTier): DetailTier {
@@ -30,6 +34,8 @@ export function nextDetailTier(current: DetailTier): DetailTier {
 export interface PlanMeasurement {
   metresPerCssPixel: number;
   revision: number;
+  minZoom?: number;
+  maxZoom?: number;
 }
 
 export interface SelectedFeatureInfo {
@@ -69,6 +75,7 @@ export interface AppState {
   illustrativeDetails: boolean;
   lifeDensity: number;
   detailTier: SceneDetailPreference;
+  trafficTier: SceneDetailPreference;
   ridePaused: boolean;
   language: Language;
   loadingProgress: number;
@@ -77,6 +84,7 @@ export interface AppState {
   cameraFlyRequest: { id: number; target: CameraFlyTarget } | null;
   showTrees: boolean;
   showLabels: boolean;
+  uiHidden: boolean;
   planMeasurement: PlanMeasurement | null;
   selectedFeature: SelectedFeatureInfo | null;
   moments: { id: number; minutes: number }[];
@@ -107,10 +115,12 @@ export interface AppState {
   setIllustrativeDetails: (enabled: boolean) => void;
   setLifeDensity: (density: number) => void;
   setDetailTier: (tier: SceneDetailPreference) => void;
+  setTrafficTier: (tier: SceneDetailPreference) => void;
   cycleDetailTier: (effectiveTier?: DetailTier) => void;
   setRidePaused: (paused: boolean) => void;
   toggleTrees: () => void;
   toggleLabels: () => void;
+  setUiHidden: (hidden: boolean) => void;
   setPlanMeasurement: (measurement: PlanMeasurement | null) => void;
   setSelectedFeature: (feature: SelectedFeatureInfo | null) => void;
   setLanguage: (l: Language) => void;
@@ -118,6 +128,14 @@ export interface AppState {
 }
 
 const wrapMinutes = (m: number) => ((Math.round(m) % 1440) + 1440) % 1440;
+
+function zoomLimit(state: AppState) {
+  return state.viewMode === "topdown" ? (state.planMeasurement?.maxZoom ?? 4) : 4;
+}
+
+function minimumZoom(state: AppState) {
+  return state.viewMode === "topdown" ? (state.planMeasurement?.minZoom ?? 0.25) : 0.25;
+}
 
 export const useAppStore = create<AppState>((set) => ({
   selectedDate: vietnamDateTime().date,
@@ -140,6 +158,7 @@ export const useAppStore = create<AppState>((set) => ({
   illustrativeDetails: true,
   lifeDensity: 1,
   detailTier: "auto",
+  trafficTier: "auto",
   ridePaused: false,
   language: "vi",
   loadingProgress: 0,
@@ -148,6 +167,7 @@ export const useAppStore = create<AppState>((set) => ({
   cameraFlyRequest: null,
   showTrees: true,
   showLabels: true,
+  uiHidden: false,
   planMeasurement: null,
   selectedFeature: null,
   moments: [],
@@ -187,12 +207,17 @@ export const useAppStore = create<AppState>((set) => ({
       ridePaused: viewMode === "ride" && state.viewMode === "ride" && state.ridePaused,
       // A long private-world perspective can hit OrbitControls' distance cap;
       // Plan begins at its own 1× core, without resetting an active Plan zoom.
-      zoom: viewMode === "topdown" && state.viewMode !== "topdown" ? 1 : state.zoom,
+      zoom:
+        viewMode === "topdown"
+          ? state.viewMode === "topdown"
+            ? state.zoom
+            : 1
+          : Math.max(0.25, Math.min(state.zoom, 4)),
     })),
   setHeading: (deg) => set({ heading: ((deg % 360) + 360) % 360 }),
-  setZoom: (zoom) => set({ zoom: Math.max(0.25, Math.min(4, zoom)) }),
-  zoomIn: () => set((s) => ({ zoom: Math.min(4, +(s.zoom * 1.25).toFixed(3)) })),
-  zoomOut: () => set((s) => ({ zoom: Math.max(0.25, +(s.zoom / 1.25).toFixed(3)) })),
+  setZoom: (zoom) => set((s) => ({ zoom: Math.max(minimumZoom(s), Math.min(zoomLimit(s), zoom)) })),
+  zoomIn: () => set((s) => ({ zoom: Math.min(zoomLimit(s), +(s.zoom * 1.25).toFixed(3)) })),
+  zoomOut: () => set((s) => ({ zoom: Math.max(minimumZoom(s), +(s.zoom / 1.25).toFixed(3)) })),
   flyToCamera: (target) =>
     set((s) => ({
       viewMode: target.mode ?? "diorama",
@@ -213,14 +238,24 @@ export const useAppStore = create<AppState>((set) => ({
   setLifeDensity: (density) =>
     set({ lifeDensity: Math.max(0, Math.min(1, Number.isFinite(density) ? density : 0)) }),
   setDetailTier: (detailTier) => set({ detailTier }),
+  setTrafficTier: (trafficTier) => set({ trafficTier }),
   cycleDetailTier: (effectiveTier = "mid") =>
-    set((s) => ({
-      detailTier: nextDetailTier(s.detailTier === "auto" ? effectiveTier : s.detailTier),
-    })),
+    set((s) => {
+      const next = nextDetailTier(s.detailTier === "auto" ? effectiveTier : s.detailTier);
+      return { detailTier: next, trafficTier: next };
+    }),
   setRidePaused: (ridePaused) => set({ ridePaused }),
   toggleTrees: () => set((s) => ({ showTrees: !s.showTrees })),
+  setUiHidden: (uiHidden) => set(uiHidden ? { uiHidden, selectedFeature: null } : { uiHidden }),
   toggleLabels: () => set((s) => ({ showLabels: !s.showLabels })),
-  setPlanMeasurement: (planMeasurement) => set({ planMeasurement }),
+  setPlanMeasurement: (planMeasurement) =>
+    set((s) => ({
+      planMeasurement,
+      zoom: Math.max(
+        planMeasurement?.minZoom ?? 0.25,
+        Math.min(s.zoom, planMeasurement?.maxZoom ?? 4),
+      ),
+    })),
   setSelectedFeature: (selectedFeature) => set({ selectedFeature }),
   setLanguage: (language) => set({ language }),
   setLoadingProgress: (p) => set({ loadingProgress: Math.max(0, Math.min(1, p)) }),

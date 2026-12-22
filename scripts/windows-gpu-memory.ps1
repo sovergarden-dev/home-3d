@@ -107,6 +107,7 @@ $rows = [Collections.Generic.List[object]]::new()
 function Write-Report {
   $perProcessPeak = [long]0
   $adapterPeak = $null
+  $adapterFloor = $null
   $adapterTotalPeak = [long]0
   $nvidiaPeak = $null
   foreach ($row in $rows) {
@@ -114,6 +115,7 @@ function Write-Report {
     if ([long]$row.adapter.totalDedicatedBytes -gt $adapterTotalPeak) { $adapterTotalPeak = [long]$row.adapter.totalDedicatedBytes }
     if ($row.adapter.available) {
       if ($null -eq $adapterPeak -or [long]$row.adapter.dedicatedBytes -gt $adapterPeak) { $adapterPeak = [long]$row.adapter.dedicatedBytes }
+      if ($null -eq $adapterFloor -or [long]$row.adapter.dedicatedBytes -lt $adapterFloor) { $adapterFloor = [long]$row.adapter.dedicatedBytes }
     }
     if ($row.nvidia.supported) {
       if ($null -eq $nvidiaPeak -or [long]$row.nvidia.usedMiB -gt $nvidiaPeak) { $nvidiaPeak = [long]$row.nvidia.usedMiB }
@@ -121,11 +123,11 @@ function Write-Report {
   }
   $adapterDelta = $null
   if ($null -ne $adapterPeak -and $null -ne $baselineAdapter) {
-    $adapterDelta = [long][math]::Max(0, ($adapterPeak - $baselineAdapter))
+    $adapterDelta = $adapterPeak - $baselineAdapter
   }
   $nvidiaDeltaMiB = $null
   if ($null -ne $nvidiaPeak -and $null -ne $baselineNvidia) {
-    $nvidiaDeltaMiB = [long][math]::Max(0, ($nvidiaPeak - $baselineNvidia))
+    $nvidiaDeltaMiB = $nvidiaPeak - $baselineNvidia
   }
   $perProcessReliable = $null
   if ($adapterTotalPeak -gt 0) { $perProcessReliable = ($perProcessPeak -le [long]($adapterTotalPeak * 1.05)) }
@@ -136,7 +138,11 @@ function Write-Report {
     $adapterMatchesNvidia = ([math]::Abs([double]($adapterDelta - $nvidiaBytes)) -le $tolerance)
   }
   $status = 'NOT_VERIFIED'
-  if ($rows.Count -gt 0 -and $null -ne $adapterDelta) { $status = 'MEASURED' }
+  $upperBound = $null
+  if ($adapterDelta -gt 0 -and $adapterFloor -ge $baselineAdapter -and $adapterMatchesNvidia -ne $false) {
+    $status = 'MEASURED'
+    $upperBound = $adapterDelta
+  }
   elseif ($rows.Count -gt 0) { $status = 'PARTIAL' }
   $report = [ordered]@{
     status                 = $status
@@ -145,7 +151,8 @@ function Write-Report {
     adapterBaselineBytes   = $baselineAdapter
     adapterPeakBytes       = $adapterPeak
     adapterPeakDeltaBytes  = $adapterDelta
-    adapterUpperBoundBytes = $adapterDelta
+    adapterFloorBytes      = $adapterFloor
+    adapterUpperBoundBytes = $upperBound
     nvidiaSmiBaselineMiB   = $baselineNvidia
     nvidiaSmiPeakMiB       = $nvidiaPeak
     nvidiaSmiPeakDeltaMiB  = $nvidiaDeltaMiB
@@ -185,9 +192,13 @@ try {
         $committed += [long]$counter.TotalCommitted
       }
     }
+    $sampleStart = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $adapter = Get-AdapterMemory
+    $sampleEnd = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $nvidia = Get-NvidiaMemory
     $rows.Add([ordered]@{
+        adapterStartMs = $sampleStart
+        adapterEndMs = $sampleEnd
         elapsedMs  = [math]::Round($clock.Elapsed.TotalMilliseconds)
         perProcess = [ordered]@{
           dedicatedBytes          = $dedicated
@@ -212,9 +223,10 @@ try {
           error     = $nvidia.error
         }
       })
-    Write-Report
+    if ($rows.Count -eq 1 -or $rows.Count % 30 -eq 0) { Write-Report }
     Start-Sleep -Seconds 1
   }
+  if ($rows.Count -gt 0) { Write-Report }
 } catch {
   $failure = [ordered]@{
     status         = 'NOT_VERIFIED'

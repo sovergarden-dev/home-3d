@@ -376,6 +376,31 @@ describe("P9 true 1:1 scale, fixed non-tinted materials, heading and lamps", () 
     },
   );
 
+  it("refreshes offscreen bodies and lights when the camera turns while time is paused", () => {
+    const car = { ...makeAgent(0, "car"), z: -15 };
+    const bike = { ...makeAgent(1, "motorbike"), z: 15 };
+    const renderer = createLifeRenderer(stubSimulation([car, bike], "low"));
+    const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 100);
+    const count = (name: string) =>
+      (renderer.group.getObjectByName(name) as THREE.InstancedMesh).count;
+    try {
+      renderer.update(0, { visible: true }, true);
+      renderer.syncMatrices(camera);
+      expect(count("life-car")).toBe(1);
+      expect(count("life-motorbike-fixed")).toBe(0);
+      expect(count("life-headlamps")).toBe(4);
+      camera.rotation.y = Math.PI;
+      renderer.syncMatrices(camera);
+      expect(count("life-car-fixed")).toBe(0);
+      expect(count("life-motorbike")).toBe(1);
+      expect(count("life-headlamps")).toBe(2);
+      expect(renderer.renderedInstanceCount).toBe(1);
+      expect(car.active && bike.active).toBe(true);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
   it("tracks only active visible instanced counts within tier cap in renderedInstanceCount", () => {
     const lowAgents: LifeAgent[] = [
       ...Array.from({ length: 70 }, (_, idx) => makeAgent(idx + 1, "motorbike")),

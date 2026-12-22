@@ -1,8 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## [0.11.0] - 2026-12-22
 
 ### Added
+
+- Explore a circular district with a cutaway edge and layered clouds. Follow a guided walk from the bus shelters past the theatre and the focal home.
+- Hide the interface and plan labels for an unobstructed view. Tap the scene or press Escape to restore the controls without leaving the current view.
+- Exercise both walks to the theatre and both southern crossings. Measure camera motion and layer changes across twelve optional desktop scenarios.
 
 - Add five selectable, estimated buildings around the junction and a walkable tiled forecourt with a column-supported canopy at Sik Dak Fook.
 
@@ -10,15 +14,25 @@
 
 ### Changed
 
+- Share aligned building geometry across rendering, picking, walking and simulated traffic. Preserve the survey geometry for confidence inspection.
+- Prepare street geometry ahead of time, reduce distant facade detail and separate junction priority from turn conflict checks.
+- Animate walking and motorbike joints from travel distance and turn curvature, dim windows at staggered hours and pan passing scooters relative to the camera.
+- Detail the theatre doors and shop shutters, remove the floating home label and trim unused starter components and dependencies.
+
 - Fit parked scooters to sidewalk height, branch the trees near the junction and light recessed entrances from their doorways.
 
-- Illustrate the bank wing and residential shop row west of the junction, refine the southeast balconies and shopfronts, and distinguish the house under construction from the adjacent lighting shops.
+- Illustrate the bank wing and residential shop row west of the junction, refine the southeast balconies and shopfronts, and distinguish the illustrative home model from the adjacent lighting shops.
 
 - Refine the illustrated intersection with glazed shopfronts, curved balcony rails, planters, corrugated roofs and illuminated signs anchored to the existing neighborhood geometry.
 - Illustrate the northeast yard and kiosk, restore the source buildings during confidence inspection, and fit pitched roofs to the eastern buildings and individual shop bays.
 - Document the T5 field survey with photo references, measurement endpoints, evidence quality and acceptance checks.
 
 ### Fixed
+
+- Keep ground-level walls clear of roads and sidewalks and check the onward turn before entering a short pedestrian link.
+- Prefer the marked route to the opposite pavement at the southern roundabout, retaining alternate turns when blocked.
+- Install the pinned WebKit reference with its own frozen lockfile so removing unused libraries from the current app does not break the comparison.
+- Align the eastern storefronts with a continuous pavement and use the illustrated outlines for picking and collisions while retaining the source outlines for inspection.
 
 - Mark both crossings on the southern boulevard, clear the waiting areas and keep pedestrian turns inside the painted strips at both ends of the median.
 

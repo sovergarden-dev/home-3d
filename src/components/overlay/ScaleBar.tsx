@@ -6,13 +6,16 @@ import { useAppStore } from "@/state/appStore";
 
 export function ScaleBar() {
   const t = useT();
-  const { viewMode, planMeasurement, showTrees, toggleTrees, showLabels, toggleLabels } =
-    useAppStore();
+  const viewMode = useAppStore((s) => s.viewMode);
+  const planMeasurement = useAppStore((s) => s.planMeasurement);
+  const showTrees = useAppStore((s) => s.showTrees);
+  const showLabels = useAppStore((s) => s.showLabels);
+  const { toggleTrees, toggleLabels } = useAppStore.getState();
   const [targetWidth, setTargetWidth] = useState(120);
 
   useEffect(() => {
     const update = () =>
-      setTargetWidth(window.innerWidth < 480 || window.innerHeight <= 480 ? 72 : 120);
+      setTargetWidth(window.innerWidth <= 900 || window.innerHeight <= 640 ? 72 : 120);
     update();
     window.addEventListener("resize", update);
     return () => window.removeEventListener("resize", update);
@@ -38,6 +41,7 @@ export function ScaleBar() {
           type="button"
           onClick={toggleTrees}
           aria-pressed={showTrees}
+          aria-label={t.toggleTrees}
           title={t.toggleTrees}
           className={`ctl text-xs ${showTrees ? "bg-secondary font-medium text-primary" : "text-muted-foreground"}`}
         >
@@ -48,6 +52,7 @@ export function ScaleBar() {
           type="button"
           onClick={toggleLabels}
           aria-pressed={showLabels}
+          aria-label={t.toggleLabels}
           title={t.toggleLabels}
           className={`ctl text-xs ${showLabels ? "bg-secondary font-medium text-primary" : "text-muted-foreground"}`}
         >
@@ -74,7 +79,7 @@ export function ScaleBar() {
             {t.scalePending}
           </span>
         )}
-        <div className="flex items-center gap-1 font-sans text-[10px] font-medium text-accent">
+        <div className="flex items-center gap-1 font-sans text-[10px] font-medium text-primary">
           <span>{t.northUp}</span>
           <span className="text-muted-foreground">·</span>
           <span>{t.scaleBar}</span>

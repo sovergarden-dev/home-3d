@@ -249,14 +249,16 @@ function clipPolygonAgainstLineInto(
   out: Position2[],
   preallocated: boolean,
 ): number {
-  const dx = p2[0] - p1[0];
-  const dy = p2[1] - p1[1];
+  if (count === 0) return 0;
+  const [x, z] = p1;
+  const dx = p2[0] - x;
+  const dy = p2[1] - z;
   let written = 0;
+  let prev = poly[count - 1]!;
+  let sideA = dx * (prev[1] - z) - dy * (prev[0] - x);
   for (let i = 0; i < count; i++) {
     const cur = poly[i]!;
-    const prev = poly[(i - 1 + count) % count]!;
-    const sideA = orientation(p1, p2, prev);
-    const sideB = orientation(p1, p2, cur);
+    const sideB = dx * (cur[1] - z) - dy * (cur[0] - x);
     const prevInside = sideA >= 0;
     const curInside = sideB >= 0;
     if (prevInside !== curInside) {
@@ -269,9 +271,9 @@ function clipPolygonAgainstLineInto(
         hit[0] = prev[0] + u * dpx;
         hit[1] = prev[1] + u * dpy;
       } else {
-        const t = ((prev[0] - p1[0]) * dpy - (prev[1] - p1[1]) * dpx) / denom;
-        hit[0] = p1[0] + t * dx;
-        hit[1] = p1[1] + t * dy;
+        const t = ((prev[0] - x) * dpy - (prev[1] - z) * dpx) / denom;
+        hit[0] = x + t * dx;
+        hit[1] = z + t * dy;
       }
       out[written++] = hit;
     }
@@ -285,6 +287,8 @@ function clipPolygonAgainstLineInto(
       }
       written++;
     }
+    prev = cur;
+    sideA = sideB;
   }
   return written;
 }

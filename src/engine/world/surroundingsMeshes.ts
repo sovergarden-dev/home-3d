@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { leafMaterial } from "./streetWeather";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { sampleRaisedSidewalkElevation, type RaisedSidewalkElevationIndex } from "./streetStyling";
 import {
@@ -508,6 +509,7 @@ export function bakeStaticParts(geometry: THREE.BufferGeometry, parts: readonly 
 export function createSurroundingsMeshes(
   plan: SurroundingsPlan,
   sidewalks?: RaisedSidewalkElevationIndex,
+  wind?: THREE.Vector2,
 ): SurroundingsMeshes {
   const trees = new THREE.Group();
   trees.name = "surroundings:trees";
@@ -521,6 +523,7 @@ export function createSurroundingsMeshes(
   };
   const treeMaterial = new THREE.MeshLambertMaterial();
   const paintedMaterial = new THREE.MeshLambertMaterial({ vertexColors: true });
+  const canopyMaterial = leafMaterial(wind);
 
   const trunk: Part[] = [];
   const broad: Part[] = [];
@@ -535,8 +538,8 @@ export function createSurroundingsMeshes(
     meshes.push(mesh);
   };
   add(trees, instanced("surroundings-tree-trunk", treeGeometries.trunk, treeMaterial, trunk));
-  add(trees, instanced("surroundings-tree-broad", treeGeometries.broad, paintedMaterial, broad));
-  add(trees, instanced("surroundings-tree-round", treeGeometries.round, paintedMaterial, round));
+  add(trees, instanced("surroundings-tree-broad", treeGeometries.broad, canopyMaterial, broad));
+  add(trees, instanced("surroundings-tree-round", treeGeometries.round, canopyMaterial, round));
   add(trees, instanced("surroundings-tree-cone", treeGeometries.cone, treeMaterial, canopyCone));
 
   let cache = bakedPropsCache.get(plan);
@@ -607,6 +610,7 @@ export function createSurroundingsMeshes(
       bakedPropsGeometry?.dispose();
       Object.values(treeGeometries).forEach((geometry) => geometry.dispose());
       treeMaterial.dispose();
+      canopyMaterial.dispose();
       paintedMaterial.dispose();
       trees.clear();
       props.clear();

@@ -100,6 +100,26 @@ export interface DirectedLane {
   readonly isPerimeterEntry: boolean;
 }
 
+// Only the immutable street layout is shared. Turns, signal phases and actor state belong to the scene.
+type LaneLayout = Pick<
+  DirectedLane,
+  | "offset"
+  | "trimStart"
+  | "trimEnd"
+  | "stopLineS"
+  | "exitS"
+  | "isPerimeterExit"
+  | "portalEntryS"
+  | "isPerimeterEntry"
+>;
+interface KindLayout {
+  lanes: LaneLayout[];
+  suitable: number[];
+  directTurns: number[];
+}
+
+export type LaneLayouts = Partial<Record<LifeKind, KindLayout>>;
+
 export function laneReverseYieldMinS(
   lane: Pick<DirectedLane, "length" | "trimStart" | "fromNode">,
   physicalDeg: ArrayLike<number>,
@@ -121,6 +141,7 @@ export interface TransitionLink {
   readonly sameRoad: boolean;
   readonly dotHeading: number;
   readonly rankDelta: number;
+  readonly connectsPavement?: boolean;
 }
 
 export interface KindRouting {
@@ -970,6 +991,7 @@ export function buildRoutingNetwork(
   allowConnector?: ConnectorFilterFn,
   resolveConnectorEntryS?: ConnectorEntrySResolverFn,
   includeEstimatedSidewalks = true,
+  layouts?: LaneLayouts,
 ): RoutingNetwork {
   const roadById = new Map((world?.roads ?? []).map((road) => [road.localId, road]));
   const runsByRoadSide = new Map<string, RaisedSidewalkRun[]>();
@@ -995,7 +1017,6 @@ export function buildRoutingNetwork(
     ringExit: number | null | undefined;
     // Flat stride-5 cache of [x, z, angle, deckY, agentY] for pieceChainSafe samples along this lane.
     safeSamples: number[];
-    safeSamplesComplete: boolean;
   }
   interface CachedWalkerConnector {
     pieces: CurvePiece[] | null;
@@ -2071,12 +2092,30 @@ export function buildRoutingNetwork(
     const baseSpeed = baseSpeedFor(kind);
     const lanes: DirectedLane[] = new Array(dCount);
     const suitableDir = new Uint8Array(dCount);
+    const saved = layouts?.[kind];
 
     for (const edge of graph.edges) {
       for (const dir of [1, -1] as const) {
         const dId = edge.id * 2 + (dir < 0 ? 1 : 0);
         const fromNode = dir > 0 ? edge.from : edge.to;
         const toNode = dir > 0 ? edge.to : edge.from;
+        if (saved) {
+          const layout = saved.lanes[dId]!;
+          const pieces = buildDirectedLanePieces(edge, dir, layout.offset, aLat, baseSpeed);
+          lanes[dId] = {
+            ...layout,
+            dId,
+            edgeId: edge.id,
+            dir,
+            fromNode,
+            toNode,
+            laneSlot: 0,
+            length: pieces[pieces.length - 1]!.sEnd,
+            pieces,
+          };
+          suitableDir[dId] = saved.suitable[dId]!;
+          continue;
+        }
         const degFrom = physicalDeg[fromNode]!;
         const degTo = physicalDeg[toNode]!;
         const accessOk = suitableAccess(edge, kind, dir);
@@ -2087,12 +2126,14 @@ export function buildRoutingNetwork(
           homeWalker &&
           edge.roadId === NORTHWEST_APPROACH &&
           isNodeInSignalIntersection(graph.nodes[edge.from]!, HOME_SIGNAL_INTERSECTION);
+        const sharesCrossing = home && walker && kind !== "vendor";
         const westPavement =
           homeWalker &&
           edge.roadId === SOUTHWEST_APPROACH &&
           isNodeInSignalIntersection(graph.nodes[edge.from]!, HOME_SIGNAL_INTERSECTION);
+        // Only the forward animal lane shares the apartment-side pavement. The return lane follows the median.
         const eastPavement =
-          homeWalker &&
+          (homeWalker || (sharesCrossing && dir > 0)) &&
           edge.roadId === SOUTHEAST_APPROACH &&
           isNodeInSignalIntersection(graph.nodes[edge.to]!, HOME_SIGNAL_INTERSECTION);
         const roundaboutApproach = homeWalker && roundaboutApproaches.has(edge.id);
@@ -2246,8 +2287,8 @@ export function buildRoutingNetwork(
             );
           }
           const maxTrimSum = Math.max(0, candLen - 0.5);
-          // Turn beside the tactile strip instead of following the vehicle turning radius.
-          if (homeWalker && !onFootway) {
+          // A shared turn point keeps pedestrians from queuing inside an animal's crossing path.
+          if (sharesCrossing && !onFootway) {
             reqStart = medianEnds.get(fromNode) ?? reqStart;
             reqEnd = medianEnds.get(toNode) ?? reqEnd;
           }
@@ -2293,7 +2334,6 @@ export function buildRoutingNetwork(
               ringEntry: undefined,
               ringExit: undefined,
               safeSamples: [],
-              safeSamplesComplete: false,
             };
             walkerLaneCandidateCache.set(cacheKey, entry);
           }
@@ -2599,6 +2639,24 @@ export function buildRoutingNetwork(
       }
     }
 
+    const verifiedTurns = saved?.directTurns && new Set(saved.directTurns);
+    const directTurns: number[] = [];
+    if (layouts && !saved) {
+      layouts[kind] = {
+        lanes: lanes.map((lane) => ({
+          offset: lane.offset,
+          trimStart: lane.trimStart,
+          trimEnd: lane.trimEnd,
+          stopLineS: lane.stopLineS,
+          exitS: lane.exitS,
+          isPerimeterExit: lane.isPerimeterExit,
+          portalEntryS: lane.portalEntryS,
+          isPerimeterEntry: lane.isPerimeterEntry,
+        })),
+        suitable: Array.from(suitableDir),
+        directTurns,
+      };
+    }
     const transitions: TransitionLink[][] = Array.from({ length: dCount }, () => []);
     const incomingTo = Array.from({ length: dCount }, () => [] as number[]);
     const rawOutgoing: DirectedLane[][] = Array.from({ length: nNodes }, () => []);
@@ -2809,7 +2867,9 @@ export function buildRoutingNetwork(
       } else {
         pieces = connectorPath(false);
       }
-      if (!pieces || !supported(pieces, primarySamples)) {
+      // The build tested this exact lane pair against the static decks and building footprints.
+      const turnId = laneA.dId * dCount + laneB.dId;
+      if (!pieces || (!verifiedTurns?.has(turnId) && !supported(pieces, primarySamples))) {
         if (!walker || turnaround || !hasGroundLayerGrades(roadSurfaceIndex)) return;
         const straight = p0.tx * p1.tx + p0.tz * p1.tz > 0.9998;
         pieces = straight ? buildCurbCrossing(laneA, laneB, p0, p1) : connectorPath(true);
@@ -2818,6 +2878,8 @@ export function buildRoutingNetwork(
           pieces = buildCurbCrossing(laneA, laneB, p0, p1, true);
           if (!pieces || !supported(pieces)) return;
         }
+      } else if (layouts && !saved) {
+        directTurns.push(turnId);
       }
       const totalLen = pieces[pieces.length - 1]!.sEnd;
       const laneSupportMode: false | "carriageway" = walker ? false : "carriageway";
@@ -2954,6 +3016,10 @@ export function buildRoutingNetwork(
         score,
         sameRoad,
         dotHeading,
+        connectsPavement:
+          kind === "pedestrian" &&
+          ((roundaboutApproaches.has(laneA.edgeId) && SOUTHERN_FOOTWAYS.has(edgeB.roadId)) ||
+            (roundaboutApproaches.has(laneB.edgeId) && SOUTHERN_FOOTWAYS.has(edgeA.roadId))),
         rankDelta: 0,
       });
       incomingTo[laneB.dId]!.push(laneA.dId);

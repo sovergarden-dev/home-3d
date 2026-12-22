@@ -1,6 +1,7 @@
 import { renderedBuildingElementTopElevation } from "@/world/geometry";
 import type { Building, BuildingPart } from "@/world/schema";
 import type { FocalLandmarks } from "@/world/enrichment/focalLandmarks";
+import { EAST_BANK_FRONT, EAST_GLASS_FRONT } from "@/world/enrichment/frontageAlignment";
 import { footprintWalls } from "./houseGeometry";
 import type { StreetTree } from "./streetTrees";
 import {
@@ -249,7 +250,9 @@ function addYard(
     const side = walls.find((wall) => wall.nx > 0.9)!;
     const midDepth = -side.length / 2;
     const floor = building.baseElevation ?? 0;
-    pushFaceBox(details, front, 0, floor + 0.045, -side.length, 0, front.length, 0.09, "#9c8c71");
+    if (index > 0) {
+      pushFaceBox(details, front, 0, floor + 0.045, -side.length, 0, front.length, 0.09, "#9c8c71");
+    }
     const neighbor = plots[index + 1];
     if (index > 0 && neighbor) {
       const nextSide = resolveOutwardFace(neighbor.geometry, -1, 0)!;
@@ -413,8 +416,7 @@ function kiosk(part: BuildingPart, details: DetailBox[]) {
   }
 }
 
-export const EAST_GLASS_FRONT = "building-focal-north-d017af94";
-export const EAST_BANK_FRONT = "building-focal-north-0c10a948";
+export { EAST_BANK_FRONT, EAST_GLASS_FRONT };
 export const EAST_BANK_REAR = "building-focal-north-66871f17";
 
 export function addEasternFrontages(

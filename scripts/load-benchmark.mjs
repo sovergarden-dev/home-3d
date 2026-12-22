@@ -145,10 +145,11 @@ try {
           await expect(page.locator("#scene-root")).toHaveAttribute("data-scene-state", "ready", {
             timeout: 60000,
           });
-          const metrics = await page.evaluate(() => ({
-            navigation: (() => {
-              const n = performance.getEntriesByType("navigation")[0];
-              return n
+          const metrics = await page.evaluate(() => {
+            const data = document.querySelector('[data-testid="demo-scene"]').dataset;
+            const n = performance.getEntriesByType("navigation")[0];
+            return {
+              navigation: n
                 ? {
                     fetchStart: n.fetchStart,
                     requestStart: n.requestStart,
@@ -158,21 +159,31 @@ try {
                     transferBytes: n.transferSize,
                     encodedBytes: n.encodedBodySize,
                   }
-                : null;
-            })(),
-            firstContentfulPaintMs:
-              performance.getEntriesByName("first-contentful-paint")[0]?.startTime ?? null,
-            worldReadyMs: window.__loadReadyMs,
-            serviceWorkerControlled: Boolean(navigator.serviceWorker.controller),
-            resources: performance.getEntriesByType("resource").map((entry) => ({
-              type: entry.initiatorType,
-              transferBytes: entry.transferSize,
-              encodedBytes: entry.encodedBodySize,
-              durationMs: entry.duration,
-              fromServiceWorker: entry.workerStart > 0,
-            })),
-          }));
+                : null,
+              firstContentfulPaintMs:
+                performance.getEntriesByName("first-contentful-paint")[0]?.startTime ?? null,
+              worldReadyMs: window.__loadReadyMs,
+              preparedStreets: data.preparedStreets === "true",
+              meshBuildMs: Number(data.meshBuildLatencyMs),
+              firstSubmissionMs: Number(data.firstSubmissionMs),
+              inspectionWarmMs: Number(data.inspectionWarmMs),
+              serviceWorkerControlled: Boolean(navigator.serviceWorker.controller),
+              resources: performance.getEntriesByType("resource").map((entry) => ({
+                type: entry.initiatorType,
+                transferBytes: entry.transferSize,
+                encodedBytes: entry.encodedBodySize,
+                durationMs: entry.duration,
+                fromServiceWorker: entry.workerStart > 0,
+              })),
+            };
+          });
           const navigation = metrics.navigation;
+          if (
+            ![metrics.meshBuildMs, metrics.firstSubmissionMs, metrics.inspectionWarmMs].every(
+              Number.isFinite,
+            )
+          )
+            throw Error("STREET_TIMINGS_MISSING");
           // A navigation answered over the emulated network cannot finish sooner than its latency.
           const navigationFetchMs = navigation
             ? navigation.responseEnd - navigation.fetchStart
@@ -231,7 +242,7 @@ try {
     `${output}/report.json`,
     JSON.stringify(
       {
-        syntheticOnly: true,
+        syntheticOnly: rows.length > 0 && rows.every((row) => row.environment.syntheticOnly),
         transport: process.env.PRODUCTION_QA_COMPRESSION ?? "identity",
         network,
         serviceWorkerThrottle: {
@@ -248,7 +259,7 @@ try {
           warmWorld: status("warm", "worldBudget"),
         },
         method:
-          "Production root with public fictional world. Three isolated contexts per viewport for cold HTTP/SW caches, followed by same-context reload after verified Service Worker control. CDP emulates 150ms latency and 1.6Mbps down/0.75Mbps up on the page and, through a second CDP client that auto-attaches before each service worker runs, on every service worker; no CPU throttling. A sample counts only if its navigation took at least the emulated latency from fetchStart to responseEnd, and warm samples also need their own context's service worker throttled; any service worker attach or throttle failure makes every verdict NOT_VERIFIED. No Playwright routing (which would disable HTTP cache). FCP is browser Paint Timing; world ready is observed from the actual scene state. No slow samples removed.",
+          "Production root with the default scene. Each row records the observed world type. Three isolated contexts per viewport for cold HTTP/SW caches, followed by same-context reload after verified Service Worker control. CDP emulates 150ms latency and 1.6Mbps down/0.75Mbps up on the page and, through a second CDP client that auto-attaches before each service worker runs, on every service worker; no CPU throttling. A sample counts only if its navigation took at least the emulated latency from fetchStart to responseEnd, and warm samples also need their own context's service worker throttled; any service worker attach or throttle failure makes every verdict NOT_VERIFIED. No Playwright routing (which would disable HTTP cache). FCP is browser Paint Timing; world ready is observed from the actual scene state. No slow samples removed.",
         rows,
         externalHosts: [...externalHosts],
       },

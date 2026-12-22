@@ -5,13 +5,15 @@ import { buildSelectedFeatureInfo } from "@/engine/demoScene";
 import { createLifeRenderer } from "@/engine/life/rendering";
 import { buildLifeGraph } from "@/engine/life/graph";
 import { LIFE_DIMENSIONS } from "@/engine/life/dimensions";
-import { junctionTrafficRoads, SOUTHEAST_APPROACH } from "@/world/enrichment/boulevard";
+import { junctionTrafficRoads, SHELTER, SOUTHEAST_APPROACH } from "@/world/enrichment/boulevard";
 import { buildPovRoute } from "@/engine/life/pov";
 import { createLifeRuntime } from "@/engine/life/runtime";
 import { useAppStore } from "@/state/appStore";
 import { getLifeStatus, updateLifeStatus } from "@/engine/life/session";
 import { isConfidenceVisible, setConfidenceVisible } from "@/world/featureSelection";
 import { addDaiQuangTheatre } from "./daiQuangTheatre";
+import { layJunctionPaint } from "./focalCrossings";
+import { planFocalHome } from "./focalHome";
 import type { LandmarkSign } from "./landmarkSigns";
 import {
   buildRoutingNetwork,
@@ -176,7 +178,7 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
   it("connects the bank to the row while keeping the alley and rounded corner clear", () => {
     const { massingPlan, infillPlan } = canonicalPlans();
     const plan = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
-    const bank = HOME_NEIGHBORHOOD.buildings.find((b) => b.localId === "building-focal-corner-nw")!;
+    const bank = plan.bankWing.bank;
     const row = HOME_NEIGHBORHOOD.buildings.find((b) => b.localId === plan.row.sourceBuildingId)!;
     const [sharedStart, sharedEnd] = polygonsOf(row.geometry)[0]!.coordinates[0]!;
     const [probeX, probeZ] = bankRearProbe(bank);
@@ -294,7 +296,7 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       pov.move({ x: 0, z: 1 });
       for (let frame = 0; frame < 30; frame++) pov.update(1 / 30);
       const gap = (camera.position.x - x) * nx + (camera.position.z - z) * nz;
-      expect(gap).toBeCloseTo(0.92, 3);
+      expect(gap).toBeCloseTo(0.58, 3);
       pov.move({ x: 0, z: 0 });
       for (const inspect of [false, true, false]) {
         setConfidenceVisible(inspect);
@@ -326,6 +328,114 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       updateLifeStatus(status);
     }
   }, 20000);
+
+  it.each([
+    ["B1", 0],
+    ["B2", 1],
+  ] as const)(
+    "walks from %s to the theatre doors, past both neighbours and back to the crossing",
+    (_, index) => {
+      const { massingPlan, infillPlan } = canonicalPlans();
+      const { boulevard, bankWing, portal } = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
+      const { face, stop, beds, width } = boulevard[index]!;
+      const island = (along: number, out: number) =>
+        new THREE.Vector2(
+          face.midX + face.ex * along + face.nx * out,
+          face.midZ + face.ez * along + face.nz * out,
+        );
+      const { bank, center, kiosk } = layJunctionPaint([], HOME_NEIGHBORHOOD.roads);
+      const wall = footprintWalls(bankWing.bank.geometry).find((wall) => wall.nx > 0.9)!;
+      const turn = new THREE.Vector2(wall.ax + 1.2 * wall.nx, wall.az + 1.2 * wall.nz);
+      const front = new THREE.Vector2(...portal.facadeFrontCenter);
+      const normal = new THREE.Vector2(...infillPlan.items.find(portal.matches)!.outwardNormal);
+      const camera = new THREE.PerspectiveCamera();
+      const inspecting = isConfidenceVisible();
+      const status = getLifeStatus();
+      const runtime = createLifeRuntime({
+        world: HOME_NEIGHBORHOOD,
+        massingPlan,
+        camera,
+        canvas: document.createElement("canvas"),
+        target: new THREE.Vector3(),
+        reducedMotion: false,
+        invalidate() {},
+      });
+      const { pov } = runtime;
+      const position = () => new THREE.Vector2(camera.position.x, camera.position.z);
+      const dt = 1 / 30;
+      function walkTo(
+        label: string,
+        target: THREE.Vector2,
+        { clearance = 0, strafe = 0 }: { clearance?: number; strafe?: number } = {},
+      ) {
+        const direction = target.clone().sub(position());
+        const collisions = pov.diagnostics().collisions;
+        const yaw = strafe
+          ? Math.atan2(normal.x, normal.y)
+          : Math.atan2(-direction.x, -direction.y);
+        pov.look({ yaw });
+        pov.move({ x: strafe, z: strafe ? 0 : 1 });
+        const frames = Math.ceil((direction.length() + 1) / (3 * dt));
+        let maxStep = 0;
+        for (let frame = 0; frame < frames; frame++) {
+          const before = position();
+          pov.update(dt);
+          const after = position();
+          maxStep = Math.max(maxStep, after.distanceTo(before));
+          if (after.distanceTo(target) < 0.1 || pov.diagnostics().collisions > collisions) break;
+        }
+        pov.move({ x: 0, z: 0 });
+        pov.update(0.1);
+        expect(maxStep, label).toBeLessThanOrEqual(3.2 * dt + 1e-6);
+        expect(pov.diagnostics().collisions > collisions, label).toBe(clearance > 0);
+        expect(Math.abs(position().distanceTo(target) - clearance), label).toBeLessThan(0.1);
+      }
+      try {
+        setConfidenceVisible(false);
+        runtime.setMode("walk");
+        const start = island(stop, 0.65);
+        camera.position.set(start.x, camera.position.y, start.y);
+        const radius = 0.35;
+        walkTo("bench", island(stop, SHELTER.bench.front), { clearance: radius });
+        const exit = (stop - SHELTER.post.offset + beds[0]!.end) / 2;
+        walkTo("shelter exit", island(exit, 0.65));
+        walkTo("planter", island(beds[0]!.end, 0.65), { clearance: radius });
+        const outside = width / 2 + 0.5;
+        walkTo("around the planter", island(exit, outside));
+        walkTo("island tip", island(-face.length / 2 - 1, outside));
+        if (index === 1) walkTo("east refuge", center.end.clone().lerp(kiosk.start, 0.5));
+        walkTo("west refuge", bank.end.clone().lerp(center.start, 0.5));
+        walkTo("bank crossing", bank.start);
+        walkTo("bank corner", turn);
+        walkTo("under the canopy", front.clone().addScaledVector(normal, 1.3));
+        const doorContact = { clearance: portal.trimDepth + radius };
+        walkTo("glass doors", front, doorContact);
+        const atDoor = position();
+        expect(atDoor.clone().sub(front).dot(normal)).toBeCloseTo(0.58, 3);
+        const segments = pov.diagnostics().bvhSegments;
+        setConfidenceVisible(true);
+        runtime.configure();
+        expect(pov.diagnostics().bvhSegments).toBeLessThan(segments);
+        expect(position().distanceTo(atDoor)).toBe(0);
+        setConfidenceVisible(false);
+        runtime.configure();
+        expect(pov.diagnostics().bvhSegments).toBe(segments);
+        expect(position().distanceTo(atDoor)).toBe(0);
+        walkTo("restored doors", front, doorContact);
+
+        const along = new THREE.Vector2(-normal.y, normal.x).multiplyScalar(portal.width);
+        walkTo("south neighbour", atDoor.clone().add(along), { strafe: -1 });
+        walkTo("north neighbour", atDoor.clone().sub(along), { strafe: 1 });
+        walkTo("return past the bank", turn);
+        walkTo("return to crossing", bank.start);
+      } finally {
+        runtime.dispose();
+        setConfidenceVisible(inspecting);
+        updateLifeStatus(status);
+      }
+    },
+    20000,
+  );
 
   it("completes a 4x ride alongside traffic, including a pause and a mid-ride layer change", () => {
     const { massingPlan } = canonicalPlans();
@@ -541,6 +651,19 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       expect(Math.abs(lane.offset) - LIFE_DIMENSIONS.pedestrian.halfWidth).toBeGreaterThan(
         signalHalfWidth,
       );
+      for (const kind of ["cat", "dog", "chicken"] as const) {
+        const animals = routing.forKind(kind);
+        const opposing = animals.lanes.find(
+          (other) => other.edgeId === lane.edgeId && other.dir !== lane.dir,
+        )!;
+        expect(animals.suitableDir[opposing.dId], kind).toBe(1);
+        // Offsets are measured to the right of each lane's own direction.
+        expect(Math.abs(lane.offset + opposing.offset), kind).toBeGreaterThan(
+          LIFE_DIMENSIONS.pedestrian.halfWidth + LIFE_DIMENSIONS[kind].halfWidth,
+        );
+        expect(opposing.trimStart, kind).toBeCloseTo(lane.trimEnd);
+        expect(opposing.trimEnd, kind).toBeCloseTo(lane.trimStart);
+      }
     }
     const paths = world.roads.filter((road) => road.roadClass === "alley");
     expect(paths).toHaveLength(18);
@@ -812,6 +935,17 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       const sourceRow = pickRoof(rowId);
       expect(sourceRow?.featureId).toBe(rowId);
       expect(sourceRow?.estimatedOrigin).toBeUndefined();
+      const sourceSlab = bundle.layers.buildings.getObjectByName("confidence-footprints");
+      expect(sourceSlab).toBeInstanceOf(THREE.Mesh);
+      const slabRay = new THREE.Raycaster();
+      slabRay.setFromCamera(new THREE.Vector2(), camera);
+      const slabHits: THREE.Intersection[] = [];
+      THREE.Mesh.prototype.raycast.call(sourceSlab, slabRay, slabHits);
+      expect(slabHits[0]?.point.y).toBeCloseTo(0.05);
+      bundle.setSelectedFeature(rowId);
+      const selectedRow = bundle.layers.buildings.getObjectByName("building:" + rowId)!;
+      expect(selectedRow.getObjectByProperty("isMesh", true)?.layers.isEnabled(0)).toBe(true);
+      bundle.setSelectedFeature(null);
       expect(pickRoof(bank.localId)).toMatchObject({
         featureId: bank.localId,
         confidence: "known",
@@ -821,6 +955,21 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       expect(pickAt(...rear)).toMatchObject(annex);
       expect(pickRoof(rowId)).toMatchObject(shops);
       expect(pickRoof("building-focal-home")?.parentFeatureId).toBe("building-focal-home");
+      const plan = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!;
+      const home = planFocalHome(HOME_NEIGHBORHOOD, plan)!;
+      const { midX, midZ, nx, nz } = home.front!;
+      const outside = { x: midX + nx, z: midZ + nz };
+      const inside = { x: midX - nx, z: midZ - nz };
+      expect(pickAt(inside.x, inside.z)?.parentFeatureId).toBe(home.shell.localId);
+      expect(pickAt(outside.x, outside.z)?.parentFeatureId).not.toBe(home.shell.localId);
+      const safe = createWorldSafePose(HOME_NEIGHBORHOOD, massingPlan);
+      expect(safe(outside.x, outside.z, 0, "pedestrian")).toBe(true);
+      expect(safe(inside.x, inside.z, 0, "pedestrian")).toBe(false);
+      const bvh = buildCollisionBvh(plan.streetWorld);
+      const walk = resolveMovement(bvh, outside, { x: -2 * nx, z: -2 * nz });
+      expect(walk.collisions).toBeGreaterThan(0);
+      const clearance = (walk.position.x - midX) * nx + (walk.position.z - midZ) * nz;
+      expect(clearance).toBeCloseTo(0.35, 2);
     } finally {
       bundle.dispose();
       dispose();
@@ -844,8 +993,8 @@ describe("Saigon neighborhood visuals and presentation controls", () => {
       )!;
       const rear = house.parts![1]!;
       const [footprint] = polygonsOf(rear.geometry);
-      const glazedHouse = HOME_NEIGHBORHOOD.buildings.find(
-        (b) => b.localId === "building-focal-north-d017af94",
+      const glazedHouse = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!.streetBuildings.get(
+        "building-focal-north-d017af94",
       )!;
       const [glazedFootprint] = polygonsOf(glazedHouse.geometry);
       const terrace = footprintWalls(glazedHouse.geometry).find((wall) => wall.nx < -0.9)!;

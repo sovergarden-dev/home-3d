@@ -1,6 +1,408 @@
 # Nhật ký Codex — Phố Nhà Mình
 
-## Hiện trạng (20/12/2026 — PR #68 hợp nhất tại `97abd459ae9241470cb4a75276136d5d2543284d`)
+## Hiện trạng (22/12/2026) — Hình học nhà số 58
+
+Phiên bản 0.11.0 dùng cùng hình học đã căn cho thân nhà, vùng chọn, camera đi bộ và người mô phỏng. Bài kiểm tra chọn công trình sau khi đổi lớp đối chiếu hai phía của mặt tiền và khoảng dừng của camera. [Cách đồng bộ](DECISIONS.md#hình-học-nhà-số-58-trong-chế-độ-đi-bộ-22122026)
+
+Trên Windows, `bun run check` đạt 865 bài có đo độ phủ, 2 bài hiệu năng và 281 bài xử lý dữ liệu. Hai bài quyền tệp POSIX được bỏ qua. Vỏ ứng dụng sau nén gzip 139.270 byte. Kiểm tra Chromium trước khi chỉnh hướng qua đường đạt 10/10. Sau khi chỉnh, cả hai lối phía nam có người đi trọn hai chiều trong bài hồi quy. Bản dựng đạt 5/5 bài PWA và kiểm tra Worker cục bộ với dữ liệu giả lập. Kết quả này chưa xác nhận thời gian chờ tối đa trong lượt chạy dài.
+
+Ở [lượt CI đầu của PR #70](https://github.com/sovergarden-dev/home-3d/actions/runs/51071240912), WebKit hết thời gian tải các gói Ubuntu. Chromium đạt sau khi chạy lại trên cùng mã. Hai lần sau, bản mới hoàn thành 20 lần chuyển góc nhưng bản tham chiếu không khởi động đúng. Bản tham chiếu `ba0c67a` cần `sonner` và `@tanstack/react-query` đã gỡ ở bản mới. Cài riêng theo tệp khóa của bản tham chiếu trong thư mục tạm, kiểm tra cục bộ đạt 20.114 ms. [Cách chạy](../scripts/h6-ci-baseline.mjs)
+
+## Nhà số 58 và quyền ưu tiên tại giao lộ (22/12/2026)
+
+Đã tách phần dựng nhà số 58, các điểm đi bộ trước cửa, logic cấp lượt và phép xét giao nhau giữa các hướng rẽ. Nhãn hiện hành là “Mô hình minh họa” và “Illustrative model”. Mô hình nhà mới chờ bản vẽ hoặc dữ liệu khảo sát. Đã rà soát mã và phần thay đổi. Hiển thị và chuyển động sau khi tách ở trạng thái `NOT_VERIFIED`. [Quyết định kỹ thuật](DECISIONS.md#nhà-số-58-và-quyền-ưu-tiên-tại-giao-lộ-22122026)
+
+## Đoạn đi bộ ngắn và lượt rẽ (22/12/2026)
+
+Đã sửa cách xét lối ra trên đoạn đi bộ ngắn và cách cấp lượt ở đầu hàng. Bản cục bộ trên nền `c88b0b7` đã được rà soát tĩnh. Hiệu quả trong mô phỏng ở trạng thái `NOT_VERIFIED`. [Quy tắc vào giao lộ](DECISIONS.md#đoạn-đi-bộ-ngắn-và-lượt-rẽ-22122026)
+
+Ở mật độ mặc định, dữ liệu trước lần sửa này ghi nhận một người chờ 218 giây ở hạt 793. Người phía sau dừng trên đường rẽ vào cùng đoạn chỉ dài 0,5 m giữa hai chỗ rẽ. Ở hạt 90422, phần chờ vượt 30 giây của người đi bộ giảm từ 1.771 xuống 1.671 giây trong khi tổng của mọi tác nhân tăng từ 4.816 lên 6.279 giây. [Số đo trước khi sửa](#hai-nút-rẽ-liền-nhau-và-nhà-chờ)
+
+## Lối qua đường và góc Toàn khu (22/12/2026)
+
+Bản cục bộ trên nền `c88b0b7` đạt một phần (`PARTIAL`). Đã gỡ ca chờ 399 giây và hàng xe ở hạt 793 mật độ 3,5. Còn trường hợp đứng lâu nhất 218 giây. Chỉ đo trên máy tính. Mốc 30 FPS trên Android ở trạng thái `NOT_VERIFIED`, thực địa `REAL_WORLD_NOT_VERIFIED`. [Quyết định kỹ thuật](DECISIONS.md#lối-qua-đường-và-góc-toàn-khu-22122026)
+
+### Hai nút rẽ liền nhau và nhà chờ
+
+Mỗi dòng cộng ba lượt 600 giây với hạt 90421, 90422 và 793, mức 200 tác nhân, cùng [quy ước đo](#lối-rẽ-và-hàng-chờ). Thời gian chờ cộng phần vượt 30 giây của từng đợt dừng.
+
+| Người trên 100 m | Người đi bộ đứng quá 120 giây | Tất cả tác nhân đứng quá 120 giây | Chờ lâu nhất (giây) | Tổng chờ (giây) | Lượt chuyển đoạn |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3 | 6 → 3 | 12 → 4 | 399 → 218 | 13.921 → 14.652 | 14.218 → 14.166 |
+| 3,5 | 9 → 2 | 21 → 6 | 326 → 203 | 13.610 → 10.257 | 14.181 → 14.412 |
+
+Ở mật độ 3, hạt 90421 giảm từ 7 xuống 2 tác nhân đứng lâu. Tác nhân từng kẹt 399 giây dừng lâu nhất 11 giây trong 450 giây đầu. Ở hạt 90422, số ca đứng quá 120 giây về 0 nhưng thời gian chờ cộng dồn tăng từ 4.816 lên 6.279 giây. Ở mật độ 3,5, hạt 793 giảm từ 13 ca về 0, lượt đến đích của người đi từ nhà chờ phía tây tăng từ 14 lên 21.
+
+Kiểm tra 317.067 cặp ở gần nhau theo từng bước mô phỏng, loại người bán hàng và các cặp khác cao độ, ghi nhận 0 lần chồng hộp. Thử riêng bốn người ghé cửa ở cả hai mật độ, lần lượt 60, 200 và 800 tác nhân, 90 giây nắng rồi 90 giây mưa. Trong 129.600 mẫu có 0 lần chồng hộp. Cả ba mức có 6, 5, 15, 15 lượt đến đích ở mật độ 3 và 5, 4, 15, 15 ở mật độ 3,5.
+
+### Chi tiết khi thu nhỏ sa bàn
+
+Windows, Chrome 159.0.8154.110, GTX 1660 Ti qua ANGLE D3D11, cửa sổ 423 × 804 px CSS, DPR thiết bị 1,7, mức thấp, khử răng cưa bốn mẫu. So hai bản dựng cục bộ, một mẫu 4,2 giây mỗi góc. Góc Toàn khu giữ 931 công trình nguồn và gửi đủ 60 tác nhân ở khung cuối.
+
+| Toàn khu | Tam giác ở khung cuối | Lượt vẽ | Nhịp gửi WebGL (FPS) | Khoảng khung p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Nắng | 265.236 → 232.248 | 66 → 66 | 142,85 → 144,05 | 7,7 → 7,7 |
+| Mưa | 265.520 → 232.532 | 69 → 69 | 143,79 → 143,81 | 7,5 → 7,6 |
+
+Sau khi về nhà trong mưa, cả hai bản có 248.262 tam giác. Đã đối chiếu ảnh Toàn khu và thử Mặt bằng, Đi bộ, đổi mức đồ họa, tắt bật giao thông, đổi góc khi đồng hồ dừng và trở về Diorama. TypeScript, ESLint trên bốn tệp, 218 bài Vitest liên quan và bản dựng đều đạt. Vỏ ứng dụng sau nén gzip 139.269 byte.
+
+## Nhường đường và tầm nhìn (22/12/2026)
+
+Bản cục bộ trên nền `c88b0b7` đạt một phần (`PARTIAL`). Đã gỡ trường hợp đối đầu kéo dài 489 giây. Còn hàng chờ ở cả hai mật độ. Lượt này đo trên máy tính, mục tiêu 30 FPS Android của bản mới ở trạng thái `NOT_VERIFIED`. Trạng thái thực địa `REAL_WORLD_NOT_VERIFIED`. [Quyết định kỹ thuật](DECISIONS.md#nhường-đường-và-tầm-nhìn-22122026)
+
+### Tránh nhau tại đầu đoạn đường
+
+Đối chiếu ba hạt 90421, 90422 và 793 ở mỗi mật độ theo [cách đo 600 giây](#lối-rẽ-và-hàng-chờ). Mỗi dòng cộng ba lần chạy. Cột đứng lâu đếm tác nhân có lúc ở trong bán kính 10 cm quá 120 giây, mỗi tác nhân tối đa một lần mỗi lượt.
+
+| Người trên 100 m | Người đi bộ đứng lâu | Tất cả tác nhân đứng lâu | Chờ sau 30 giây, tổng giây | Lượt chuyển đoạn |
+| --- | ---: | ---: | ---: | ---: |
+| 3 | 18 → 6 | 22 → 12 | 18.608 → 13.921 | 13.618 → 14.218 |
+| 3,5 | 12 → 9 | 17 → 21 | 13.460 → 13.610 | 13.998 → 14.181 |
+
+Ở mật độ mặc định, cặp người đi bộ và chó tại hạt 90421 dừng lâu nhất khoảng 12,6 giây mỗi bên trong 170 giây đầu. Trên cả lượt 600 giây, thời gian đứng lâu nhất của mọi tác nhân còn 399 giây. Ở mật độ 3,5, hạt 793 tăng từ 4 lên 13 tác nhân đứng lâu, số lượt tới cửa từ nhà chờ phía tây giảm từ 22 xuống 14. Cả sáu lượt có 163.521 mẫu bước tránh, 0 lần chồng hộp. Phép thử riêng bốn người ghé cửa trong 180 giây nắng rồi mưa ở 60, 200 và 800 vị trí có 0 lần chồng hộp trong 129.600 mẫu.
+
+### Đồ họa theo tầm nhìn
+
+Chrome trên Windows, GTX 1660 Ti, khung 423 × 804 px CSS, tỷ lệ điểm ảnh thiết bị 1,7, mức thấp, khử răng cưa bốn mẫu. Mỗi bản có một cửa sổ đo khoảng 4,2 giây mỗi góc. Đếm lúc gửi lệnh WebGL và lấy số tam giác ở cuối cửa sổ. Vị trí tác nhân thay đổi theo thời gian.
+
+| Cảnh mưa | Tam giác trước → sau | Lượt vẽ trước → sau | Nhịp gửi khung trước → sau, FPS |
+| --- | ---: | ---: | ---: |
+| Tại nhà | 264.486 → 244.260 | 69 → 63 | 135,90 → 143,28 |
+| Toàn khu | 265.148 → 265.520 | 69 → 69 | 138,78 → 143,75 |
+| Đi bộ | 297.904 → 274.436 | 60 → 50 | 142,34 → 143,77 |
+
+Kiểm tra cùng góc Về nhà mình khi đồng hồ tạm dừng cho 17 tác nhân trong tầm nhìn, 60 khi xem Toàn khu và 17 khi trở về. Chuyển mức cao, thấp, trung bình rồi cao cho 800, 60, 200 và 800 tác nhân mô phỏng. Cả bốn lần đều có một canvas và 70 đối tượng hình học trong bộ đếm của Three.js. TypeScript, ESLint trên 7 tệp, bản dựng, kiểm tra dung lượng và 275 bài Vitest liên quan đều đạt. Đã thử mở ngoại tuyến, lỗi bộ đệm và trình duyệt chặn worker.
+
+## Quyền rẽ và lần mở đầu trên điện thoại (22/12/2026)
+
+Bản cục bộ trên nền `c88b0b7` đạt một phần (`PARTIAL`). Còn người chờ quá hai phút và nhịp gửi khung trên Android dưới 30 FPS. Trạng thái thực địa `REAL_WORLD_NOT_VERIFIED`. [Quyết định kỹ thuật](DECISIONS.md#quyền-rẽ-và-chi-tiết-mặt-tiền-22122026)
+
+### Kiểm tra đoạn giữa lối rẽ
+
+Dùng lại [cách đo 600 giây](#lối-rẽ-và-hàng-chờ) với các hạt 90421, 90422 và 793. Mỗi cột cộng ba lượt theo mật độ. Tính cả động vật trong cột chuyển đoạn đi bộ.
+
+| Người trên 100 m | Người đi bộ đứng lâu | Tất cả tác nhân đứng lâu | Chậm dọc tuyến | Chuyển đoạn đi bộ | Tổng lượt chuyển đoạn |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3 | 36 → 18 | 63 → 22 | 66 → 27 | 3.883 → 4.041 | 13.803 → 13.618 |
+| 3,5 | 13 → 12 | 20 → 17 | 23 → 21 | 4.259 → 4.355 | 13.621 → 13.998 |
+
+Ở mật độ mặc định, số người đứng lâu theo từng hạt lần lượt là 28 → 7, 3 → 3 và 5 → 8. Hạt 90421 còn một trường hợp đứng 489 giây, lượt tới cửa từ nhà chờ phía tây tăng từ 12 lên 18. Tổng thời gian chờ sau 30 giây giảm từ 24.425 xuống 18.608 giây. Ở mật độ 3,5, thời gian đứng lâu nhất giảm từ 464 xuống 340 giây. Trên cả hai mật độ, 169.889 mẫu nhường lối có 0 lần chồng hộp. Thử bốn người ghé cửa qua nắng và mưa ở 60, 200 và 800 vị trí cho cùng số lượt đến đích như trước, 0 lần chồng hộp trong 129.600 mẫu.
+
+### Mở khu phố qua USB và giả lập 4G
+
+Android 14, Chrome 159, Mali-G57, 423 × 804 px CSS, mức thấp, 60 vị trí. Mỗi bản dùng một địa chỉ cục bộ mới qua USB có gzip, sau đó tải lại ba lần. Nhiệt độ pin đầu và cuối phiên là 32,3 và 34,4 °C.
+
+| Phép đo | Trước | Sau |
+| --- | ---: | ---: |
+| Lần đầu sẵn sàng | 6,70 giây | 4,95 giây |
+| Dựng lưới lần đầu | 2.798 ms | 1.336 ms |
+| Trung vị tải lại | 3,83 giây | 3,57 giây |
+| Gửi khung khi mưa tại nhà trong 4 giây | 25,47 FPS | 26,39 FPS |
+| Gửi khung khi mưa ở Toàn khu trong 5,8 giây | 26,27 FPS | 26,99 FPS |
+
+Mỗi bản có một mẫu mở đầu. Nhịp đo tại lúc gửi lệnh WebGL. Trong hai lần bật mưa mỗi góc, khoảng cách lớn nhất giữa các khung ở 1,6 giây đầu giảm từ 73 xuống 68,7 ms tại nhà và từ 107,2 xuống 82,6 ms ở Toàn khu. Tắt khử răng cưa trong thử nghiệm riêng đạt 28,74 và 28,79 FPS khi mưa. Bản dùng thực tế giữ khử răng cưa bốn mẫu trên máy này.
+
+Lưới chi tiết mặt tiền dùng 56.136 tam giác khi thu nhỏ, 91.260 khi nhìn gần hoặc xuất ảnh lớn trong phép thử và 16.582 mặt hướng lên khi nhìn thẳng từ trên. Kiểm tra trên điện thoại gồm trời nắng, mưa, mép sa bàn trong mây, Mặt bằng, Đi bộ và trở về Diorama.
+
+Trên Windows, Chrome 159 với GTX 1660 Ti giới hạn tải xuống 1,6 Mbps và độ trễ 150 ms ở trang và service worker. Cả sáu lần mở mới dựng cục bộ trong 6,36–7,09 giây, sáu lần tải lại dùng dữ liệu chuẩn bị sẵn trong 1,20–1,37 giây. Thử ngoại tuyến, bộ đệm hỏng và worker bị chặn đều hiện một cảnh, 931 công trình nguồn, 916 khối ước lượng, đủ sáu biến thể và một canvas.
+
+## Mật độ người đi bộ và tải lại (22/12/2026)
+
+Bản cục bộ trên nền `c88b0b7`. Mật độ người đi bộ trong [cấu hình khu phố](../src/engine/life/homeTraffic.ts) là 3 người trên 100 m. Phép đo 600 giây của các lượt trước dùng 3,5 người trên 100 m. Các kết quả dưới đây dùng cùng bộ ba hạt giống cho mỗi mật độ. Trạng thái thực địa `REAL_WORLD_NOT_VERIFIED`. [Quyết định kỹ thuật](DECISIONS.md#lối-rẽ-và-dữ-liệu-mái-nhà-22122026)
+
+### Lối rẽ và hàng chờ
+
+Mỗi lượt có 200 vị trí, trời nắng, 30 bước mỗi giây. Đồng hồ bắt đầu 15 giờ 30 và tiến một phút sau mỗi giây. Đếm mỗi tác nhân một lần trong mỗi lượt nếu có lúc ở trong bán kính 10 cm quá 120 giây. Loại người bán hàng, thời gian vắng mặt và giai đoạn rời cảnh. Cột chậm dọc tuyến dùng ngưỡng 0,5 m trên cùng đoạn, loại thêm nhóm ghé cửa.
+
+| Mật độ | Hạt giống | Người đi bộ đứng lâu | Tổng tác nhân đứng lâu | Chậm dọc tuyến | Lượt chuyển đoạn |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3 | 90421 | 27 → 28 | 58 → 55 | 57 → 57 | 4.282 → 4.340 |
+| 3 | 90422 | 8 → 3 | 26 → 3 | 26 → 4 | 4.504 → 4.582 |
+| 3 | 793 | 23 → 5 | 82 → 5 | 85 → 5 | 3.825 → 4.881 |
+| 3,5 | 90421 | 0 → 2 | 0 → 3 | 1 → 5 | 4.538 → 4.676 |
+| 3,5 | 90422 | 8 → 7 | 9 → 10 | 15 → 11 | 4.415 → 4.344 |
+| 3,5 | 793 | 12 → 4 | 14 → 7 | 18 → 7 | 4.599 → 4.601 |
+
+Ở mật độ 3, tổng số người đứng lâu giảm từ 58 xuống 36 và số lượt chuyển đoạn của người đi bộ và động vật tăng từ 3.609 lên 3.883. Ở mật độ 3,5, số người đứng lâu giảm từ 20 xuống 13 và số lượt tăng từ 3.923 lên 4.259. Kiểm tra 147.414 mẫu nhường lối trên vỉa hè ở bản mới ghi nhận 0 lần chồng hộp. Quãng dịch chuyển lớn nhất của tác nhân liên tục hoạt động là 23,5 cm mỗi bước. Tại mật độ mặc định, hạt 793, người ở nhà chờ phía tây tới đích 21 lần sau khi sửa, trước đó 0 lần. Cả hai mật độ còn trường hợp đứng lâu, đặc biệt hạt 90421 mặc định tới 489 giây. Ở mật độ 3,5, chờ lâu nhất tăng từ 446 lên 464 giây. Mục này đạt một phần.
+
+Thử riêng bốn người ghé cửa trong 180 giây nắng rồi mưa ở từng mức 60, 200 và 800 vị trí. Mật độ 3 ghi nhận 6, 5, 15, 15 lượt ở hai mức đầu và 3, 5, 15, 15 lượt ở mức 800. Tại mức 800, thời gian đứng lâu nhất là 77,7 giây, bằng lượt đối chứng trên mã cũ. Mật độ 3,5 ghi nhận 5, 4, 15, 15 lượt ở cả ba mức. Tổng 129.600 mẫu của bốn người, 0 lần chồng hộp và bước dài nhất khoảng 4,6 cm.
+
+### Thời gian trên Android và nhịp mưa
+
+Android 14, Chrome qua USB, bản production cục bộ có gzip. Màn hình dọc 423 × 804 px CSS, tỷ lệ điểm ảnh 1,7, mức thấp với 60 vị trí. Mỗi bản dùng một cổng mới và ba lần tải lại sau khi service worker kiểm soát trang. Các thay đổi cuối về quay lại lối cũ được kiểm tra bằng mô phỏng trên máy tính sau phiên đo điện thoại.
+
+| Mẫu | Bản đầu | Bản có dữ liệu mái và điều tiết khung |
+| --- | ---: | ---: |
+| Lần đầu sẵn sàng | 6,60 giây | 6,93 giây |
+| Ba lần tải lại | 5,27 / 3,79 / 4,06 giây | 4,01 / 3,50 / 3,49 giây |
+| Trung vị dựng lưới khi tải lại | 1.467 ms | 963 ms |
+
+Dữ liệu mái và trang trí tăng dung lượng worker từ 909.036 lên 1.552.640 byte. Cả ba lần mở lại đều dùng kết quả chuẩn bị sẵn. Bốn lưới mái và chi tiết có 28.706 tam giác. Đối chiếu các mảng tọa độ đỉnh, pháp tuyến, vật liệu UV và màu của lưới tĩnh ghi nhận trùng khớp giữa hai cách dựng.
+
+Khi tải máy thay đổi, nhịp gửi khung giảm từ khoảng 30 xuống khoảng 25 FPS, kể cả khi ép trình duyệt dựng trực tiếp. Giữa hai lượt đo theo cách cũ, thử dùng thời điểm gửi thật cho GPU cho thấy số khoảng dài hơn 50 ms giảm từ 13 và 17 xuống 5 và 3 trong các cửa sổ 4,2 giây. Trong phép đo hai lần bật mưa ở mỗi góc, khoảng dài nhất từ lúc chạm tới hết 1,6 giây đầu giảm từ 107,5 xuống 99,6 ms ở góc nhà, từ 72,8 xuống 64,9 ms ở Toàn khu. Khi đổi lại nắng, giá trị lớn nhất tăng từ 84,6 lên 98,1 ms. Lượt mưa kéo dài trên bản sau ghi nhận 25,50 FPS gần nhà và 26,16 FPS ở Toàn khu. Đầu phiên, trước thay đổi, ghi nhận 30,04 và 29,84 FPS khi mưa. Mục tiêu 30 FPS còn thiếu. Nhiệt độ pin từ 31,1 tới 33,5 °C. Hai lượt đầu và cuối khác nhau về tải hệ thống.
+
+### Kiểm chứng tích hợp trên bản khu phố
+
+TypeScript, ESLint, 863 bài Vitest, hai bài hiệu năng CPU, bản dựng và giới hạn 250.000 byte cho giao diện ban đầu đều đạt. Giao diện sau nén gzip chiếm 139.089 byte. Playwright đạt 115 bài, bỏ qua hai bài kiểm tra thu hồi bộ nhớ trên Firefox và WebKit vì cần Chrome DevTools Protocol. Cả năm bài PWA đạt. Thử mở ngoại tuyến bình thường, khi dữ liệu mái hỏng và khi trình duyệt chặn worker đều có một cảnh, 931 công trình nguồn, 916 khối ước lượng, sáu biến thể và một canvas. Khi quay lại trang trong cùng phiên, ứng dụng dùng lại dữ liệu đã giải nén.
+
+`bun run check` dừng ở phần kiểm tra dữ liệu vì một bài vượt 5 giây. Chạy lại riêng nhóm này có ba bài khác vượt cùng ngưỡng. Lượt thứ ba giữ thời hạn ban đầu, đạt 281 bài trên Windows và bỏ qua hai bài quyền tệp POSIX. Hai bài này chạy riêng trên Ubuntu, đạt 28 phép xác nhận. Bản dựng, kiểm tra dung lượng, PWA, đo tải và Playwright đều chạy riêng trên cùng mã.
+
+Chrome trên GTX 1660 Ti, bản production cục bộ, 4G giả lập với 150 ms trễ, 1,6 Mbps tải xuống và 0,75 Mbps tải lên, 3 phiên ở mỗi cỡ 1.440 × 900 và 390 × 844. Cả sáu lượt mở đầu đạt 6,45–7,35 giây và sáu lượt tải lại đạt 1,20–1,80 giây. Mọi lượt tải lại đều dùng gói chuẩn bị sẵn. [Cách đo](M3_DESKTOP_RUNBOOK.md)
+
+## Nhà, người đi bộ và mưa (21/12/2026)
+
+Bản cục bộ trên nền `c88b0b7`. Đã thử trên Android 14 qua USB. Trạng thái thực địa `REAL_WORLD_NOT_VERIFIED`. [Quyết định kỹ thuật](DECISIONS.md#dựng-theo-chiều-cao-và-nhường-chỗ-trên-hè-21122026)
+
+### Thân nhà trên Android
+
+Gói khu phố có 916 khối nhà ước lượng, bốn nhóm chiều cao và bảy lỗ trong các mặt bằng. Kiểm tra 16.172 tam giác thân nhà bằng cách đối chiếu vị trí, pháp tuyến, tọa độ vật liệu và màu đỉnh, cho phép thay đổi thứ tự tam giác. Kết quả trùng nhau, đủ 916 định danh trong lớp chọn, một lệnh vẽ cho thân nhà gộp. Bật lớp độ tin cậy ẩn được phần minh họa và tắt lớp này khôi phục được phần đó.
+
+Trên cùng máy Android 14, Chrome 159, 423 × 804 px CSS, tỷ lệ điểm ảnh 1,7, mức thấp và 60 vị trí, dùng bản production cục bộ qua USB có gzip. Mỗi bản mở ở cổng mới rồi tải lại ba lần sau khi bộ nhớ đệm kiểm soát trang. Thời gian dựng lưới bao gồm cả cảnh quan và đường.
+
+| Phép đo | Trước | Sau |
+| --- | ---: | ---: |
+| Dựng lưới lần đầu | 2.908 ms | 2.778 ms |
+| Dựng lưới khi mở lại | 1.573, 1.404, 1.583 ms | 1.480, 1.321, 1.357 ms |
+| Cảnh sẵn sàng lần đầu | 6,75 giây | 6,46 giây |
+| Cảnh sẵn sàng khi mở lại | 5,12, 3,86, 4,04 giây | 4,34, 3,84, 3,87 giây |
+
+### Nhường chỗ rồi quay lại
+
+Cùng điều kiện với [phép thử 600 giây ở lối ra](#khi-đuôi-xe-còn-trong-nút-giao). Chỉ số đứng lâu đếm từng tác nhân ở trong bán kính 10 cm trên 120 giây. Độ trễ dọc tuyến dùng ngưỡng 0,5 m trên cùng đoạn, loại các lượt ghé cửa.
+
+| Hạt giống | Người đi bộ đứng lâu | Tổng tác nhân đứng lâu | Chậm dọc tuyến | Lượt chuyển đoạn |
+| --- | ---: | ---: | ---: | ---: |
+| 90421 | 5 → 0 | 5 → 0 | 8 → 1 | 4.504 → 4.538 |
+| 90422 | 21 → 8 | 24 → 9 | 27 → 15 | 4.394 → 4.415 |
+| 793 | 16 → 12 | 19 → 14 | 21 → 18 | 4.323 → 4.599 |
+
+Tổng thời gian chờ tính từ sau 30 giây đầu mỗi lần dừng giảm từ 25.311 xuống 17.198 giây. Riêng 90421 tăng từ 4.385 lên 4.461 giây. Lượt chuyển đoạn của người đi bộ và động vật giảm từ 3.958 xuống 3.923, của xe tăng từ 9.263 lên 9.629. Không ghi nhận lần chồng hộp trong 103.148 mẫu nhường lối hoặc bước liên tục dài hơn 35 cm. Hạt 90422 có thêm một lượt ghé cửa, hai hạt còn lại giữ số lượt. Chờ lâu nhất giảm từ 473 xuống 446 giây. Kết quả `PARTIAL`.
+
+### Đổi thời tiết trên điện thoại
+
+Đo các khoảng giữa hai lần gửi khung WebGL từ lúc nhấc tay. Trong 1,6 giây sau khi chạm Mưa, khoảng dài nhất ở góc nhà giảm từ 108,9 xuống 79,5 ms, ở Toàn khu giảm từ 93 xuống 51,6 ms. Bản thử chưa chuẩn bị hiệu ứng có một khoảng 527,4 ms. Bản đo trên Android còn một khoảng 165,1 ms khi nắng trong ba giây đầu của lượt đo và 88,7 ms khi thử bật mưa lại.
+
+Khi mưa đã ổn định, đo thêm 375 khung ở góc nhà trong 12,5 giây và 465 khung Toàn khu trong 15,5 giây. Cả hai đạt khoảng 30 FPS, có một khoảng 52,2 ms ở Toàn khu. Nhiệt độ pin từ 27,7 lên 32,7 °C trong phiên có cắm cáp. Đã thử ẩn rồi hiện giao diện, chuyển Mặt bằng, Đi bộ và trở về sa bàn với một canvas và 60 vị trí. Chậm khung khi chuyển thời tiết còn `PARTIAL`.
+
+### Kiểm chứng bản dựng theo nhóm
+
+Trên Windows, `bun run check` đạt TypeScript, ESLint, 863 bài Vitest, hai bài hiệu năng CPU và giới hạn dung lượng giao diện ban đầu với 139.095 byte gzip. Pipeline đạt 281 bài, bỏ qua hai bài quyền tệp POSIX. Năm bài PWA đạt. Playwright đạt 115 bài trên Chromium, Firefox và WebKit, bỏ qua hai bài thu hồi bộ nhớ cần Chrome DevTools Protocol trên Firefox và WebKit.
+
+Trên máy tính giả lập 4G, sáu lượt mở đầu mất 6,46–7,22 giây và sáu lần tải lại mất 1,40–1,91 giây. Tất cả đều đạt mục tiêu tương ứng 8 và 2 giây. [Cấu hình đo](M3_DESKTOP_RUNBOOK.md)
+
+### Kiểm tra lối qua đường sau khi gộp nhà (22/12/2026)
+
+Đợt kiểm tra trên Android, 4G giả lập và bộ kiểm thử đầy đủ ở trên diễn ra trước thay đổi cuối về xe nhường đường. Ở mức 800 vị trí, người từ nhà chờ đi tới rạp bị xe máy chắn lối khi hàng xe vừa nhích lên. Người này đến đích hai lần trong 180 giây, thời gian đứng lâu nhất 111,7 giây. Khi xe xếp hàng chờ người đã bắt đầu sang đường, số lượt tới đích trở lại năm lần.
+
+Sau thay đổi, mô phỏng 180 giây nắng rồi mưa ở cả ba mức 60, 200 và 800 vị trí ghi nhận bốn người tới cửa lần lượt 5, 4, 15 và 15 lần. Thời gian đứng lâu nhất của bốn người là 21,8 giây. Không ghi nhận lần chồng hộp hoặc bước dài quá 8 cm. Đối chiếu 20.130 mẫu khi nghỉ, sai lệch lớn nhất so với mặt hè là 5 mm. Lặp lại ba kịch bản 600 giây cho cùng số liệu ở [bảng nhường chỗ](#nhường-chỗ-rồi-quay-lại).
+
+TypeScript, ESLint cho tệp đổi, bản dựng, giới hạn dung lượng và 62 bài kiểm thử liên quan đều đạt. Thử ngoại tuyến với worker sẵn có, bị chặn và hết hạn đều mở đủ cảnh. Mười hai bài kiểm tra lại trên Chromium, Firefox và WebKit đạt, gồm đổi thời tiết, xe ôm, GPU còn bận và mở lại cảnh.
+
+## Lối ra giao lộ và nhịp dựng cảnh Android (21/12/2026)
+
+Bản cục bộ trên nền `c88b0b7`. Đã kiểm tra trên Android 14 qua USB. Hàng chờ và nhịp vẽ còn giới hạn ở một số tình huống. Trạng thái thực địa `REAL_WORLD_NOT_VERIFIED`. [Quyết định kỹ thuật](DECISIONS.md#đuôi-xe-và-nhịp-gửi-khung-21122026)
+
+### Khi đuôi xe còn trong nút giao
+
+Trong mô phỏng 793, xe máy vào đường rẽ khi xe buýt đã qua đoạn kế tiếp nhưng đuôi xe còn chắn lối. Hai xe chặn nhau hơn 430 giây. Đo trước và sau khi chờ phần đuôi ra khỏi đường rẽ. Cùng điều kiện 600 giây, 200 vị trí, 30 bước/giây và các phép đếm của [lần thử bước tránh](#hàng-chờ-và-lưu-lượng).
+
+| Hạt giống | Đứng lâu hơn 120 giây | Chậm dọc tuyến | Tổng giây chờ sau 30 giây đầu | Lượt chuyển đoạn |
+| --- | ---: | ---: | ---: | ---: |
+| 90421 | 7 → 5 | 10 → 8 | 4.669 → 4.385 | 4.576 → 4.504 |
+| 90422 | 21 → 24 | 28 → 27 | 11.354 → 10.599 | 4.210 → 4.394 |
+| 793 | 81 → 19 | 81 → 21 | 27.642 → 10.327 | 3.850 → 4.323 |
+
+`PARTIAL`. Tổng lượt chuyển đoạn của xe tăng từ 8.939 lên 9.263, nhóm đi bộ và động vật tăng từ 3.697 lên 3.958. Cả ba lượt có bước lớn nhất 23,5 cm. Trong 153.859 mẫu nhường lối trên hè, số lần chồng hộp va chạm bằng 0. Ở hạt 90422, một người ghé cửa 23 lần so với 24 lần trước và thêm ba tác nhân chờ quá hai phút. Ở hạt 90421, lượt chuyển đoạn giảm 72. Chờ lâu nhất vẫn là 473 giây.
+
+### So sánh hai bản trên Android
+
+Chrome 159, màn hình dọc 423 × 804 px CSS, tỷ lệ điểm ảnh 1,7, mức thấp, 60 vị trí. Cùng thiết bị, có khử răng cưa bốn mẫu. Đếm số khung gửi qua WebGL trong từng khoảng 4,4 giây. Thử tắt khử răng cưa cho kết quả 22,5–22,7 FPS. Cho phép hai khung nối tiếp ngay lập tức gây nhịp xen kẽ 11 và 56 ms. Đặt khoảng cách tối thiểu 20 ms khi khung trước còn bận cho kết quả 26,4–28,2 FPS. Chọn 30 ms để các lượt gửi cách nhau khoảng ba lần làm mới màn hình ở 90 Hz.
+
+| Góc nhìn | Bản trước | Bản mới | Bản mới đo riêng qua bộ đếm ứng dụng trong 6,8 giây |
+| --- | ---: | ---: | ---: |
+| Nhà | 22,48 FPS | 29,54 FPS | 29,41 FPS |
+| Toàn khu, nắng | 22,49 FPS | 30,00 FPS | 30,59 FPS |
+| Toàn khu, mưa | 22,27 FPS | 30,00 FPS | 29,39 FPS |
+
+Đa số khoảng cách giữa khung ở lượt kiểm tra nhịp là 33–34 ms. Mục tiêu 30 FPS còn `PARTIAL`. Có khung chậm 122,1 ms trong số đo lúc mưa. Ứng dụng trở lại sa bàn từ chế độ đi bộ với một canvas. Cảm biến pin tăng từ 29,8 lên 31,8 °C trong phiên cắm cáp.
+
+Qua USB, lượt mở đầu ở cổng mới mất 7,36 giây. Ba lần mở lại mất 4,46, 3,92 và 4,70 giây. Trung vị lần này 4,46 giây, lần trước 4,51 giây. Mỗi lượt đều biên dịch đủ sáu biến thể. Thời gian chuẩn bị tuyến kiểm tra độ tin cậy lúc mở lại giảm từ khoảng 340 xuống 235 ms. Riêng khâu dựng lưới còn mất 1,40–1,61 giây. Tệp worker tăng 34.492 byte, lên 909.036 byte. Hai mạng đường khởi tạo độc lập trùng 10.280 lựa chọn làn, 7.394 đoạn nối và 180.000 mẫu trạng thái người xe qua hai chế độ. [Cách đo và phạm vi](M3_DESKTOP_RUNBOOK.md)
+
+### Kiểm tra tích hợp trên bản mới
+
+Lượt `bun run check` đầu có bốn bài vượt thời hạn khi đo độ bao phủ. Bốn bài đều đạt khi chạy riêng. Lượt đầy đủ tiếp theo trên cùng mã và thời hạn đạt TypeScript, ESLint, 863 bài Vitest và hai bài hiệu năng CPU. Pipeline trên Windows đạt 281 bài, bỏ qua hai bài quyền tệp POSIX đã chạy trên Ubuntu ở lượt trước. Build có phần giao diện ban đầu 139.096 byte gzip. Năm bài PWA đạt. Thử mở ngoại tuyến khi worker hoạt động, bị chặn và quá hạn đều hiện đủ cảnh. Playwright đạt 115 bài trên ba trình duyệt. Hai bài thu hồi bộ nhớ cần Chrome DevTools Protocol được bỏ qua trên Firefox và WebKit.
+
+Trên máy tính giả lập 4G, sáu lần mở đầu mất 6,43–7,33 giây và sáu lần mở lại mất 1,33–1,60 giây. Tất cả đều đạt mục tiêu tương ứng 8 và 2 giây. [Cấu hình đo](M3_DESKTOP_RUNBOOK.md)
+
+## Giao thông, tải lại và Android (21/12/2026)
+
+Bản cục bộ trên nền `c88b0b7` đạt mục tiêu tải lại trên máy tính giả lập 4G. Android thật qua USB còn chậm. Hàng chờ dài giảm trong cả ba kịch bản nhưng có một kịch bản giảm lưu lượng. Khu phố vẫn ở trạng thái `REAL_WORLD_NOT_VERIFIED`. [Quyết định và phạm vi dữ liệu chuẩn bị sẵn](DECISIONS.md#chừa-lối-trên-hè-và-mở-lại-khu-phố-21122026)
+
+### Hàng chờ và lưu lượng
+
+`PARTIAL`. So sánh hai lượt bật và tắt bước tránh, mỗi lượt 600 giây ở 30 bước/giây với 200 vị trí, trời nắng, mật độ 1, đồng hồ phố bắt đầu 15 giờ 30 và tăng một phút mỗi giây. Ba hàng ứng với ba hạt giống. Cột đứng lâu đếm các tác nhân từng ở trong bán kính 10 cm quá 120 giây, loại người bán hàng và thời gian vắng mặt hoặc rời cảnh. Cột chậm dọc tuyến đếm tác nhân ở cùng đoạn trong phạm vi 0,5 m dọc tuyến quá 120 giây, loại thêm hành trình ghé cửa.
+
+| Hạt giống | Đứng lâu | Chậm dọc tuyến | Chờ lâu nhất (giây) | Lượt chuyển đoạn |
+| --- | ---: | ---: | ---: | ---: |
+| 90421 | 14 → 7 | 21 → 10 | 565 → 285 | 4.322 → 4.576 |
+| 90422 | 29 → 21 | 37 → 28 | 517 → 465 | 4.842 → 4.210 |
+| 793 | 90 → 81 | 97 → 81 | 541 → 473 | 3.844 → 3.850 |
+
+Tổng thời gian chờ của các tác nhân sau 30 giây đầu của mỗi lần dừng giảm từ 52.204 xuống 43.665 giây. Có 14.336 bước dịch ngang trong 172.702 mẫu nhường lối, kể cả lúc chờ trở lại. Kiểm tra hộp va chạm tại các mẫu này ghi nhận 0 lần chồng. Bước lớn nhất của tác nhân đang hoạt động là 23,5 cm. Cả ba cặp thử có số lượt ghé cửa bằng nhau. Tổng lượt chuyển đoạn giảm 2,9%. Riêng hạt 90422 giảm 13,1%. Cần kiểm tra khoảng trống sau nút giao để xác định nguyên nhân.
+
+Thử riêng người ghé cửa trong 180 giây nắng rồi mưa ở từng mức 60, 200 và 800 vị trí. Bốn người tới đích lần lượt 5, 4, 15 và 15 lần ở mỗi mức. Sai lệch lớn nhất khi dừng trên mặt hè khoảng 5 mm qua 20.130 mẫu. Không ghi nhận lần chồng hộp hay bước quá 8 cm ở bốn người này. [Kiểm tra lối đi](P9_RUNBOOK.md)
+
+### Thời gian mở lại sau khi chuẩn bị hình học
+
+Kết quả trên Chrome máy tính, ba phiên cho mỗi cỡ 1.440 × 900 và 390 × 844. Sáu lần đầu dựng trực tiếp, cả sáu lần mở lại dùng worker. Tất cả các mẫu đều đạt ngưỡng 8 giây lúc đầu và 2 giây khi mở lại. [Cấu hình đo 4G](M3_DESKTOP_RUNBOOK.md)
+
+| Cảnh sẵn sàng | Trước | Sau |
+| --- | ---: | ---: |
+| Lần đầu | 7,40–8,37 giây | 6,70–7,23 giây |
+| Mở lại | 2,48–4,08 giây | 1,57–1,92 giây |
+
+Giải nén tệp worker của bản dựng và so với kết quả tính lại từ đầu. Trùng 916 khối nhà, 557 mặt tiền, 116 khối bổ sung và 413 đoạn hè. Hai phiên mô phỏng độc lập trùng 10.280 lựa chọn làn của 10 loại tác nhân qua hai chế độ, 3.730 đoạn nối thông thường và 3.664 đoạn nối kiểm tra độ tin cậy. Trong 900 bước chuyển giữa hai chế độ, 180.000 mẫu trạng thái trùng nhau. Khi mất mạng, cả trường hợp worker hoạt động, bị chặn và quá hạn đều hiển thị một cảnh với một canvas và đủ sáu biến thể. [Bộ đo tải](../scripts/load-benchmark.mjs)
+
+### Điện thoại Android qua USB
+
+Android 14, Chrome 159.0.8154.107, 423 × 804 px CSS, tỷ lệ điểm ảnh 1,7. Mức thấp, 60 vị trí. Bản production cục bộ truyền gzip qua USB. Mở ở cổng mới mất 6,78 giây. Ba lượt mở lại sau khi có bộ nhớ đệm mất 5,33, 4,13 và 4,51 giây. Cả ba đều dùng dữ liệu chuẩn bị sẵn. Riêng phần dựng lưới mất 1,40–1,58 giây. Từ lúc mở trang đến khi gửi khung đầu mất 3,58–4,67 giây. Cần đo chi phí khởi tạo và gửi hình lên GPU trên máy này.
+
+Công cụ kiểm thử gửi sự kiện chạm tới Chrome trên điện thoại. Chụm hai ngón đổi chiều cao bản đồ nhìn thấy từ 300 m xuống 95,45 m. Chạm sau khi ẩn giao diện khôi phục các nút ở đúng mức thu phóng. Từ lúc nhấc tay tới khi trang đổi chế độ, lần vào Mặt bằng mất 279 ms, Đi bộ 231 ms và Xe ôm 19 ms. Mỗi chế độ đo một lần. Mỗi lần trở về có một canvas và 60 vị trí.
+
+Ở góc Toàn khu, đếm khung ứng dụng thực sự vẽ trong hai khoảng 5,2 giây. Nắng có 114 khung, mưa có 115 khung, lần lượt 21,9 và 22,1 FPS. Mục tiêu 30 FPS mức thấp còn thiếu. Cảm biến pin ghi 29,7 °C trước và 31,5 °C sau phiên khi cắm cáp. Chưa đo iPhone hoặc mạng di động thực.
+
+### Kiểm tra sau khi tích hợp
+
+Trên Windows, `bun run check` với Bun 1.4.3 và Node 22.23.5 hoàn tất. TypeScript, ESLint, 862 bài Vitest có đo độ bao phủ và hai bài hiệu năng CPU đạt. Pipeline đạt 281 bài, bỏ qua hai bài quyền tệp POSIX trên Windows. Hai bài này đạt trên Ubuntu với 28 phép xác nhận. Phần giao diện ban đầu sau khi nén gzip có dung lượng 139.091 byte, thấp hơn giới hạn 250.000 byte. Bản dựng còn cảnh báo đoạn mã lớn hơn 500 kB và Vite bỏ qua `inlineDynamicImports` khi chia mã.
+
+Bản production cục bộ đạt 5 bài PWA và 136 tổ hợp bố cục. Playwright đạt 115 bài trên Chromium, Firefox và WebKit. Hai bài thu hồi bộ nhớ cần Chrome DevTools Protocol được bỏ qua trên Firefox và WebKit. [Cách kiểm tra](M3_DESKTOP_RUNBOOK.md)
+
+Trên Chrome 159.0.8154.110, GTX 1660 Ti, D3D11, trình điều khiển 32.0.16.1074, mức trung bình có 200 vị trí. Bốn cảnh ngày, đêm, mưa và giông đạt trung vị xấp xỉ 144 FPS. Khung dài nhất 20,2 ms. Tối đa 81 lệnh vẽ và 412.314 tam giác. Cận trên toàn GPU 432.418.816 byte còn gồm tải khác. Bộ nhớ vật lý riêng của ứng dụng ở mức này vẫn `NOT_VERIFIED`.
+
+## Sa bàn tròn và tuyến đi bộ (21/12/2026)
+
+Bản cục bộ trên nền `c88b0b7` có sa bàn bán kính 300 m, nhìn toàn khu giữa mây, lối đi dọc các mặt tiền và chuyến dạo qua rạp Đại Quang. Tệp nguồn khu phố và dữ liệu tham chiếu vẫn theo phiên bản đã được phép. Mô hình nhà tâm điểm đang chờ bản thiết kế từ kiến trúc sư và [đối chiếu thực địa](T5_SURVEY.md). Trạng thái `REAL_WORLD_NOT_VERIFIED`. [Quyết định hình học và giao thông](DECISIONS.md#lối-đi-xuyên-suốt-và-mép-sa-bàn-21122026)
+
+### Kiểm tra mặt đường và biên hiển thị
+
+Trước khi căn toàn khu, phép giao đa giác trên 916 khối ước lượng phát hiện 102 khối chồng vào phần xe chạy, 241 khối nếu tính cả dải vỉa hè thiết kế. Đây là số khối phân biệt trong từng phép thử. Điểm giao được kiểm tiếp trên dãy nhà tâm, cửa hàng lấp nền, lối vào rạp, phần chân ngân hàng và các góc ngã tư. Sau điều chỉnh, bộ kiểm tra mặt bằng trên đường mặt đất ghi nhận 0 trường hợp giao quá 0,0001 m² trên mỗi cặp. Mỗi khối được thu vào trong hình nguồn. Các mái đua trên cao, vật dụng, trụ tín hiệu và nhà chờ trên dải phân cách có chức năng riêng. [Kiểm tra hình học](../src/engine/world/frontageAlignment.test.ts)
+
+Trên WebGL2, đối chiếu ảnh đầy đủ và ảnh chỉ còn môi trường từ cùng camera. Bốn góc ngày, một góc bão ban đêm, một mặt bằng máy tính và hai chế độ điện thoại đều ghi nhận 0 điểm ảnh khác biệt ở ngoài đường bao chiếu của khối trụ kiểm tra. Phép đo dùng dải cao từ −31 m đến 35 m, sai số mép hai pixel và ngưỡng tổng chênh lệch ba kênh màu lớn hơn 3. Màn hình thử 1.440 × 900 và 390 × 844 ở DPR 1.
+
+### Lối đi, góc nhìn và chuyển động
+
+Trên cùng bộ 60 tác nhân, chuyển mức thấp → trung bình → thấp khi dừng đồng hồ giữ đủ 60 định danh và hạt giống. Độ lệch vị trí trung vị bằng 0 m ở cả hai lần chuyển. Kiểm tra khu phố trên Chrome bằng 17 kích thước khung nhìn, bốn chế độ, tiếng Việt và tiếng Anh. Cả 136 tổ hợp có vùng chạm tối thiểu 44 px, hiện đủ ghi công bản đồ và diện tích bảng điều khiển dưới 25%. Ở 390 × 844, Sa bàn 15%, Mặt bằng 13,6%, Đi bộ 13,5%, Xe ôm 11,4%. [Bố cục và thao tác](P9_RUNBOOK.md)
+
+Trong 180 giây mô phỏng nắng rồi mưa ở từng mức 60, 200 và 800 tác nhân, bốn người có đích đến ghi nhận lần lượt 5, 4, 15 và 15 lượt đến. Đối chiếu hộp va chạm từng bước ghi nhận 0 lần chồng với tác nhân khác, 0 bước dài quá 8 cm và khoảng cách lớn nhất của cặp đi cùng là 96 cm. Mỗi phép thử chạy 5.400 bước với hạt giống 90421. Sáu điểm trên chuyến đi được chụp lúc sáng, chiều, tối và mưa, mỗi lần giữ đồng hồ giao thông tại cùng thời điểm.
+
+Hai góc chụp ngày và đêm cho thấy tấm ốp cao 8,9 m che cánh cửa rạp. Sau khi thu tấm ốp lên ngang mái đón, tia kiểm tra đi qua cả khối rạp và mặt tiền chạm đúng tay nắm, tấm kính và khung cửa. [Kiểm tra cửa và vạch qua đường](../src/engine/world/storefrontJoinery.test.ts)
+
+Một người dừng tại dãy cửa hàng trước khi bước chân kịp lên hết vỉa hè. Tách chuyển động theo chiều cao khỏi điều kiện dừng theo phương ngang và tính thời điểm bước qua bó vỉa theo độ cao bậc. Dò thẳng đứng trên lưới tam giác thực tế của cảnh, từ khi đứng đợi tại điểm đến được 0,3 giây. Ba mức có tổng cộng 20.130 mẫu. Sai lệch lớn nhất giữa cao độ đặt người và mặt hoàn thiện khi nghỉ giảm từ 91 mm xuống khoảng 5 mm. Phép đo xét điểm đặt người khi dừng. [Kiểm tra hành trình](../src/test/p9-pov.test.ts)
+
+**Còn hiện tượng chờ lâu trong mạng hỗn hợp.** Thử ở mức trung bình với 200 vị trí, mật độ 1, trời nắng, 600 giây, bước 1/30 giây. Đồng hồ phố tiến một phút sau mỗi giây từ 15 giờ 30. Với hạt giống mặc định 90421, 14 tác nhân có ít nhất một lần ở trong bán kính 10 cm lâu hơn 120 giây. Cả năm xe máy trong nhóm này sau đó đi tiếp. Phép đếm loại người bán hàng, thời điểm vắng mặt và giai đoạn ra khỏi cảnh. Hạt giống 90422 có 29 trường hợp. Thử né ngang kết hợp giữ chỗ ở đoạn nối làm số trường hợp giảm còn 9 với 90421 nhưng tăng lên 53 với 90422. Cần xử lý hai chiều dùng chung lối hẹp và kiểm tra chỗ thoát ở các nút kề nhau trên nhiều trạng thái ban đầu. [Việc tiếp theo](BACKLOG.md#kiểm-chứng-khu-phố-sau-pr-69)
+
+### Hiệu năng và độ bền trên máy tính
+
+Windows, Chrome 159.0.8154.110, NVIDIA GeForce GTX 1660 Ti, Direct3D 11, driver 32.0.16.1074, 1.440 × 900, DPR 1. Mỗi mức chạy độc lập trên máy chủ phát triển, bốn cảnh nắng, đêm, mưa và bão với 600 bước camera mỗi cảnh. Cả 12 lượt đạt đúng tải, ngân sách hình học và FPS. Qua 216 lần chuyển lớp hoặc đổi góc, ghi nhận 0 lỗi trang và 0 yêu cầu ra ngoài. Số đo thuộc cây mã đang sửa. [Quy trình đo](M3_DESKTOP_RUNBOOK.md#kiểm-tra-chuyển-cảnh-trên-khu-phố-300-m)
+
+| Mức | Tác nhân | FPS trung vị từng cảnh | Khung chậm nhất | Lệnh vẽ tối đa | Tam giác tối đa | Chênh lệch đỉnh toàn GPU | Ngân sách bộ nhớ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Thấp | 60 | 139,3–144,0 | 16,3 ms | 75 | 304.790 | 418.082.816 B | `NOT_VERIFIED` |
+| Trung bình | 200 | 139,4–144,0 | 21,1 ms | 81 | 412.314 | 374.558.720 B | `NOT_VERIFIED` |
+| Cao | 800 | 95,0–128,9 | 82,8 ms | 81 | 710.606 | 376.942.592 B | `MET` trong lượt đo |
+
+Ngưỡng 50 ms áp dụng cho mức trung bình. Ở mức cao, cảnh đêm có một khung mất 82,8 ms. WDDM tính cả những tiến trình khác trên GPU nên chưa xác định được phần bộ nhớ vật lý riêng của ứng dụng ở mức thấp và trung bình. Các ngưỡng lần lượt là 200 MB, 350 MB và 1 GB.
+
+Cùng bốn cảnh ở mức trung bình, Edge 159.0.4402.72 đạt 137,1–144,0 FPS, khung chậm nhất 21,9 ms. Firefox 146.0.1 của Playwright đạt 105,4–127,1 FPS, khung chậm nhất 30 ms. Firefox báo `NVIDIA GeForce GTX 980 ... or similar`, phiên bản driver lấy từ Windows, chưa ghép được mã thiết bị với WebGL. Trình duyệt Chrome ở DPR 2 với mức trung bình giới hạn WebGL ở DPR 1,5, đạt 135–144 FPS, khung chậm nhất 17,2 ms. Toàn bộ 24 kịch bản đạt tải, hình học và ngưỡng tốc độ tương ứng, 432 lần chuyển trạng thái.
+
+Chạy liên tục 1.800.653 ms sau mẫu đầu, 39 vòng trong cùng trang ở mức trung bình. Bật Tiếng phố, đi bộ trong mưa, về sa bàn, tắt tiếng, chuyển lớp độ tin cậy và đổi góc nhìn trên mỗi vòng. Cả 40 mẫu sau thu gom giữ 83 geometry, 13 texture, một AudioContext, 6 node âm thanh và 4 listener âm thanh. Heap từ 193.168.996 lên 196.893.688 byte, đỉnh tăng 4,10% so với giới hạn 10%. Mỗi lần vào Đi bộ, âm thanh báo đang chạy. Sau khi tắt, cả 40 mẫu đều báo tạm ngưng. Lượt trước đạt 40 vòng trong 1.833.976 ms, đỉnh tăng 1,82%. Bộ đo kết thúc khi đã chạy đủ 30 phút và ít nhất 20 vòng.
+
+### Chi phí theo giai đoạn
+
+Đo bốn giai đoạn bằng bốn phiên riêng cho mỗi mức trên Chrome. Bảng ghi khoảng chênh lệch bộ nhớ chuyên dụng của toàn GPU so với trước khi mở trình duyệt, tính bằng MB thập phân. Cần dùng lượt đo đầy đủ để xét ngân sách. [Phương pháp](M3_DESKTOP_RUNBOOK.md#đo-riêng-từng-giai-đoạn)
+
+| Giai đoạn | Thấp | Trung bình |
+| --- | --- | --- |
+| Khởi động | 114,03 đến 173,61 (4 mẫu) | 136,37 đến 374,30 (3 mẫu) |
+| Ổn định | 117,46 đến 227,01 (12 mẫu) | 110,10 đến 187,39 (11 mẫu) |
+| Chuyển cảnh và chụp ảnh | 253,14 đến 358,91 (5 mẫu) | 157,89 đến 255,57 (6 mẫu) |
+| Sau khi mở lại cảnh | 194,61 đến 317,55 (8 mẫu) | 172,91 đến 356,06 (8 mẫu) |
+
+Sau 20 lần mở lại cảnh trong cùng trang, chênh lệch heap sau thu gom lần lượt là 2,33% và 2,25%. Số geometry và texture ở mẫu cuối bằng mẫu đầu ở cả hai mức.
+
+### Khởi động và mạng 4G giả lập
+
+Ở 1.280 × 720, DPR 1, Chrome trên GPU NVIDIA, năm lượt mở bản production cục bộ dùng ngữ cảnh mới và tắt service worker. Trung vị nội dung đầu tiên 100 ms, gửi khung WebGL đầu 2.072 ms, chuẩn bị tuyến kiểm tra độ tin cậy 204,5 ms và sẵn sàng thao tác 2.380 ms. Cả năm lượt biên dịch đủ sáu biến thể.
+
+Cấu hình mạng 4G giả lập trên máy tính, độ trễ 150 ms, tải xuống 1,6 Mbps, tải lên 0,75 Mbps và gzip. Ba phiên độc lập cho mỗi kích thước 1.440 × 900 và 390 × 844, mỗi phiên mở lần đầu và tải lại sau khi service worker kiểm soát trang. Cả 12 mẫu đều dùng gói khu phố chuẩn. Phần ghi nhận loại dữ liệu trong [bộ đo tải trang](../scripts/load-benchmark.mjs) lấy theo loại cảnh thực tế của từng mẫu. Thời gian dựng lưới, gửi khung đầu và chuẩn bị tuyến kiểm tra độ tin cậy được ghi riêng.
+
+| Chỉ số | Lần đầu | Tải lại | Mục tiêu |
+| --- | ---: | ---: | --- |
+| Hiện nội dung đầu tiên | 544–836 ms | 224–292 ms | Dưới 2 giây, `MET` |
+| Cảnh 3D sẵn sàng | 7,40–8,37 giây | 2,48–4,08 giây | Dưới 8 giây và 2 giây, `NOT_MET` |
+
+Trong sáu lần tải lại, riêng phần dựng lưới mất 970–1.651 ms và chuẩn bị mạng kiểm tra độ tin cậy sau khung đầu mất 229–417 ms. Cần đối chiếu chi phí dựng vỉa hè, tạo khối nhà và mạng đường trên thiết bị mục tiêu. [Cách đo](M3_DESKTOP_RUNBOOK.md)
+
+### Kiểm chứng bản cục bộ
+
+`bun run check` hoàn tất trên Windows với Bun 1.4.3, Node 22.23.5. TypeScript, ESLint, 861 bài Vitest có đo độ bao phủ và hai bài hiệu năng CPU đạt. Pipeline đạt 281 trên 283 bài ở Windows. Hai bài quyền tệp POSIX chạy riêng trên Ubuntu bằng Bun 1.4.3, đạt 28 phép xác nhận. Build đạt giới hạn dung lượng vỏ 138.776 trên 250.000 byte gzip. Năm bài PWA đạt trên bản production cục bộ.
+
+Playwright hoàn thành trên Chromium, Firefox và WebKit với 115 bài đạt. Hai bài thu hồi bộ nhớ sau điều hướng trên Firefox và WebKit cần Chrome DevTools Protocol nên được bỏ qua. Lượt Chromium kiểm tra được bốn lần rời cảnh và quay lại. Đo 20 lần chuyển góc và mở lại cảnh trên ba trình duyệt mất lần lượt 26,4, 11,3 và 22,4 giây. Kiểm tra sương trong bão bao gồm danh sách vẽ thực của vành cắt và mây, độ đậm sương ở góc Toàn khu và trở lại góc cửa nhà.
+
+Một lượt đo độ bao phủ trước đó có ba bài giao thông vượt thời hạn. Cả ba đạt khi chạy riêng và trong lượt kiểm tra đầy đủ sau đó với cùng mã và cùng thời hạn. Build vẫn cảnh báo có đoạn mã lớn hơn 500 kB và tùy chọn `inlineDynamicImports` bị bỏ qua do đã cấu hình chia mã.
+
+Trên Chrome, chuyến dạo tự về tới nhà trong 138,7 giây sau khi thử tạm dừng rồi tiếp tục. Có 200 vị trí mô phỏng và một AudioContext. Sau khi hiện lại giao diện bằng Esc, nhấn thêm lần nữa để về sa bàn và tắt âm thanh, ngữ cảnh chuyển về tạm ngưng. Ghi nhận tín hiệu xe có âm thanh nổi lệch phía và 0 lỗi trang. Ở góc Toàn khu, mật độ sương vẫn dương và tăng dần từ nắng qua mưa tới bão. Chế độ Giảm chuyển động giữ mây đứng yên. Đối chiếu thêm 15 tỷ lệ khung hình, hai khoảng cách và 34 góc nghiêng cho thấy vành nằm trong khung hình ở cả 1.020 tổ hợp.
+
+Kiểm tra phép cắt mặt bằng qua 60.000 lượt với cả hai cách cấp phát, gồm đa giác rỗng, cạnh trùng, điểm nằm trên biên và tọa độ rất nhỏ. Kết quả so sánh từng đỉnh với bản gốc trùng khớp. Toàn bộ vỉa hè, mặt tiền đã căn và phần lát bổ sung cũng trùng nhau sau khi dùng lại kết quả xác định đỉnh trước nằm ở phía nào của đường cắt. [Xử lý đa giác](../src/world/geometry.ts)
+
+## Kiểm chứng cục bộ trước khi dựng sa bàn tròn (20/12/2026)
+
+### Mặt bằng và bộ nhớ đồ họa
+
+Trên nhánh cục bộ `codex/t10-junction-walks`, Mặt bằng ưu tiên tên đường, hiển thị nhãn chi tiết khi phóng gần và ẩn nhãn trùng ở gần nhau. Khi xoay ngang ở 844 × 390, cụm điều khiển chuyển thành hai hàng dưới nút ẩn giao diện. Các vị trí trùng tên dùng chung ô chữ, giải phóng ảnh nguồn ngay khi hủy bảng nhãn. Kích thước bảng giảm từ 2.048 × 912 px ở cảnh thường và 2.048 × 960 px ở lớp độ tin cậy xuống 2.048 × 144 px ở cả hai lớp.
+
+Chrome 159.0.8154.110, GTX 1660 Ti, Direct3D 11, driver 32.0.16.1074, 1.440 × 900, DPR 1. Trong phép thử Mặt bằng ở mức trung bình, đổi lớp độ tin cậy 24 lần, đổi ngôn ngữ mỗi bốn lần. Khi chỉ dùng chung ô chữ, bộ đếm `canvas` của Chrome tăng từ 10.797.056 lên 46.186.496 byte. Sau khi thu hồi ảnh, cả bảy mẫu đều là 10.797.056 byte. Mức này gồm toàn bộ ảnh canvas trong tiến trình dựng trang.
+
+Đo riêng WebGL ở chín trạng thái mỗi mức gồm ngày, bão, mưa, đêm, kiểm tra độ tin cậy, mặt bằng, đi bộ, xe ôm và về sa bàn. Lấy `buffers` và `drawing_buffer` của một ngữ cảnh từ Chrome DevTools `Tracing.requestMemoryDump`, cộng dung lượng texture theo kích thước từng mức ảnh và bộ đệm độ sâu 4 byte mỗi điểm ảnh còn hoạt động. Mẫu cao nhất ở mức thấp là 132.997.940 byte, mức trung bình là 134.561.948 byte. Đây là ước lượng tài nguyên tại thời điểm lấy mẫu. Bộ nhớ đệm của trình điều khiển, bộ tổng hợp hình ảnh và đỉnh cấp phát giữa hai mẫu cần kiểm tra riêng.
+
+Sau khi thu gọn bảng nhãn, chạy riêng bốn cảnh mỗi mức bằng [quy trình đo Windows](M3_DESKTOP_RUNBOOK.md). Cả tám cảnh đạt tải, giới hạn hình học và FPS với trung vị 141,6–144 FPS. Cận trên WDDM toàn GPU lần lượt là 315.686.912 và 383.524.864 byte. Ngân sách vật lý 200 MB và 350 MB vẫn ở trạng thái `NOT_VERIFIED`. Các phép đo trên cây mã đang sửa chỉ dùng để chẩn đoán cục bộ.
+
+Kiểm thử tập trung đạt 129 bài Vitest trong năm tệp. Trên Chromium, Firefox và WebKit, 18 bài hiển thị và thao tác đạt. Ba bài kiểm tra tương phản ở 390 × 844 phát hiện chữ thước tỷ lệ chỉ đạt 3,61:1. Sau khi đổi màu, cả chín bài kiểm tra khả năng truy cập tại ba kích thước đều đạt. TypeScript, ESLint và Prettier trên phần sửa, build, kiểm tra dung lượng vỏ (137.013 byte gzip) và năm bài PWA đều đạt.
+
+### Đợt kiểm chứng trước khi tối ưu nhãn
+
+Nhánh `codex/t10-junction-walks` dựa trên `c88b0b7`. Đã căn 12 mặt tiền minh họa theo mép hè, bỏ nhãn nổi ở tâm, thêm nút ẩn giao diện và cập nhật chuyển động, ánh sáng ban đêm, âm thanh xe. Đã gỡ 47 thành phần giao diện thừa. Số phụ thuộc trực tiếp khi chạy giảm từ 55 xuống 20. [Quyết định](DECISIONS.md) · [Đối chiếu thực địa còn chờ](BACKLOG.md)
+
+**Đi bộ.** Bốn lượt ở mức trung bình lúc 15 giờ 30 với hạt giống 90422 (nắng 100%, mưa 50%) và 90423 (nắng 50%, mưa 100%). Mỗi lượt ghi nhận người hướng vào lối sang đường trong 600 giây, theo dõi thêm 60 giây ở 30 bước mỗi giây. Một lượt qua trọn vạch cần đi từ hè này qua dải phân cách đến hè đối diện. Thời gian đứng tại chỗ tính đến khi người đó dịch chuyển 10 cm.
+
+| Lối phía nam  | Hướng vào lối | Qua về đông | Qua về tây | Rời vùng theo dõi trước khi qua trọn vạch | Đứng lâu nhất | Khoảng cách nhỏ nhất tới xe trên vạch |
+| ------------- | ------------: | ----------: | ---------: | ----------------------------------------: | ------------: | ------------------------------------: |
+| Gần ngã tư    |            51 |          13 |          8 |                                        30 |    14,03 giây |                                4,19 m |
+| Gần vòng xoay |            30 |           5 |          3 |                                        22 |    13,43 giây |                                4,12 m |
+
+Cả 29 lượt hoàn thành có trung vị thời gian chờ 0 giây, cao nhất 4,13 giây khi tính tổng các bước chậm dưới 0,05 m/s. Lượt nắng 90422 trước khi tách hai chiều đi bộ và động vật từng ghi nhận 73,53 giây đứng tại chỗ ở lối ra gần ngã tư, sau khi sửa còn 10,33 giây. Các lần đổi hướng được tính riêng. Cả bốn lượt đều hết người trong danh sách theo dõi khi kết thúc.
+
+**Đồ họa.** Chrome 159.0.8154.110 trên Windows, GTX 1660 Ti, Direct3D 11, driver 32.0.16.1074, 1.440 × 900, DPR 1. Ba lượt chạy riêng theo [quy trình đo](M3_DESKTOP_RUNBOOK.md) gồm 12 cảnh và 216 lần chuyển lớp hoặc góc nhìn. FPS trung vị theo cảnh từ 141,6 đến 144. Khung dài nhất khi xoay và thu phóng ở mức trung bình là 20,4 ms. Lần bật độ tin cậy đầu tiên mất 29,8–38,0 ms đến khi gửi khung hình, so với 252,8–514,5 ms ở lượt đo tích hợp trước tối ưu. GPU báo hoàn tất ở lần kiểm tra sau 40,4–65,8 ms. Cả 12 cảnh đạt tải yêu cầu, giới hạn hình học, DPR và FPS.
+
+| Mức        | Tác nhân | Lệnh vẽ tối đa | Tam giác tối đa | Cận trên mức tăng bộ nhớ toàn GPU | Xác nhận ngân sách bộ nhớ |
+| ---------- | -------: | -------------: | --------------: | --------------------------------: | ------------------------- |
+| Thấp       |       60 |             71 |         257.891 |                         529,45 MB | `NOT_VERIFIED`            |
+| Trung bình |      200 |             77 |         318.587 |                         542,10 MB | `NOT_VERIFIED`            |
+| Cao        |      800 |             77 |         432.759 |                         410,22 MB | `MET`                     |
+
+**Kiểm thử trên Windows.** `bun run check` đạt TypeScript, ESLint và 851 bài Vitest rồi dừng ở hai bài dựng dữ liệu quá 5 giây trong lúc chạy trình duyệt. Chạy riêng `bun run check:pipeline` đạt 281 bài, bỏ qua hai bài về quyền tệp POSIX. Hai bài từng quá hạn đạt 3,39 và 2,85 giây. `bun run build`, `bun run check:bundle` (137.014 byte gzip) và cả 5 bài `bun run test:production` đều đạt. Gitleaks 8.30.1 quét 306 commit, phần sửa mã và các tệp mới đều sạch.
+
+**Trình duyệt.** 15 bài Playwright tập trung vào ẩn giao diện, bàn phím ở 390 × 844, xoay màn hình, khởi động và phục hồi WebGL đều đạt trên Chromium, Firefox và WebKit. Chrome mô phỏng cảm ứng giữ màn hình sạch sau khi chụm và xoay, chạm để hiện điều khiển. Khi đang đi bộ, đổi lớp độ tin cậy hai lần rồi nhấn Esc vẫn ở chế độ đi bộ. Android và iPhone thật còn chờ kiểm tra.
+
+## PR #69 (20/12/2026 — hợp nhất tại `c88b0b7dee24ee5e382d1df447a9de18b98991fb`)
+
+- [PR #69](https://github.com/sovergarden-dev/home-3d/pull/69) căn vạch sơn, mặt lát, khoảng chờ và đường đi bộ ở hai đầu dải phân cách phía nam. Cây, cột và xe đỗ được dịch để chừa lối. Vị trí, kích thước và tín hiệu đèn cần khảo sát thực địa. Gói giữ trạng thái `REAL_WORLD_NOT_VERIFIED`. [Căn cứ](DECISIONS.md) · [Phiếu khảo sát B4](T5_SURVEY.md)
+- Hai lần mô phỏng, mỗi lần 600 giây với 200 tác nhân, ghi nhận tổng cộng 23 lượt qua đường trọn vẹn, có đủ hai chiều. Trên Chrome 159.0.8154.110, NVIDIA GTX 1660 Ti, Direct3D 11, driver 32.0.16.1074, khung hình ban đêm với 800 tác nhân dùng 74 lệnh vẽ và 400.014 tam giác.
+- Bản `ce10f41b0253e1189a991adec3d9b7a816fa344c` đạt [CI 50577135330](https://github.com/sovergarden-dev/home-3d/actions/runs/50577135330) **4/4**. Cây mã sau hợp nhất trùng với bản đã kiểm thử. [CI 50578322044 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50578322044) đạt **4/4** sau một lần chạy lại riêng `quality`. WebKit đổi góc nhìn 20 lần trong 11.809 ms, mốc đối chiếu cùng máy là 13.815 ms. Vỏ ứng dụng đạt 136.684 byte gzip.
+- [Lần đầu trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50578322044/job/156065635947) có ba bài Vitest quá hạn. Trong 39 tệp khác chạy trên 50 ms ở PR, 38 tệp chậm hơn trên main, mức tăng trung vị là 45%. Dấu hiệu máy CI chạy chậm trên diện rộng là căn cứ để [chạy lại trên cùng commit](https://github.com/sovergarden-dev/home-3d/actions/runs/50578322044/job/156073987645). Hai bài kiểm tra vạch sơn và cao độ lần lượt đạt 3.510 và 2.674 ms với ngưỡng 5 giây. Bài đi bộ qua lối bắc đạt 29.393 ms với ngưỡng 45 giây.
+- Kết quả cuối của cả PR và main đều đạt 843 bài Vitest, 283 bài pipeline, 38 bài Chromium và 5 bài PWA. Firefox và WebKit mỗi trình duyệt đạt 37 bài và bỏ qua một bài đo bộ nhớ cần giao thức DevTools của Chromium. Gitleaks sạch. Trên Windows, pipeline đạt 281 bài và bỏ qua hai bài về quyền tệp POSIX.
+
+## PR #68 (20/12/2026 — hợp nhất tại `97abd459ae9241470cb4a75276136d5d2543284d`)
 
 - [PR #68](https://github.com/sovergarden-dev/home-3d/pull/68) nối các vạch sang đường với vỉa hè ở bốn góc và lát hai khoảng chờ trên lối bắc. Khoảng cách ngang từ góc vạch gần ki-ốt nhất tới mép tây khối nhà trong mô hình tăng từ 0,34 m lên 2,34 m. Vật liệu và vị trí chờ cần kiểm tra thực địa. Gói giữ trạng thái `REAL_WORLD_NOT_VERIFIED`. [Căn cứ](DECISIONS.md) · [Phiếu khảo sát B3](T5_SURVEY.md)
 - Bản `b90793e794f152d8eb2f830acfe827e633ad9466` đạt [CI 50548985251](https://github.com/sovergarden-dev/home-3d/actions/runs/50548985251) **4/4**. Cây mã sau hợp nhất trùng với bản đã kiểm thử và đạt [CI 50550930477 trên main](https://github.com/sovergarden-dev/home-3d/actions/runs/50550930477) **4/4**. Trên main, WebKit đổi góc nhìn 20 lần trong 16.386 ms, mốc đối chiếu cùng máy là 19.515 ms. Vỏ ứng dụng đạt 136.686 byte gzip.

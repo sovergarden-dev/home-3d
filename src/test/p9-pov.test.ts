@@ -3,7 +3,15 @@ import * as THREE from "three";
 import { buildCollisionBvh, resolveMovement } from "@/engine/life/collision";
 import { createPovController } from "@/engine/life/pov";
 import { createLifeRuntime } from "@/engine/life/runtime";
+import {
+  getCachedRaisedSidewalkElevationIndex,
+  sampleRaisedSidewalkElevation,
+} from "@/engine/world/streetStyling";
 import { useAppStore } from "@/state/appStore";
+import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
+import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
+import { planMassing } from "@/world/enrichment/planMassing";
+import { getLifeStatus, resetLifeSession } from "@/engine/life/session";
 import type { LinearRing, WorldData } from "@/world/schema";
 
 const world = {
@@ -44,6 +52,175 @@ const world = {
 } as unknown as WorldData;
 
 describe("P9 POV collision", () => {
+  it("attenuates a street sound only when a wall sits between the camera and the source", () => {
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(-3, 1.62, 0);
+    const controller = createPovController({
+      camera,
+      canvas: document.createElement("canvas"),
+      world,
+    });
+    try {
+      expect(controller.soundOccluded({ x: 3, z: 0 })).toBe(true);
+      expect(controller.soundOccluded({ x: -2.5, z: 0 })).toBe(false);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("reaches both the cinema and shops with live traffic and a pair walking together", () => {
+    const prev = useAppStore.getState();
+    useAppStore.setState({ lifeEnabled: true, viewMode: "diorama", timeSpeed: 1 });
+    const runtime = createLifeRuntime({
+      world: HOME_NEIGHBORHOOD,
+      profile: { motorbikeToCarRatio: 6, pedestriansPer100m: 3.5, coreFocusRadius: 200 },
+      massingPlan: planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!),
+      camera: new THREE.PerspectiveCamera(),
+      canvas: document.createElement("canvas"),
+      target: new THREE.Vector3(),
+      reducedMotion: false,
+      tier: "low",
+      invalidate() {},
+    });
+    try {
+      runtime.update(0);
+      const walkers = runtime.simulation.agents.filter((a) => a.visit);
+      expect(walkers).toHaveLength(4);
+      const shopper = walkers.find((agent) => agent.visit!.origin === "eastShelter")!;
+      const sidewalks = getCachedRaisedSidewalkElevationIndex(HOME_NEIGHBORHOOD);
+      const shopGaps: number[] = [];
+      const arrivals = new Set<string>();
+      let minPairGap = Infinity;
+      let maxPairGap = 0;
+      for (let tick = 0; tick < 2400; tick++) {
+        runtime.simulation.update(1 / 30, { hour: 15.5, weather: "sunny" });
+        for (const walker of walkers) {
+          if (walker.visit!.lastArrival) arrivals.add(walker.visit!.lastArrival);
+        }
+        if (
+          shopper.visit!.lastArrival === "shops" &&
+          shopper.visit!.waiting > 0 &&
+          (shopper.waitTicks ?? 0) >= 9
+        ) {
+          const floor = sampleRaisedSidewalkElevation(sidewalks, shopper.x, shopper.z);
+          if (floor === null) throw new Error("Shop entrance has no pavement");
+          shopGaps.push(Math.abs(shopper.y - floor));
+        }
+        const pair = Math.hypot(walkers[2]!.x - walkers[3]!.x, walkers[2]!.z - walkers[3]!.z);
+        minPairGap = Math.min(minPairGap, pair);
+        maxPairGap = Math.max(maxPairGap, pair);
+      }
+      expect([...arrivals]).toEqual(
+        expect.arrayContaining(["cinema", "shops", "house", "westShelter", "eastShelter"]),
+      );
+      expect(walkers.every((walker) => walker.visit!.arrivals >= 2)).toBe(true);
+      expect(shopGaps.length).toBeGreaterThan(0);
+      expect(Math.max(...shopGaps)).toBeLessThan(0.01);
+      expect(minPairGap).toBeGreaterThan(0.68);
+      expect(maxPairGap).toBeLessThan(1.3);
+      runtime.simulation.update(0, { hideEstimatedSidewalks: true });
+      expect(walkers.every((agent) => !agent.active)).toBe(true);
+      runtime.simulation.update(1 / 30, { hour: 15.5 });
+      expect(walkers.every((agent) => agent.active)).toBe(true);
+      const density = (walkers[2]!.id + 1) / runtime.simulation.agents.length;
+      for (let tick = 0; tick < 600; tick++) {
+        runtime.simulation.update(1 / 30, { hour: 15.5, density });
+      }
+      expect(walkers.slice(2).map((a) => a.active)).toEqual([false, false]);
+      runtime.simulation.update(1 / 30, { hour: 15.5, density: 1 });
+      expect(walkers.slice(2).map((a) => a.active)).toEqual([true, true]);
+    } finally {
+      runtime.dispose();
+      useAppStore.setState(prev, true);
+      resetLifeSession();
+    }
+  }, 15000);
+
+  it("guides a continuous street walk, pauses in place and yields to manual input", () => {
+    const prev = useAppStore.getState();
+    const camera = new THREE.PerspectiveCamera();
+    useAppStore.setState({ lifeEnabled: false, viewMode: "walk", timeSpeed: 1 });
+    const runtime = createLifeRuntime({
+      camera,
+      world: HOME_NEIGHBORHOOD,
+      massingPlan: planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!),
+      canvas: document.createElement("canvas"),
+      target: new THREE.Vector3(),
+      reducedMotion: false,
+      tier: "low",
+      invalidate() {},
+    });
+    try {
+      runtime.setMode("walk");
+      runtime.startStreetWalk();
+      expect(getLifeStatus().walkGuide).toBe("playing");
+      const start = camera.position.clone();
+      for (let i = 0; i < 90; i++) runtime.update(1 / 30);
+      expect(camera.position.distanceTo(start)).toBeGreaterThan(1);
+      runtime.pov.toggleWalkPause();
+      const paused = camera.position.clone();
+      for (let i = 0; i < 30; i++) runtime.update(1 / 30);
+      expect(camera.position.distanceTo(paused)).toBe(0);
+      runtime.pov.toggleWalkPause();
+      let distance = 0;
+      let maxStep = 0;
+      const previous = camera.position.clone();
+      for (let i = 0; i < 4800 && getLifeStatus().walkGuide === "playing"; i++) {
+        runtime.update(1 / 30);
+        const step = previous.distanceTo(camera.position);
+        maxStep = Math.max(step, maxStep);
+        distance += step;
+        previous.copy(camera.position);
+      }
+      expect(maxStep).toBeLessThan(0.09);
+      expect(distance).toBeGreaterThan(150);
+      expect(getLifeStatus().walkGuide).toBe("complete");
+      expect(runtime.pov.diagnostics().collisions).toBe(0);
+      runtime.startStreetWalk();
+      runtime.pov.move({ x: 0, z: 1 });
+      expect(getLifeStatus().walkGuide).toBe("off");
+      runtime.setMode(null);
+      expect(camera.position.length()).toBe(0);
+    } finally {
+      runtime.dispose();
+      useAppStore.setState(prev, true);
+      resetLifeSession();
+    }
+  });
+
+  it("leaves the guided path open when traffic is paused at a crossing", () => {
+    const prev = useAppStore.getState();
+    const camera = new THREE.PerspectiveCamera();
+    useAppStore.setState({ lifeEnabled: true, viewMode: "walk", timeSpeed: 0 });
+    const runtime = createLifeRuntime({
+      camera,
+      world: HOME_NEIGHBORHOOD,
+      massingPlan: planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!),
+      canvas: document.createElement("canvas"),
+      target: new THREE.Vector3(),
+      reducedMotion: false,
+      tier: "low",
+      invalidate() {},
+    });
+    try {
+      runtime.setMode("walk");
+      runtime.startStreetWalk();
+      for (const agent of runtime.simulation.agents) agent.active = false;
+      const vehicle = runtime.simulation.agents.find((a) => a.kind === "car")!;
+      Object.assign(vehicle, { x: camera.position.x, z: camera.position.z, y: 0, active: true });
+      runtime.update(0);
+      expect(runtime.metrics().renderedAgentCount).toBe(0);
+      runtime.pov.move({ x: 0, z: 1 });
+      runtime.update(0);
+      expect(runtime.metrics().renderedAgentCount).toBe(1);
+      expect(runtime.simulation.clock).toBe(0);
+    } finally {
+      runtime.dispose();
+      useAppStore.setState(prev, true);
+      resetLifeSession();
+    }
+  });
+
   it("builds a BVH and slides/clamps instead of tunnelling", () => {
     const b = buildCollisionBvh(world);
     expect(b.segmentCount).toBe(4);

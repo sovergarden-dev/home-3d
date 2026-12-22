@@ -37,7 +37,7 @@ const PRESET_EXPECTED_POSES: ReadonlyArray<readonly [string, ExpectedPresetPose]
     { target: [-14, 1.5, 18.5], yaw: -0.7, pitch: 0.45, distance: 54 },
   ],
   ["camera-preset-tran-hung-dao", { target: [10, 2, 18.5], yaw: -1.42, pitch: 0.34, distance: 50 }],
-  ["camera-preset-overview", { target: [-6, 0.8, 8], yaw: -0.52, pitch: 0.68, distance: 115 }],
+  ["camera-preset-overview", { target: [0, 0.8, 0], yaw: -0.52, pitch: 0.78, distance: 770 }],
 ];
 
 interface SettledBudgetSample {
@@ -824,7 +824,6 @@ telemetryTest(
       );
       const qaWindow = window as Window & { __HOME3D_QA_TELEMETRY__?: boolean };
       const host = document.createElement("div");
-      const marker = document.createElement("div");
       host.style.width = "128px";
       host.style.height = "128px";
       const exposed = () => attributes.filter((name) => host.hasAttribute(name));
@@ -836,7 +835,7 @@ telemetryTest(
       document.body.append(host);
       try {
         qaWindow.__HOME3D_QA_TELEMETRY__ = true;
-        runtime = createDemoScene(host, marker, onContextLost);
+        runtime = createDemoScene(host, onContextLost);
         const optedInReady = await runtime.ready;
         const populated = attributes.filter((name) => host.getAttribute(name)?.trim()).length;
         runtime.dispose();
@@ -846,7 +845,7 @@ telemetryTest(
         delete qaWindow.__HOME3D_QA_TELEMETRY__;
         host.removeAttribute("data-render-frame-seq");
         for (const name of attributes) host.setAttribute(name, "stale");
-        runtime = createDemoScene(host, marker, onContextLost);
+        runtime = createDemoScene(host, onContextLost);
         const afterCreate = exposed();
         const ordinaryReady = await runtime.ready;
         return {
@@ -1352,6 +1351,7 @@ async function setInfillView(page: Page, night: boolean, pose?: ExpectedPresetPo
       store.setWeather(night ? "storm" : "sunny");
       store.setTimeOfDayMinutes(night ? 1170 : 930);
       store.setDetailTier("high");
+      store.setTrafficTier("high");
     },
     { night, pose },
   );
@@ -1549,6 +1549,11 @@ telemetryTest(
           const fog = scene.fog;
           const value = fog && "density" in fog ? fog.density : 0;
           canvas.dataset["fogDensity"] = String(value);
+          const { opaque, transparent } = renderer.renderLists.get(scene, 0);
+          canvas.dataset["districtInClouds"] = String(
+            opaque.some(({ object }) => object.name === "district-cutaway") &&
+              transparent.some(({ object }) => object.name === "district-cloud-bank"),
+          );
           const host = canvas.closest('[data-testid="demo-scene"]');
           if (host?.getAttribute("data-camera-settled") === "false") {
             densities.push(value);
@@ -1566,12 +1571,15 @@ telemetryTest(
     const canvas = scene.locator("canvas").first();
     const density = await canvas.getAttribute("data-fog-density");
     expect(Number(density)).toBeGreaterThan(0);
-    for (const [presetId, pose] of PRESET_EXPECTED_POSES.slice(0, 2)) {
+    const fly = async ([presetId, pose]: (typeof PRESET_EXPECTED_POSES)[number]) => {
       await page.getByTestId("scene-extras-toggle").click();
-      const previousFrames = Number(await canvas.getAttribute("data-flight-frames"));
       await page.getByTestId(presetId).click();
       await waitForExpectedPresetPose(page, pose);
       await expect(scene).toHaveAttribute("data-camera-settled", "true", { timeout: 30000 });
+    };
+    for (const preset of PRESET_EXPECTED_POSES.slice(0, 2)) {
+      const previousFrames = Number(await canvas.getAttribute("data-flight-frames"));
+      await fly(preset);
       await expect(canvas).toHaveAttribute("data-fog-density", density!);
       expect(Number(await canvas.getAttribute("data-flight-frames"))).toBeGreaterThan(
         previousFrames,
@@ -1579,6 +1587,13 @@ telemetryTest(
       await expect(canvas).toHaveAttribute("data-flight-fog-stable", "true");
       await expect(canvas).toHaveAttribute("data-flight-fog-density", density!);
     }
+    await fly(PRESET_EXPECTED_POSES.find(([id]) => id === "camera-preset-overview")!);
+    await expect(canvas).toHaveAttribute("data-district-in-clouds", "true");
+    const overviewDensity = Number(await canvas.getAttribute("data-fog-density"));
+    expect(overviewDensity).toBeGreaterThan(0);
+    expect(overviewDensity).toBeLessThan(Number(density));
+    await fly(PRESET_EXPECTED_POSES[0]!);
+    await expect(canvas).toHaveAttribute("data-fog-density", density!);
   },
 );
 

@@ -485,8 +485,8 @@ describe("fixed home experience", () => {
     expect(resolveBuildingDisplayName("building-focal-home", "vi")).toContain("58 Châu Văn Liêm");
     expect(resolveBuildingDisplayName("building-focal-home", "en")).toContain("58 Chau Van Liem");
     expect(FOCAL_BUILDING_SUBTITLES["building-focal-home"]).toEqual({
-      vi: "Nhà đang xây · khối minh họa",
-      en: "House under construction · illustrative model",
+      vi: "Mô hình minh họa",
+      en: "Illustrative model",
     });
   });
 

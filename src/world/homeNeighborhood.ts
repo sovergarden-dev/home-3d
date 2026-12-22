@@ -42,6 +42,7 @@ const homeWorld: WorldData = {
   },
 };
 
+export const FOCAL_HOME_ID = "building-focal-home";
 export const HOME_NEIGHBORHOOD = deepFreeze<WorldData>(homeWorld);
 export const HOME_CENTER_CONFIRMATION = deepFreeze<CenterConfirmation>(
   homePackage.centerConfirmation,

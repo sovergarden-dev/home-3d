@@ -128,6 +128,7 @@ export function planIntersectionInfill(
   bank: Building,
   restaurant: Building,
   floor: number,
+  fitPolygon: (geometry: PolygonGeometry, trim: number) => PolygonGeometry,
 ) {
   const ring = (id: string) =>
     outline(world.buildings.find((building) => building.localId === id)!);
@@ -167,6 +168,7 @@ export function planIntersectionInfill(
     red[2]!,
   );
 
+  returnShop.footprint = fitPolygon(returnShop.footprint, 0.24);
   const { southShop, rear, canopy, posts, forecourt } = restaurantWings(restaurant, floor);
   const shells = [arcade, loft, townhouse, returnShop, southShop, rear, canopy, ...posts];
   return { arcade, loft, townhouse, returnShop, southShop, rear, canopy, posts, forecourt, shells };

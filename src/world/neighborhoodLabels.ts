@@ -1,4 +1,5 @@
 import { isHomeFootway } from "./enrichment/boulevard";
+import { FOCAL_HOME_ID } from "./homeNeighborhood";
 import type { RoadClass, RoadSegment, WorldData } from "./schema";
 
 export interface LocalizedLabel {
@@ -126,7 +127,7 @@ export const BUILDING_DISPLAY_NAMES: Record<string, LocalizedLabel> = {
   "building-corner-oblique": { vi: "Nhà góc mái ngói", en: "Corner Gabled House" },
   "building-courtyard": { vi: "Khu nhà sân trong", en: "Courtyard Block" },
   "building-multipolygon": { vi: "Cụm nhà xưởng nhỏ", en: "Workshop Cluster" },
-  "building-focal-home": {
+  [FOCAL_HOME_ID]: {
     vi: "Nhà của tôi · 58 Châu Văn Liêm",
     en: "My house · 58 Chau Van Liem",
   },
@@ -189,9 +190,9 @@ export const BUILDING_DISPLAY_NAMES: Record<string, LocalizedLabel> = {
 };
 
 export const FOCAL_BUILDING_SUBTITLES: Record<string, LocalizedLabel> = {
-  "building-focal-home": {
-    vi: "Nhà đang xây · khối minh họa",
-    en: "House under construction · illustrative model",
+  [FOCAL_HOME_ID]: {
+    vi: "Mô hình minh họa",
+    en: "Illustrative model",
   },
   "building-focal-north-orange": {
     vi: "Nhà liền kề mái hiên cam",

@@ -6,9 +6,11 @@
 // You can pass additional config via defineConfig({ vite: { ... }, etc... }) if needed.
 import { defineConfig } from "@lovable.dev/vite-tanstack-config";
 import { resolveBuildSha } from "./build/identity";
+import { homeStreetsPlugin } from "./build/homeStreetsPlugin";
 
 export default defineConfig({
   vite: {
+    worker: { plugins: () => [homeStreetsPlugin()] },
     server: {
       warmup: {
         clientFiles: [

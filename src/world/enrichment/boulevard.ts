@@ -11,6 +11,7 @@ export const SOUTHERN_FOOTWAYS: ReadonlySet<string> = new Set([SOUTH_CROSSING, F
 const WEST_ARM = "road-osm-300m-primary-way-706575585-0162a47d57";
 export const EAST_ARM = "road-osm-300m-primary-way-720034787-5f2878ec44";
 export const NORTHEAST_APPROACH = "road-osm-300m-primary-way-1486203687-e187516186";
+export const EASTERN_CARRIAGEWAY = "road-osm-300m-primary-way-466671836-ff4216d06e";
 export const NORTHWEST_APPROACH = "road-osm-300m-primary-way-326848001-b1ab121f47";
 export const SOUTHWEST_APPROACH = "road-osm-300m-primary-way-466671834-d059a29bb9";
 export const SOUTHEAST_APPROACH = "road-osm-300m-primary-way-32575864-1047ada6fe";
@@ -25,7 +26,7 @@ export const CAR_AND_BUS_ROADS: ReadonlySet<string> = new Set([
   NORTH_EXTENSION,
 ]);
 export const MOTORBIKE_RESTRICTED_LINKS: ReadonlySet<string> = new Set(CENTRAL_LINKS);
-const SINGLE_LANE_ROADS = [NORTHWEST_APPROACH, "road-osm-300m-primary-way-466671836-ff4216d06e"];
+const SINGLE_LANE_ROADS = [NORTHWEST_APPROACH, EASTERN_CARRIAGEWAY];
 // G1 normalizes carriageway widths. Keep the lane counts from the corresponding OSM ways.
 export const JUNCTION_LANES: ReadonlyMap<string, 1 | 2 | 3> = new Map([
   [SINGLE_LANE_ROADS[0]!, 1],
@@ -62,6 +63,7 @@ export function junctionTrafficRoads(world: WorldData): RoadSegment[] {
 export const PLATFORM_HALF_WIDTH = 2.7;
 export const BED_HALF_WIDTH = 1;
 export const SHELTER = {
+  deck: 0.19,
   bench: { center: -0.69, width: 3.04, back: -0.73, front: -0.13 },
   board: { center: 1.56, width: 1.39, back: -0.94, front: -0.61 },
   post: { offset: 2.34, width: 0.34, back: -0.99, front: -0.61 },
@@ -101,7 +103,22 @@ export function clearCrossingLandings(
   const [inside, outside] = approaches[0];
   const dx = outside[0] - inside[0];
   const dz = outside[1] - inside[1];
-  const step = 0.45 / Math.hypot(dx, dz);
+  const length = Math.hypot(dx, dz);
+  const alongX = dx / length;
+  const alongZ = dz / length;
+  const rack = shop
+    ? plan.props
+        .filter(
+          (item) =>
+            item.kind === "parked_motorbike" &&
+            item.origin === "estimated_procedural" &&
+            pointInPolygon(item.position, shop, 0.32),
+        )
+        .sort(
+          (a, b) =>
+            (b.position[0] - a.position[0]) * alongX + (b.position[1] - a.position[1]) * alongZ,
+        )
+    : [];
   // The two footways are digitised in opposite directions. Use the same east-to-west frame.
   const crossings = [south, farSouth].map((path) => {
     const [east, west] = path[0]![0] > path[1]![0] ? [path[0]!, path[1]!] : [path[1]!, path[0]!];
@@ -113,14 +130,19 @@ export function clearCrossingLandings(
   ): T {
     if (item.origin !== "estimated_procedural") return item;
     const [x, z] = item.position;
-    if (
-      shop &&
-      "kind" in item &&
-      item.kind === "parked_motorbike" &&
-      pointInPolygon(item.position, shop)
-    ) {
-      // Shift the whole row along the kerb, away from the double door.
-      return { ...item, position: [x + dx * step, z + dz * step] };
+    if ("kind" in item && item.kind === "parked_motorbike") {
+      const slot = rack.indexOf(item);
+      if (slot !== -1) {
+        const [startX, startZ] = rack[0]!.position;
+        const along = 0.42 - 0.74 * slot;
+        return {
+          ...item,
+          position: [
+            startX + alongX * along - alongZ * 0.05,
+            startZ + alongZ * along + alongX * 0.05,
+          ],
+        };
+      }
     }
     for (const { east, length, ux, uz } of crossings) {
       const along = (x - east[0]) * ux + (z - east[1]) * uz;

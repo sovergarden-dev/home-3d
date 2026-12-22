@@ -15,6 +15,7 @@ export const SITE_CONFIG = {
   defaultWeather: "sunny" as const,
   defaultViewMode: "diorama" as const,
   heroCenter: [0, 0] as Position2,
+  districtRadius: 300,
   timePresets: [
     { key: "noon" as const, minutes: 930, labelVi: "Chiều", labelEn: "Afternoon" },
     { key: "night" as const, minutes: 1170, labelVi: "Tối", labelEn: "Evening" },

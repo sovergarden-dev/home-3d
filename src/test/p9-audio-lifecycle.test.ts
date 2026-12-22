@@ -115,6 +115,24 @@ afterEach(() => {
 });
 
 describe("P9 audio lifecycle", () => {
+  it("raises the engine pitch on approach and lowers it on departure", () => {
+    const context = new FakeContext();
+    const audio = createDemoAudio({
+      audioContextFactory: () => context as unknown as AudioContext,
+    });
+    audios.push(audio);
+    audio.set(true, false, { fixture: false });
+    audio.gesture();
+    const play = (speed: number) => {
+      expect(audio.passby({ position: [10, 0, 0], velocity: [speed, 0, 0], kind: "scooter" })).toBe(
+        true,
+      );
+      return context.oscillators.at(-1)!.frequency.value;
+    };
+    expect(play(-6)).toBeGreaterThan(play(6));
+    expect(play(-6)).toBeGreaterThan(play(-2));
+  });
+
   it("is lazy, has no listener/node leak across repeated on/off, and pauses on pagehide", () => {
     const factory = vi.fn(() => new FakeContext() as unknown as AudioContext);
     const audio = createDemoAudio({ audioContextFactory: factory });

@@ -44,6 +44,27 @@ describe("GPU frame queue", () => {
     expect(fence.busy()).toBe(false);
   });
 
+  it("spaces mobile draws while a second frame is in flight and releases both markers", () => {
+    const gl = syncContext();
+    const fence = createFrameFence(gl, 2);
+    const first = { id: 1 };
+    const second = { id: 2 };
+    gl.fenceSync.mockReturnValueOnce(first).mockReturnValueOnce(second);
+    gl.clientWaitSync.mockReturnValue(gl.TIMEOUT_EXPIRED);
+    fence.submitted(100);
+    expect(fence.busy(111)).toBe(true);
+    expect(fence.busy(122)).toBe(true);
+    expect(fence.busy(133)).toBe(false);
+    fence.submitted(133);
+    expect(fence.busy(166)).toBe(true);
+    expect(gl.clientWaitSync).toHaveBeenLastCalledWith(first, 0, 0);
+    gl.clientWaitSync.mockReturnValue(0x911c);
+    expect(fence.busy(177)).toBe(false);
+    fence.clear();
+    expect(gl.deleteSync.mock.calls).toEqual([[first], [second]]);
+    expect(fence.busy(188)).toBe(false);
+  });
+
   it("allows drawing after a failed wait, a lost context or an unavailable fence", () => {
     const gl = syncContext();
     const fence = createFrameFence(gl);

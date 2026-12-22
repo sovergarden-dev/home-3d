@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import type { SurfaceGeometry } from "@/world/schema";
+import type { Building, SurfaceGeometry } from "@/world/schema";
 import { footprintWalls } from "./houseGeometry";
 
 type Disposable = { dispose: () => void };
@@ -44,6 +44,10 @@ export function resolveOutwardFace(
   return best;
 }
 
+export function resolveEastRowFace(building: Building) {
+  return resolveOutwardFace(building.parts?.[0]?.geometry ?? building.geometry, -1, 0);
+}
+
 export function pushFaceBox(
   list: DetailBox[],
   face: FaceFrame,
@@ -70,6 +74,43 @@ export function pushFaceBox(
   });
 }
 
+export function pointOnFace(face: FaceFrame, along: number, out: number) {
+  return new THREE.Vector2(
+    face.midX + face.ex * along + face.nx * out,
+    face.midZ + face.ez * along + face.nz * out,
+  );
+}
+
+export function addWallAcUnit(details: DetailBox[], face: FaceFrame, along: number, y: number) {
+  pushFaceBox(details, face, along, y, 0.01, 0.28, 0.72, 0.5, "#e2e6e9");
+  pushFaceBox(details, face, along - 0.12, y, 0.27, 0.3, 0.34, 0.34, "#2d353b");
+}
+
+export function entranceTrim(face: FaceFrame, details: DetailBox[], y: number, width: number) {
+  const half = width / 2;
+  for (const side of [-1, 1]) {
+    const edge = side * (half - 0.035);
+    pushFaceBox(details, face, edge, y + 1.28, 0.01, 0.25, 0.07, 2.56, "#777368");
+    pushFaceBox(details, face, edge, y + 1.28, 0.25, 0.274, 0.056, 2.56, "#ddd5bd");
+    pushFaceBox(details, face, edge, y + 0.24, 0.23, 0.29, 0.082, 0.48, "#807964");
+  }
+  pushFaceBox(details, face, 0, y + 0.024, 0.02, 0.32, width, 0.048, "#8c8270");
+  for (let i = -2; i <= 2; i++) {
+    pushFaceBox(
+      details,
+      face,
+      (width * i) / 5,
+      y + 0.055,
+      0.12,
+      0.34,
+      width / 5 - 0.007,
+      0.028,
+      i % 2 ? "#beb3a0" : "#c7bba7",
+    );
+  }
+  pushFaceBox(details, face, 0, y + 0.071, 0.32, 0.336, width, 0.009, "#e4dbc8");
+}
+
 export function addShopDisplay(
   details: DetailBox[],
   face: FaceFrame,
@@ -91,18 +132,27 @@ export function addShopDisplay(
     pushFaceBox(details, face, x, 2.33, front, front + 0.03, bay * 0.9, 0.19, "#dbc99b");
     for (let row = 0; row < 3; row++) {
       const height = 0.19 + ((i + row) % 3) * 0.075;
-      const color = finishes[(i * 2 + row) % finishes.length]!;
-      pushFaceBox(
-        details,
-        face,
-        x,
-        0.64 + row * 0.5 + height / 2,
-        front,
-        front + 0.08,
-        bay * 0.65,
-        height,
-        color,
-      );
+      const count = 2 + ((i + row) % 3);
+      const pitch = (bay - 0.09) / count;
+      for (let j = 0; j < count; j++) {
+        const color = finishes[(i * 2 + row + j) % finishes.length]!;
+        const centre = x + (j - (count - 1) / 2) * pitch;
+        const h = height * (1 - ((j + row) % 3) * 0.11);
+        const depth = front + 0.085 + 0.01 * (j % 3);
+        const base = 0.64 + row * 0.5;
+        pushFaceBox(details, face, centre, base + h / 2, front, depth, pitch * 0.9, h, color);
+        pushFaceBox(
+          details,
+          face,
+          centre,
+          base + h * 0.65,
+          depth,
+          depth + 0.006,
+          pitch * 0.61,
+          h * 0.23,
+          "#e7d8bc",
+        );
+      }
     }
   }
   for (let i = 0; i <= 3; i++) {

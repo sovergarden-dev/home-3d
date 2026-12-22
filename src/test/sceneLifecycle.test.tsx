@@ -21,7 +21,7 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 vi.mock("@/components/overlay/PrivateWorldPanel", () => ({ PrivateWorldPanel: () => null }));
 vi.mock("@/engine/demoScene", () => ({
-  createDemoScene: (host: HTMLElement, marker: HTMLElement, onLost: () => void) => {
+  createDemoScene: (host: HTMLElement, onLost: () => void) => {
     runtime.losses.push(onLost);
     const canvas = document.createElement("canvas");
     canvas.tabIndex = 0;

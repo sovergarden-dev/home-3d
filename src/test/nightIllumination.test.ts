@@ -29,6 +29,13 @@ describe("night illumination and sky dome (Wave 5A)", () => {
 
     layer.setNight(true);
     expect(layer.group.visible).toBe(true);
+    const colors = mesh!.instanceColor!;
+    const evening = colors.array.slice();
+    layer.setNight(true, 120);
+    expect(colors.getX(0)).toEqual(evening[0]);
+    expect(colors.getX(1)).toBeLessThan(evening[3]! / 4);
+    layer.setNight(true, 1200);
+    expect(colors.array).toEqual(evening);
     layer.setNight(false);
     expect(layer.group.visible).toBe(false);
 

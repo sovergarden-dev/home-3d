@@ -69,6 +69,65 @@ test("fixed-home shell exposes only the supported controls and build identity", 
   expect(externalRequests).toEqual([]);
 });
 
+test("hides the whole interface until a tap or Escape without resetting the camera", async ({
+  page,
+}) => {
+  await openHome(page);
+  const scene = page.getByTestId("demo-scene");
+  const canvas = scene.locator("canvas");
+  const hide = page.getByRole("button", { name: "Ẩn giao diện", exact: true });
+  await expect(page.getByTestId("world-center-marker")).toHaveCount(0);
+  await hide.click();
+  await expect(canvas).toBeFocused();
+  await expect(
+    page.locator("main button:visible, main a:visible, [data-testid=scene-hint]:visible"),
+  ).toHaveCount(0);
+  await page.mouse.move(240, 250);
+  await page.mouse.down();
+  await page.mouse.move(300, 270, { steps: 5 });
+  await page.mouse.move(240, 250, { steps: 5 });
+  await page.mouse.up();
+  await expect(hide).toBeHidden();
+  await canvas.click();
+  await expect(hide).toBeVisible();
+  await expect(page.locator(".h6-feature-inspector")).toHaveCount(0);
+  await page.getByRole("radio", { name: "Mặt bằng", exact: true }).click();
+  await expect(scene).toHaveAttribute("data-labels-visible", "true");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(scene).toHaveAttribute("data-detail-tier", "low");
+  await expect(scene).toHaveAttribute("data-life-agents", "60");
+  await page.setViewportSize({ width: 844, height: 390 });
+  const controls = page.locator(".h6-map-controls");
+  await expect(controls).toBeInViewport({ ratio: 1 });
+  await expect(scene).toHaveAttribute("data-detail-tier", "low");
+  await expect(scene).toHaveAttribute("data-life-agents", "60");
+  await expect(hide).toBeInViewport({ ratio: 1 });
+  await hide.click();
+  await expect(scene).toHaveAttribute("data-labels-visible", "false");
+  await page.keyboard.press("Escape");
+  await expect(scene).toHaveAttribute("data-labels-visible", "true");
+  await page.setViewportSize({ width: 568, height: 320 });
+  await canvas.focus();
+  for (let i = 0; i < 9; i++) await page.keyboard.press("+");
+  await expect(scene).toHaveAttribute("data-plan-visible-vertical-span-metres", "60");
+  await page.getByTestId("scene-extras-toggle").click();
+  await page.getByRole("button", { name: "Vừa", exact: true }).click();
+  await expect(scene).toHaveAttribute("data-detail-tier", "mid");
+  await expect(scene).toHaveAttribute("data-life-agents", "60");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("scene-extras-toggle")).toBeFocused();
+  await page.getByRole("radio", { name: "Đi bộ", exact: true }).click();
+  await hide.click();
+  await page.keyboard.down("Escape");
+  await expect(hide).toBeVisible();
+  await page.keyboard.down("Escape");
+  await page.keyboard.up("Escape");
+  await expect(page.locator("main")).toHaveAttribute("data-view-mode", "walk");
+  await page.keyboard.press("Escape");
+  await expect(page.locator("main")).toHaveAttribute("data-view-mode", "diorama");
+  await expect(canvas).toHaveCount(1);
+});
+
 test("time, weather, camera and language controls update the fixed-home view", async ({ page }) => {
   await openHome(page);
   await page.getByRole("radio", { name: "Tối", exact: true }).click();
@@ -159,6 +218,7 @@ test("portrait and short-landscape layouts keep all overlays in bounds and non-o
   ) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 
   for (const viewport of [
+    { width: 320, height: 568 },
     { width: 390, height: 844 },
     { width: 740, height: 390 },
     { width: 568, height: 320 },
@@ -178,6 +238,10 @@ test("portrait and short-landscape layouts keep all overlays in bounds and non-o
       };
       return {
         viewport: { width: innerWidth, height: innerHeight },
+        coverage: [...document.querySelectorAll("main .glass")].reduce((area, item) => {
+          const box = item.getBoundingClientRect();
+          return area + (box.width * box.height) / (innerWidth * innerHeight);
+        }, 0),
         info: rect(".h6-top-info")!,
         actions: rect(".h6-top-actions")!,
         mapControls: rect(".h6-map-controls")!,
@@ -208,6 +272,7 @@ test("portrait and short-landscape layouts keep all overlays in bounds and non-o
       };
     });
     expect(result.info.left).toBeGreaterThanOrEqual(0);
+    expect(result.coverage).toBeLessThan(0.25);
     expect(result.actions.right).toBeLessThanOrEqual(result.viewport.width);
     expect(result.info.right).toBeLessThanOrEqual(result.actions.left);
     expect(result.dock.left).toBeGreaterThanOrEqual(0);

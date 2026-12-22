@@ -1,4 +1,6 @@
 import * as THREE from "three";
+import type { StreetCanopy } from "../world/streetWeather";
+import { createTireTracks, rainVertexShader } from "./rain";
 export type AtmosphereWeather = "sunny" | "cloudy" | "rain" | "storm";
 export type AtmosphereFestival =
   "normal" | "tet" | "midautumn" | "christmas" | "reunification" | "national";
@@ -231,6 +233,8 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
   rainGeometry.setAttribute("aStreak", new THREE.BufferAttribute(rainStreaks, 4));
   const rainDayTint = new THREE.Color("#e6f2fa");
   const rainNightTint = new THREE.Color("#c4ddf5");
+  const coverBounds = Array.from({ length: 4 }, () => new THREE.Vector4());
+  const coverAxis = Array.from({ length: 4 }, () => new THREE.Vector3());
   const rainMaterial = material(
     new THREE.ShaderMaterial({
       transparent: true,
@@ -244,8 +248,11 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
         boxSpan: { value: rainBoxSpan },
         intensity: { value: 0.65 },
         tint: { value: rainDayTint.clone() },
+        coverBounds: { value: coverBounds },
+        coverAxis: { value: coverAxis },
+        coverCount: { value: 0 },
       },
-      vertexShader: `attribute vec4 aStreak;uniform float time;uniform float windX;uniform float windZ;uniform float boxHeight;uniform float boxSpan;uniform float intensity;varying float vAlpha;void main(){float h=mod(position.y-time*aStreak.y,boxHeight);float halfSpan=boxSpan*0.5;float dx=mod(position.x+time*windX+halfSpan,boxSpan)-halfSpan;float dz=mod(position.z+time*windZ+halfSpan,boxSpan)-halfSpan;vec3 vel=normalize(vec3(-windX,aStreak.y,-windZ));vec3 worldPos=vec3(dx,h,dz)+vel*(aStreak.z*aStreak.x*mix(0.85,1.3,intensity));vec4 mvPosition=modelViewMatrix*vec4(worldPos,1.0);float heightFade=smoothstep(0.0,2.0,h)*(1.0-smoothstep(boxHeight-4.0,boxHeight,h));float distFade=1.0-smoothstep(140.0,320.0,-mvPosition.z);float endTaper=mix(1.0,0.25,aStreak.x);vAlpha=aStreak.w*heightFade*distFade*endTaper;gl_Position=projectionMatrix*mvPosition;}`,
+      vertexShader: rainVertexShader,
       fragmentShader: `uniform float opacity;uniform vec3 tint;varying float vAlpha;void main(){if(vAlpha*opacity<0.01)discard;gl_FragColor=vec4(tint,vAlpha*opacity);}`,
     }),
   );
@@ -253,6 +260,10 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
   rain.name = "rain-particles";
   rain.frustumCulled = false;
   group.add(rain);
+  const tracks = createTireTracks(options.tier === "low" ? 96 : 256);
+  geometry(tracks.mesh.geometry);
+  material(tracks.mesh.material);
+  group.add(tracks.mesh);
 
   const puddleCount = 14;
   const puddleMaterial = material(
@@ -384,7 +395,7 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
   skyDomeMat.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader.replace(
       "#include <project_vertex>",
-      "#include <project_vertex>\ngl_Position.z = gl_Position.w * 0.999999;",
+      "transformed += cameraPosition - modelMatrix[3].xyz;\n#include <project_vertex>\ngl_Position.z = gl_Position.w * 0.999999;",
     );
   };
   skyDomeMat.customProgramCacheKey = () => "sky-dome-far-plane";
@@ -670,6 +681,7 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
     const storm = state.weather === "storm";
     activeRain = wet;
     rain.visible = wet;
+    tracks.mesh.visible = wet;
     rainGeometry.setDrawRange(0, (storm ? streakCount : Math.floor(streakCount * 0.75)) * 2);
     rainMaterial.uniforms["opacity"]!.value = storm ? 0.92 : 0.78;
     rainMaterial.uniforms["intensity"]!.value = storm ? 1.0 : 0.65;
@@ -952,6 +964,7 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
     materials.forEach((m) => m.dispose());
     puddles.dispose();
     rings.dispose();
+    tracks.mesh.dispose();
     group.clear();
   };
   const invalidateWorld = () => {
@@ -960,13 +973,42 @@ export function createAtmosphereLayer(options: AtmosphereLayerOptions) {
   const setSunDistance = (distance: number) => {
     sunDistance = Number.isFinite(distance) && distance >= 100 ? distance : 100;
   };
+  function primeRain(draw: () => void) {
+    // Some mobile drivers defer shader linking and buffer uploads until a real draw.
+    const hidden = [rain, puddles, rings, tracks.mesh].filter((effect) => !effect.visible);
+    const trackCount = tracks.mesh.count;
+    for (const effect of hidden) {
+      effect.visible = true;
+      effect.material.colorWrite = false;
+    }
+    if (hidden.includes(tracks.mesh)) tracks.mesh.count = 1;
+    try {
+      draw();
+    } finally {
+      tracks.mesh.count = trackCount;
+      for (const effect of hidden) {
+        effect.visible = false;
+        effect.material.colorWrite = true;
+      }
+    }
+  }
   return {
     group,
     update,
     tick,
     warm,
+    primeRain,
     invalidateWorld,
     setSunDistance,
+    syncTireTracks: tracks.sync,
+    setCanopies(covers: readonly StreetCanopy[]) {
+      const count = Math.min(covers.length, coverBounds.length);
+      for (let i = 0; i < count; i++) {
+        coverBounds[i]!.copy(covers[i]!.bounds);
+        coverAxis[i]!.copy(covers[i]!.axis);
+      }
+      rainMaterial.uniforms["coverCount"]!.value = count;
+    },
     markOptionChanged: () => undefined,
     dispose,
     get rainVisible() {

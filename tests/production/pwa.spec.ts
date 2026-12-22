@@ -30,6 +30,8 @@ test("production registers only in the top-level page; offline cache contains ow
     return requests.map((request) => new URL(request.url).pathname + new URL(request.url).search);
   });
   expect(paths.length).toBeGreaterThan(10);
+  const workers = paths.filter((path) => /^\/assets\/homeStreets\.worker-[\w-]+\.js$/.test(path));
+  expect(workers).toHaveLength(1);
   expect(
     paths.every(
       (path) =>

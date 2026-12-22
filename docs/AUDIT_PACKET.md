@@ -2,6 +2,14 @@
 
 ## Hiện trạng
 
+Mốc đã hợp nhất gần nhất là [PR #69](https://github.com/sovergarden-dev/home-3d/pull/69) tại `c88b0b7dee24ee5e382d1df447a9de18b98991fb`. Các biên nhận sau PR #58, gồm kết quả riêng của CI trước và sau hợp nhất, nằm trong [nhật ký dự án](CODEX_LOG.md). Các thay đổi tiếp theo trên nhánh phát triển đang được kiểm chứng cục bộ. Khảo sát thực địa và mô hình kiến trúc sư còn chờ chủ dự án cung cấp. [Phiếu khảo sát](T5_SURVEY.md)
+
+Bản sa bàn tròn có [số đo sau PR #69](CODEX_LOG.md#sa-bàn-tròn-và-tuyến-đi-bộ-21122026). Đã đo 24 kịch bản trên máy tính và hai lượt chạy liên tục hơn 30 phút. Lượt cuối gồm mẫu đầu và 39 vòng tiếp theo, đỉnh tăng heap 4,10%. Dữ liệu này gắn với nhánh cục bộ đang sửa. Các mốc theo SHA ở những phần dưới đây là biên nhận lịch sử.
+
+Trước lần sửa cách cấp lượt mới nhất, tổng tác nhân đứng quá hai phút giảm từ 12 xuống 4 ở mật độ mặc định và từ 21 xuống 6 ở mật độ 3,5. Tổng thời gian chờ sau 30 giây tăng 5,3% ở mật độ mặc định. Hiệu quả của lần sửa mới nhất ở trạng thái `NOT_VERIFIED`. Trên máy tính, góc Toàn khu khi mưa giảm 32.988 tam giác. Mốc Android 30 FPS còn chờ kiểm chứng. [Hàng chờ](CODEX_LOG.md#hai-nút-rẽ-liền-nhau-và-nhà-chờ) · [Đồ họa](CODEX_LOG.md#chi-tiết-khi-thu-nhỏ-sa-bàn) · [Android ở bản trước](CODEX_LOG.md#mở-khu-phố-qua-usb-và-giả-lập-4g)
+
+## Mốc kiểm định lịch sử tới PR #58
+
 `READY_FOR_FINAL_AUDIT` — cập nhật ngày 17/12/2026 sau chuỗi nâng cấp khu phố `300 m` và hoàn thiện kỹ thuật/mỹ thuật **PR #50 → #58**: gói dữ liệu chuẩn bán kính `300 m` (`3b02f761…19c7`) với **`138` tuyến đường OSM**, **`931` công trình nguồn** (`15` khảo sát cụm tâm + `368` OSM + `7` Overture `ODbL 1.0` + `541` Google Open Buildings `CC BY 4.0`), **`916` khối dựng cao ước lượng**, **`116` khối lấp nền (`estimated_infill`)** và **`413` đoạn vỉa hè nổi suy luận**; kiến trúc nhà phố Sài Gòn (`PR #56`), cắt mái theo polygon thật + picking lưới không gian AABB 3D + trần DPR theo bậc (`PR #57`), nền bê tông màu đỉnh `1.352` tam giác + chân tường AO + tường hông kẹp span + quầng sáng phố đêm `fog: false` + xoay tán cây theo toàn ID + HUD gọn SHA & hướng mở đầu `Đi bộ` (`PR #58`). Nhánh `origin/main` tới **PR #58** đạt **`e4e55451c66d4f3bf14c974dafac1ec1aa58d748`** (`PR CI 49856300062` **PASS 4/4** WebKit H6 `+3,24 %`, `main CI 49859536306` **PASS 4/4** WebKit H6 **`−17,83 %`**). Các mốc đóng băng lịch sử trước đó vẫn bất biến và không bị dịch chuyển: tag ứng dụng `audit/2026-11-11` (`087884e14bd2364542aa785387ae3f7f8d9e0add` → `e4a9b9b3b45680d56ba1415965ad85f3e9a0e1fa`, PR #22) và tag biên nhận `audit/2026-11-11-receipts` (`5ded3f26b88866ed1d4a48e7ae8c22fef260bd92` → `6e6348694e2aa939eeb82b288662f4b0e6403510`, PR #23). Chủ sở hữu cần kiểm tra Preview và bấm Publish cập nhật `nhacvl.lovable.app` sau khi merge; chưa deploy Cloudflare; hiện trạng thực địa giữ `REAL_WORLD_NOT_VERIFIED`.
 
 ## Vạch đích §7 — Điều kiện hoàn tất
@@ -79,7 +87,7 @@
 
 ## Kết quả test tích hợp, CI 3 trình duyệt và Windows (§8.3)
 
-### Xác minh hiện hành tới PR #58 (`8296d3c` → merge `e4e5545` — 17/12/2026)
+### Xác minh lịch sử tới PR #58 (`8296d3c` → merge `e4e5545` — 17/12/2026)
 
 - Trên head `8296d3c39dd4880bbf4eda0eebc30a833ccfffdb` (`harnessTreeClean: true`): `tsc --noEmit` + ESLint `0` lỗi/`0` cảnh báo; Vitest **`85/85` tệp (`808/808` bài pass)**, v8 coverage **`88,75 %` statements / `83,50 %` branches / `98,79 %` functions / `89,89 %` lines**; bài hiệu năng CPU P9 `1/1` pass (`200` tác nhân `p50 = 0,623 ms` / `p95 = 1,415 ms`, `300 m` `p50 = 2,055 ms` / `p95 = 4,156 ms`); pipeline **`281` pass / `2` skip Windows POSIX / `0` fail** (`3.495` assertions); production build + `check:bundle` đạt vỏ JS gzip-9 **`136.299 / 250.000 B`** (`MET`, `24` PWA assets); Workerd private runtime **4/4**; PWA production **5/5**; `SCENE_BUDGET_ENFORCE=1` **`52` draw calls / `139.703` tam giác** (`desktop-1440x900`) và **`52` draw calls / `123.815` tam giác** (`phone-390x844`).
 - Vòng đời bộ nhớ SPA 20 chu kỳ (`scripts/h6-lifecycle-memory.mjs` trên `8296d3c`): **PASS** (`cycle-5 → cycle-20`: `Documents: 0`, `Nodes: 0` [`272 → 272`], `JSEventListeners: 0` [`230 → 230`], `JSHeapUsedSize: +1,63 MB ≤ 4,0 MB`).

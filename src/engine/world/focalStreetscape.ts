@@ -1,4 +1,6 @@
 import * as THREE from "three";
+import { FOCAL_HOME_ID } from "@/world/homeNeighborhood";
+import { addHomeDetails, planFocalHome } from "./focalHome";
 import { resolveTrafficSignalPhase, type TrafficSignalPhase } from "@/engine/life/simulation";
 import { surfaceCentroid } from "@/world/geometry";
 import type { SurfaceGeometry, WorldData } from "@/world/schema";
@@ -23,17 +25,19 @@ import {
 } from "./easternFrontages";
 import { addLandmarkSigns, type EntranceLight, type LandmarkSign } from "./landmarkSigns";
 import {
+  addWallAcUnit,
   createSignCanvasTexture,
   pushFaceBox,
   resolveOutwardFace,
   type DetailBox,
-  type FaceFrame,
 } from "./focalDetails";
 import { assessWallHeight } from "@/world/wallHeight";
 import { addIntersectionInfill } from "./intersectionInfill";
+import { addStreetFinishes } from "./streetFinishes";
+import { SHOP_AWNING_HEIGHT } from "./streetWeather";
 
 export const HANDCRAFTED_FOCAL_BUILDING_IDS = new Set([
-  "building-focal-home",
+  FOCAL_HOME_ID,
   "building-focal-corner-ne",
   "building-focal-north-orange",
   "building-focal-north-awning",
@@ -143,12 +147,31 @@ function buildLanternInstancedMesh(
   items: readonly LanternItem[],
   disposables: Disposable[],
 ): { mesh: THREE.InstancedMesh; material: THREE.MeshLambertMaterial } {
-  const geo = new THREE.SphereGeometry(0.5, 6, 4);
+  const geo = new THREE.SphereGeometry(0.5, 24, 12);
+  const position = geo.getAttribute("position");
+  const colors = new Float32Array(position.count * 3);
+  for (let i = 0; i < position.count; i++) {
+    const rib = (i % 25) % 3 === 0;
+    const radius = rib ? 0.966 : 1;
+    position.setX(i, radius * position.getX(i));
+    position.setZ(i, radius * position.getZ(i));
+    const paper = (rib ? 0.77 : 1) * (1 - 1.45 * position.getY(i) ** 2);
+    colors.fill(paper, 3 * i, 3 * i + 3);
+  }
+  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
   const material = new THREE.MeshLambertMaterial({
     color: "#ffffff",
-    emissive: "#ff7b29",
-    emissiveIntensity: 0.4,
+    vertexColors: true,
+    emissive: "#ffe2b6",
+    emissiveIntensity: 0.2,
   });
+  material.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "#include <emissivemap_fragment>",
+      "totalEmissiveRadiance *= diffuseColor.rgb + vec3(0.05, 0.047, 0.009);",
+    );
+  };
   const mesh = new THREE.InstancedMesh(geo, material, items.length);
   mesh.name = "focal-streetscape:lanterns";
   mesh.castShadow = false;
@@ -298,11 +321,6 @@ function addMultiStoryShophouse(
   }
 }
 
-function addWallAcUnit(details: DetailBox[], face: FaceFrame, along: number, y: number) {
-  pushFaceBox(details, face, along, y, 0.01, 0.28, 0.72, 0.5, "#e2e6e9");
-  pushFaceBox(details, face, along - 0.12, y, 0.27, 0.3, 0.34, 0.34, "#2d353b");
-}
-
 function addRooftopEquipment(
   details: DetailBox[],
   x: number,
@@ -415,10 +433,14 @@ export function createFocalStreetscape(
   landmarks: FocalLandmarks | null = null,
   infill?: UrbanInfillPlan | null,
   pavingTexture?: THREE.Texture | null,
+  wind?: THREE.Vector2,
+  home = planFocalHome(world, landmarks),
 ): FocalStreetscapeBundle | null {
+  if (!home && !landmarks) return null;
   const byId = new Map(world.buildings.map((building) => [building.localId, building]));
-  const home = byId.get("building-focal-home");
-  if (!home) return null;
+  if (landmarks) {
+    for (const [id, building] of landmarks.streetBuildings) byId.set(id, building);
+  }
 
   const group = new THREE.Group();
   group.name = "focal-streetscape";
@@ -428,65 +450,7 @@ export function createFocalStreetscape(
   const lanterns: LanternItem[] = [];
   const lenses: LensItem[] = [];
   const signs: LandmarkSign[] = [];
-  const front = resolveOutwardFace(home.parts?.[0]?.geometry ?? home.geometry, -1, 0);
-  if (front) {
-    const span = front.length - 0.22;
-    const height = home.parts?.[0]?.wallHeight ?? home.wallHeight;
-    const seam = "#657679";
-    const frame = "#c4c7bb";
-    for (const side of [-1, 1]) {
-      pushFaceBox(
-        details,
-        front,
-        side * span * 0.25,
-        1.49,
-        0.01,
-        0.13,
-        span / 2 - 0.04,
-        2.92,
-        "#758584",
-      );
-      pushFaceBox(details, front, side * 0.12, 1.16, 0.13, 0.21, 0.04, 0.37, "#3c4d50");
-      pushFaceBox(details, front, (side * span) / 2, 1.62, 0, 0.2, 0.15, 3.24, frame);
-    }
-    for (let i = -9; i <= 9; i++) {
-      pushFaceBox(details, front, (i * span) / 20, 1.5, 0.13, 0.15, 0.038, 2.86, seam);
-    }
-    for (const y of [0.22, 2.82, 3.17]) {
-      pushFaceBox(details, front, 0, y, 0, 0.17, span, 0.085, seam);
-    }
-    pushFaceBox(details, front, 0, 3.34, 0, 0.42, span + 0.24, 0.15, frame);
-    for (let i = 0; i < 6; i++) {
-      pushFaceBox(
-        details,
-        front,
-        0,
-        height - 1.3 + i * 0.16,
-        0,
-        0.12,
-        span * 0.87,
-        0.12,
-        seam,
-        0.26,
-      );
-    }
-    pushFaceBox(details, front, 0, height - 0.12, 0, 0.23, span + 0.16, 0.21, frame);
-  }
-
-  const homeRearPart = home.parts?.[1];
-  if (homeRearPart) {
-    const southWall = resolveOutwardFace(homeRearPart.geometry, 0, 1);
-    if (southWall) {
-      const wallSpan = southWall.length * 0.88;
-      pushFaceBox(details, southWall, 0, 3.55, 0.01, 0.14, wallSpan, 0.16, "#d9cfc0");
-      for (const along of [-4.2, -0.6, 3.0]) {
-        pushFaceBox(details, southWall, along, 5.2, 0.01, 0.08, 1.9, 0.95, "#314046");
-        pushFaceBox(details, southWall, along, 5.75, 0.02, 0.22, 2.05, 0.12, "#e6dfd2");
-      }
-      addWallAcUnit(details, southWall, -2.4, 4.25);
-      addWallAcUnit(details, southWall, 1.2, 4.25);
-    }
-  }
+  if (home) addHomeDetails(home, details);
 
   // 2. Corner NE yard lot (striped awning, south shutters, fascia trims, AC unit)
   const cornerNe = byId.get("building-focal-corner-ne");
@@ -583,10 +547,10 @@ export function createFocalStreetscape(
         const along = -w * 0.34 + (i * w * 0.68) / 3;
         lanterns.push({
           x: face.midX + face.ex * along + face.nx * 0.42,
-          y: 2.38,
+          y: 2.48,
           z: face.midZ + face.ez * along + face.nz * 0.42,
           sx: 0.28,
-          sy: 0.36,
+          sy: 0.3,
           sz: 0.28,
           color: i % 2 === 0 ? "#e64a35" : "#f2a93b",
         });
@@ -617,17 +581,16 @@ export function createFocalStreetscape(
         title: "SANG SÁNG",
         ground: "#f3ede0",
         ink: "#ab3529",
-        lightEntrance: true,
       });
-      pushFaceBox(details, face, 0, 2.56, 0.73, 0.82, w, 0.08, "#4a5c62");
+      pushFaceBox(details, face, 0, SHOP_AWNING_HEIGHT - 0.15, 0.73, 0.82, w, 0.08, "#4a5c62");
       for (let i = 0; i < 6; i++) {
         const along = ((i - 2.5) * w) / 6;
         lanterns.push({
           x: face.midX + face.ex * along + face.nx * 0.76,
-          y: 2.29,
+          y: SHOP_AWNING_HEIGHT - 0.375,
           z: face.midZ + face.ez * along + face.nz * 0.76,
           sx: 0.27,
-          sy: 0.33,
+          sy: 0.304,
           sz: 0.27,
           color: i % 3 === 1 ? "#f4a438" : "#e33a2c",
         });
@@ -638,7 +601,7 @@ export function createFocalStreetscape(
           details,
           face,
           along,
-          2.71,
+          SHOP_AWNING_HEIGHT,
           0.04,
           0.88,
           step * 0.94,
@@ -1003,12 +966,14 @@ export function createFocalStreetscape(
     : null;
   let streetTrees: THREE.Group | null = null;
   let recessedLights: EntranceLight[] = [];
+  let setGlazingNight: ((night: boolean) => void) | undefined;
   if (landmarks) {
     const trees: StreetTree[] = [];
     addBoulevard(landmarks.boulevard, details, foliage, signs, trees, bulbs);
     addSouthMedian(landmarks.median, details, foliage);
     addEasternFrontages(landmarks, byId, details, signs, foliage, trees);
-    streetTrees = buildStreetTrees(trees, disposables);
+    setGlazingNight = addStreetFinishes(world, landmarks, group, details, bulbs, disposables, home);
+    streetTrees = buildStreetTrees(trees, disposables, wind);
     addIntersectionFacades(landmarks, byId, details, signs, foliage);
     recessedLights = addIntersectionInfill(
       landmarks.frontages,
@@ -1018,6 +983,15 @@ export function createFocalStreetscape(
       foliage,
       bulbs,
     );
+    if (home?.light) recessedLights.push(home.light);
+    if (northAwning) {
+      const display = resolveOutwardFace(
+        northAwning.parts?.[0]?.geometry ?? northAwning.geometry,
+        -1,
+        0,
+      );
+      if (display) recessedLights.push({ face: display, width: display.length, offset: 0.325 });
+    }
     const leaves = new THREE.IcosahedronGeometry(0.5);
     const green = new THREE.MeshLambertMaterial({ flatShading: true });
     const plants = buildDetailInstancedMesh("focal-streetscape:planters", leaves, green, foliage);
@@ -1088,9 +1062,10 @@ export function createFocalStreetscape(
     streetTrees,
     setNight(night: boolean) {
       if (lanternMaterial) {
-        lanternMaterial.emissiveIntensity = night ? 2.2 : 0.4;
+        lanternMaterial.emissiveIntensity = night ? 1.9 : 0.2;
       }
       setLandmarkNight?.(night);
+      setGlazingNight?.(night);
     },
     setInspecting(inspecting: boolean) {
       group.visible = !inspecting;

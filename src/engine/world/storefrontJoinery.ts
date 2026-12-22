@@ -3,6 +3,8 @@ import { isPlanCameraZenith } from "../view/planCamera";
 import { bakeStaticParts } from "./surroundingsMeshes";
 
 type Finish = { matrix: THREE.Matrix4; color: THREE.Color };
+const SHUTTER_RAIL_WIDTH = 0.075;
+const SMALL_FIXTURE_WIDTH = 0.25;
 
 function trimOpening(
   panes: THREE.Matrix4[],
@@ -37,7 +39,7 @@ function trimOpening(
     pieces.push({ matrix: basis.clone().multiply(local), color });
   };
 
-  const rail = shutter ? 0.075 : 0.045;
+  const rail = shutter ? SHUTTER_RAIL_WIDTH : 0.045;
   const frame = new THREE.Color(shutter ? 0x485051 : 0x586367);
   const edge = new THREE.Color(shutter ? 0x919895 : 0xc5c9c3);
   const clearWidth = width - 2 * rail;
@@ -56,10 +58,12 @@ function trimOpening(
   }
 
   const enamel = paint.clone().lerp(new THREE.Color(0x8a928f), 0.11);
-  const rows = Math.round((height - 2 * rail) / 0.125);
+  const rows = Math.round((height - 2 * rail) / 0.132);
   const pitch = (height - 2 * rail) / rows;
   for (let row = 0; row < rows; row++) {
-    strip(0, -height / 2 + rail + (row + 0.5) * pitch, clearWidth, pitch * 0.89, 0.012, enamel);
+    const rise = (row + 0.5) * pitch;
+    const tint = rise < 0.52 ? enamel.clone().multiplyScalar(0.67 + 0.33 * (rise / 0.52)) : enamel;
+    strip(0, -height / 2 + rail + rise, clearWidth, pitch * 0.89, 0.012, tint);
   }
   strip(0, -(height - rail) / 2, clearWidth, rail, 0.026, frame);
 
@@ -71,9 +75,12 @@ function trimOpening(
     const grip = left + bayWidth / 2;
     const base = -height / 2 + 0.32;
     for (const side of [-1, 1]) {
-      strip(grip + side * 0.09, base, 0.026, 0.07, 0.031, frame);
+      strip(grip + side * 0.09, base, 0.026, 0.06, 0.065, frame);
+      // Either face of the authored insert can point towards the street.
+      const handle = new THREE.Matrix4().makeScale(0.21, 0.024, 0.024);
+      handle.setPosition(grip, base, side * (depth / 2 + 0.07));
+      pieces.push({ matrix: basis.clone().multiply(handle), color: edge });
     }
-    strip(grip, base, 0.19, 0.024, 0.041, edge);
   }
 }
 
@@ -227,27 +234,64 @@ function fitLanterns(
   return { spills, spillMaterial };
 }
 
-function limitPlanDrawRange(mesh: THREE.Mesh) {
+function setStreetDrawRange(
+  mesh: THREE.Mesh,
+  trimStart = mesh.geometry.getIndex()!.count,
+  smallEnd = 0,
+) {
   const geometry = mesh.geometry;
   const indices = geometry.getIndex()!;
   const normals = geometry.getAttribute("normal");
   const order = indices.array.slice();
-  let topCount = 0;
+  let start = 0;
+  let topStart = trimStart;
+  let topEnd = trimStart;
   let end = order.length;
-  // Each box triangle has a single flat normal, including the sloped awnings and vaulted roof.
+  let overviewStart = 0;
+  let overviewEnd = 0;
+  // Put upward faces on both sides of the trim boundary so each view needs one draw.
   for (let i = 0; i < indices.count; i += 3) {
+    // Small boxes fill the outer ends of the base range, leaving larger boxes contiguous.
+    if (i === smallEnd) {
+      overviewStart = start;
+      overviewEnd = topStart;
+    }
     const upward = normals.getY(indices.getX(i)) > 0;
-    if (!upward) end -= 3;
-    const offset = upward ? topCount : end;
+    let offset: number;
+    if (i < trimStart) {
+      if (upward) topStart -= 3;
+      offset = upward ? topStart : start;
+      if (!upward) start += 3;
+    } else {
+      if (!upward) end -= 3;
+      offset = upward ? topEnd : end;
+      if (upward) topEnd += 3;
+    }
     order[offset] = indices.getX(i);
     order[offset + 1] = indices.getX(i + 1);
     order[offset + 2] = indices.getX(i + 2);
-    if (upward) topCount += 3;
   }
   indices.array.set(order);
-  mesh.onBeforeRender = (_renderer, _scene, camera) => {
-    const plan = camera instanceof THREE.OrthographicCamera && isPlanCameraZenith(camera);
-    geometry.setDrawRange(0, plan ? topCount : indices.count);
+  const hasDetail = trimStart < indices.count || smallEnd > 0;
+  if (hasDetail) geometry.computeBoundingBox();
+  mesh.onBeforeRender = (renderer, _scene, camera) => {
+    if (camera instanceof THREE.OrthographicCamera && isPlanCameraZenith(camera)) {
+      geometry.setDrawRange(topStart, topEnd - topStart);
+      return;
+    }
+    if (hasDetail && camera instanceof THREE.PerspectiveCamera) {
+      const focalPixels = (renderer.domElement.height * camera.projectionMatrix.elements[5]) / 2;
+      const distance = geometry.boundingBox!.distanceToPoint(camera.position);
+      if (distance > 2 * focalPixels * SMALL_FIXTURE_WIDTH) {
+        geometry.setDrawRange(overviewStart, overviewEnd - overviewStart);
+        return;
+      }
+      if (distance > focalPixels * SHUTTER_RAIL_WIDTH) {
+        geometry.setDrawRange(0, trimStart);
+        return;
+      }
+    }
+    geometry.setDrawRange(0, indices.count);
   };
 }
 
@@ -271,7 +315,7 @@ export function bakeStreetBatch(
   mesh.name = source.name;
   mesh.userData = source.userData;
   mesh.raycast = () => {};
-  if (source.geometry instanceof THREE.BoxGeometry) limitPlanDrawRange(mesh);
+  if (source.geometry instanceof THREE.BoxGeometry) setStreetDrawRange(mesh);
   source.parent.add(mesh);
   source.removeFromParent();
   disposables.push(geometry);
@@ -281,16 +325,28 @@ function addLandmarkBoxes(
   street: THREE.Group,
   box: THREE.BufferGeometry,
   parts: Finish[],
+  trim: Finish[],
   disposables: { dispose(): void }[],
 ) {
-  const geometry = bakeStaticParts(box, parts);
+  const size = new THREE.Vector3();
+  const small: Finish[] = [];
+  const large: Finish[] = [];
+  for (const part of parts) {
+    const { x, y, z } = size.setFromMatrixScale(part.matrix);
+    const longest = Math.max(x, y, z);
+    const width = x + y + z - longest - Math.min(x, y, z);
+    if (width <= SMALL_FIXTURE_WIDTH && longest <= 3) small.push(part);
+    else large.push(part);
+  }
+  const geometry = bakeStaticParts(box, small.concat(large, trim));
   if (!geometry) return;
   const material = new THREE.MeshLambertMaterial({ vertexColors: true });
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = "focal-streetscape:landmark-boxes";
   mesh.userData["nonPickable"] = true;
   mesh.raycast = () => {};
-  limitPlanDrawRange(mesh);
+  const boxIndices = box.getIndex()!.count;
+  setStreetDrawRange(mesh, parts.length * boxIndices, small.length * boxIndices);
   street.add(mesh);
   disposables.push(geometry, material);
 }
@@ -305,6 +361,7 @@ export function addStorefrontJoinery(street: THREE.Group, disposables: { dispose
   const paint = new THREE.Color();
   const sourceDetailCount = panels.userData["sourceDetailCount"] ?? panels.count;
   const landmarkBoxes: Finish[] = [];
+  const landmarkTrim: Finish[] = [];
   let sourcePaneCount = 0;
   for (let i = 0; i < panels.count; i++) {
     panels.getMatrixAt(i, matrix);
@@ -314,11 +371,11 @@ export function addStorefrontJoinery(street: THREE.Group, disposables: { dispose
       sourcePaneCount = panes.length;
     } else {
       landmarkBoxes.push({ matrix: matrix.clone(), color: paint.clone() });
-      trimOpening(panes, landmarkBoxes, matrix, paint);
+      trimOpening(panes, landmarkTrim, matrix, paint);
     }
   }
   panels.count = sourceDetailCount;
-  addLandmarkBoxes(street, panels.geometry, landmarkBoxes, disposables);
+  addLandmarkBoxes(street, panels.geometry, landmarkBoxes, landmarkTrim, disposables);
   const lanterns = street.getObjectByName("focal-streetscape:lanterns");
   const { spills, spillMaterial } =
     lanterns instanceof THREE.InstancedMesh

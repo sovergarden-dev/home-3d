@@ -1,6 +1,6 @@
 # P8 — Mở và kiểm tra không khí
 
-P8 mở rộng dock/Three.js hiện có; không thay nguồn hình học. H6 và P7 là baseline đã nhận, không sửa các branch/PR đó. P8 dùng nhánh/PR stacked riêng, không merge, Publish, deploy hoặc đổi Lovable sync.
+Lớp không khí dùng chung cảnh Three.js, đồng hồ và vòng dựng hình với [mô phỏng giao thông](P9_RUNBOOK.md). Các mục kiểm thử lịch sử bên dưới mô tả phạm vi P8 tại thời điểm bàn giao.
 
 ## Mở cục bộ
 
@@ -9,9 +9,11 @@ bun install --frozen-lockfile
 bun run dev --host 127.0.0.1 --port 4178
 ```
 
-Mở `http://127.0.0.1:4178/`. Fixture demo hư cấu mặc định không gọi thời tiết thật. Tại dock có ngày đang xem, Giờ thật/Dừng/1×/4×, các preset giờ; Weather có bốn kiểu thời tiết, mùa auto/thủ công, mức ngập mô phỏng và tắt lớp; Festival có auto hoặc sáu lựa chọn thủ công. Mùa auto quy ước tháng 5–11 mùa mưa, không phải quan trắc tại nhà. Mobile dùng chính bottom sheet hiện có, không dashboard thứ hai. Mặt bằng luôn ánh sáng/vật liệu trung tính để đọc geometry.
+Mở `http://127.0.0.1:4178/`. Trên gói khu phố, mở **Tùy chọn khác** để đổi giờ, thời tiết và đèn lễ hội. Trên điện thoại, cùng bảng này chứa các điều khiển thời gian và mật độ. Mặt bằng dùng ánh sáng trung tính để đọc hình học.
 
-Các lớp trang trí đều là minh họa không pickable, không thêm feature vào WorldData, không thêm cửa sổ/mặt tiền/cột đèn giả. Màu mùa chỉ thay presentation tán cây có sẵn; đèn ban đêm chỉ bật trên `street_light` có sẵn. Lớp nước tắt ở 0%, không phải cao độ hoặc dự báo. Không có xe/người/collision/âm thanh mới thuộc P9.
+Chọn **Toàn khu** để xem mây ở hai độ cao. Thử kéo nghiêng đến khi thấy thành sa bàn, chuyển qua hoàng hôn rồi trở lại tầm mắt. Bật Giảm chuyển động để giữ mây và tán cây đứng yên.
+
+Dùng **Dạo phố qua rạp Đại Quang** để kiểm tra mái của hai nhà chờ, mái rạp và mái hiên sọc. Mỗi hạt mưa được kiểm tra theo hướng gió và cao độ mái minh họa. Quan sát mặt đường ở góc thấp khi chuyển từ nắng sang mưa. Độ bóng thay đổi theo vị trí, vệt nước bám phía sau xe đang chạy và tán cây chuyển động theo gió. Khi bật độ tin cậy, các mái minh họa cùng vùng che mưa tương ứng được gỡ. [Chụp cùng góc qua bốn điều kiện](M3_DESKTOP_RUNBOOK.md#đo-riêng-từng-giai-đoạn)
 
 ## Ranh giới vị trí và thời tiết
 

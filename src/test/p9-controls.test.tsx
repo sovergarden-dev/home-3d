@@ -105,9 +105,21 @@ describe("P9 presentation controls", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Cao" }));
     expect(useAppStore.getState().detailTier).toBe("high");
+    expect(useAppStore.getState().trafficTier).toBe("auto");
+    fireEvent.change(screen.getByRole("combobox", { name: "Lưu lượng tối đa" }), {
+      target: { value: "mid" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "50%" }));
+    expect(useAppStore.getState()).toMatchObject({
+      detailTier: "high",
+      trafficTier: "mid",
+      lifeDensity: 0.5,
+    });
     expect(screen.getByTestId("density-tier-cycle")).toHaveAttribute("data-detail-tier", "high");
     fireEvent.click(screen.getByTestId("density-tier-cycle"));
     expect(useAppStore.getState().detailTier).toBe("low");
+    expect(useAppStore.getState().trafficTier).toBe("low");
+    expect(useAppStore.getState().lifeDensity).toBe(0.5);
     fireEvent.click(screen.getByTestId("life-quick-toggle"));
     expect(useAppStore.getState().lifeEnabled).toBe(false);
   });
@@ -147,6 +159,15 @@ describe("P9 presentation controls", () => {
     expect(runtime.active()).toBe(true);
     runtime.update(0.5, 60);
     expect(runtime.simulation.clock).toBeGreaterThan(0);
+    const observe = (frames: number, fps: number) => {
+      for (let i = 0; i < frames; i++) runtime.update(1 / fps, fps);
+      return runtime.simulation.diagnostics.tier;
+    };
+    expect(observe(15, 15)).toBe("high");
+    expect(observe(16, 15)).toBe("low");
+    expect(observe(160, 26)).toBe("low");
+    expect(observe(120, 60)).toBe("low");
+    expect(observe(181, 60)).toBe("high");
     runtime.dispose();
   });
 });

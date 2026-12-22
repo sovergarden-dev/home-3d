@@ -3,9 +3,17 @@ import { describe, expect, it } from "vitest";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing } from "@/world/enrichment/planMassing";
-import { JUNCTION_SIGNALS, SIGNAL_BASE_WIDTH } from "@/world/enrichment/focalLandmarks";
+import {
+  JUNCTION_SIGNALS,
+  planFocalLandmarks,
+  SIGNAL_BASE_WIDTH,
+} from "@/world/enrichment/focalLandmarks";
 import { segmentsIntersect, surfaceBounds } from "@/world/geometry";
 import { buildWorldMeshes } from "./buildWorldMeshes";
+import { resolveOutwardFace } from "./focalDetails";
+import { createFocalStreetscape } from "./focalStreetscape";
+import { addStorefrontJoinery } from "./storefrontJoinery";
+import { SpatialGrid } from "./streetStyling";
 
 function paintFootprint(bounds: THREE.Box3, matrix: THREE.Matrix4) {
   const center = bounds.getCenter(new THREE.Vector3()).applyMatrix4(matrix);
@@ -38,6 +46,89 @@ function visibleInScene(root: THREE.Object3D, target: THREE.Object3D): boolean {
 }
 
 describe("surveyed street openings", () => {
+  it("keeps full boxes at street level and restores them after overview and plan views", () => {
+    const street = new THREE.Group();
+    const panels = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(),
+      new THREE.MeshLambertMaterial(),
+      2,
+    );
+    panels.name = "focal-streetscape:details";
+    panels.userData["sourceDetailCount"] = 0;
+    panels.setMatrixAt(0, new THREE.Matrix4().makeScale(2, 2, 1));
+    panels.setMatrixAt(1, new THREE.Matrix4().makeScale(0.1, 1, 0.1));
+    panels.setColorAt(0, new THREE.Color("red"));
+    panels.setColorAt(1, new THREE.Color("blue"));
+    street.add(panels);
+    const disposables: { dispose(): void }[] = [panels, panels.geometry, panels.material];
+    try {
+      addStorefrontJoinery(street, disposables);
+      const mesh = street.getObjectByName("focal-streetscape:landmark-boxes");
+      if (!(mesh instanceof THREE.Mesh)) throw new Error("Missing landmark details");
+      const scene = new THREE.Scene();
+      const renderer = { domElement: { height: 800 } } as THREE.WebGLRenderer;
+      const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 2000);
+      const draw = (view: THREE.Camera) => {
+        mesh.onBeforeRender(renderer, scene, view, mesh.geometry, mesh.material, street);
+        return mesh.geometry.drawRange.count;
+      };
+      camera.position.z = 5;
+      expect(draw(camera)).toBe(72);
+      camera.position.z = 800;
+      expect(draw(camera)).toBe(36);
+      const { start, count } = mesh.geometry.drawRange;
+      for (let i = start; i < start + count; i++) {
+        const vertex = mesh.geometry.index!.getX(i);
+        expect(mesh.geometry.getAttribute("color").getX(vertex)).toBe(1);
+      }
+      const plan = new THREE.OrthographicCamera();
+      plan.rotation.x = -Math.PI / 2;
+      expect(draw(plan)).toBe(12);
+      renderer.domElement.height = 4000;
+      expect(draw(camera)).toBe(72);
+      renderer.domElement.height = 800;
+      camera.position.z = 5;
+      expect(draw(camera)).toBe(72);
+    } finally {
+      disposables.forEach((item) => item.dispose());
+    }
+  });
+
+  it("keeps the theatre pulls clear of both glazed leaves inside the walking boundary", () => {
+    const massing = planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!);
+    const plan = planFocalLandmarks(HOME_NEIGHBORHOOD, massing)!;
+    const face = resolveOutwardFace(plan.portal.geometry, 1, 0)!;
+    const disposables: { dispose(): void }[] = [];
+    try {
+      const street = createFocalStreetscape(HOME_NEIGHBORHOOD, disposables, plan)!;
+      addStorefrontJoinery(street.group, disposables);
+      const batch = street.group.getObjectByName("focal-streetscape:landmark-boxes");
+      if (!(batch instanceof THREE.Mesh)) throw new Error("Missing landmark details");
+      const material = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
+      disposables.push(material);
+      const surface = new THREE.Mesh(batch.geometry, material);
+      if (!street.theatre) throw new Error("Missing theatre shell");
+      const entrance = [surface, street.theatre];
+      const normal = new THREE.Vector3(face.nx, 0, face.nz);
+      const atHandle = (along: number) => {
+        const start = new THREE.Vector3(face.midX, 1.42, face.midZ)
+          .addScaledVector(normal, 1)
+          .addScaledVector(new THREE.Vector3(face.ex, 0, face.ez), along);
+        const ray = new THREE.Raycaster(start, normal.clone().negate());
+        return ray.intersectObjects(entrance, false).map((hit) => 1 - hit.distance);
+      };
+      for (const side of [-1, 1]) {
+        const [front, back, pane] = atHandle(side * 0.12);
+        expect(front).toBeLessThanOrEqual(plan.portal.trimDepth);
+        expect(back! - pane!).toBeGreaterThan(0.05);
+        expect(atHandle(side * 0.68)[0]).toBeCloseTo(pane!, 4);
+        expect(atHandle(side * 0.76)[0]! - pane!).toBeGreaterThan(0.04);
+      }
+    } finally {
+      disposables.forEach((item) => item.dispose());
+    }
+  });
+
   it("bakes trimmed lane markings and window frames without changing their positions or colors", () => {
     const factory = (color: string) => new THREE.MeshStandardMaterial({ color });
     const source = buildWorldMeshes(HOME_NEIGHBORHOOD, factory);
@@ -93,12 +184,13 @@ describe("surveyed street openings", () => {
     { view: "source", illustrated: false, count: 40 },
     { view: "illustrated", illustrated: true, count: 61 },
   ])("separates $view crossings from dashes", ({ illustrated, count }) => {
+    const massing = illustrated ? planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!) : null;
     const world = buildWorldMeshes(
       HOME_NEIGHBORHOOD,
       (color, roughness = 1, metalness = 0) =>
         new THREE.MeshStandardMaterial({ color, roughness, metalness }),
       "vi",
-      illustrated ? planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!) : null,
+      massing,
     );
     try {
       const stripes = world.group.getObjectByName("focal-streetscape:crossings");
@@ -149,9 +241,28 @@ describe("surveyed street openings", () => {
         expect(landings.material.polygonOffset).toBe(true);
         expect(landings.material.polygonOffsetFactor).toBe(stripes.material.polygonOffsetFactor);
         expect(landings.material.polygonOffsetUnits).toBe(stripes.material.polygonOffsetUnits);
-        const paved = (point: THREE.Vector2) => {
-          ray.set(new THREE.Vector3(point.x, 1, point.y), down);
-          return ray.intersectObject(landings).length > 0;
+        expect(landings.material.side).toBe(THREE.FrontSide);
+        const tiles = new SpatialGrid<THREE.Triangle>(2, true);
+        const geometry = landings.geometry;
+        const positions = geometry.getAttribute("position");
+        const vertex = (i: number) =>
+          new THREE.Vector3()
+            .fromBufferAttribute(positions, geometry.index?.getX(i) ?? i)
+            .applyMatrix4(landings.matrixWorld);
+        const bounds = new THREE.Box3();
+        const vertexCount = geometry.index?.count ?? positions.count;
+        for (let i = 0; i < vertexCount; i += 3) {
+          const triangle = new THREE.Triangle(vertex(i), vertex(i + 1), vertex(i + 2));
+          bounds.setFromPoints([triangle.a, triangle.b, triangle.c]);
+          tiles.insert(bounds.min.x, bounds.min.z, bounds.max.x, bounds.max.z, triangle);
+        }
+        const hit = new THREE.Vector3();
+        ray.ray.direction.copy(down);
+        const paved = ({ x, y: z }: THREE.Vector2) => {
+          ray.ray.origin.set(x, 1, z);
+          return tiles
+            .queryXZ(x, z)
+            .some(({ a, b, c }) => ray.ray.intersectTriangle(a, b, c, true, hit) !== null);
         };
         for (const { center, halfX, halfZ } of stripeFootprints) {
           for (const across of [-1, 1]) {
@@ -204,12 +315,19 @@ describe("surveyed street openings", () => {
             }
           }
         }
-        const bank = HOME_NEIGHBORHOOD.buildings.find(
-          (b) => b.localId === "building-focal-corner-nw",
+        const bank = planFocalLandmarks(HOME_NEIGHBORHOOD, massing)!.bankWing.bank;
+        const wall = resolveOutwardFace(bank.geometry, 1, 0)!;
+        const source = HOME_NEIGHBORHOOD.buildings.find(
+          (building) => building.localId === bank.localId,
         )!;
-        const { maxX: eastWall, minZ, maxZ } = surfaceBounds(bank.geometry);
-        for (let z = minZ; z < maxZ; z += 0.25) {
-          expect(paved(new THREE.Vector2(eastWall + 0.8, z))).toBe(true);
+        const eastWall = surfaceBounds(source.geometry).maxX;
+        for (let distance = 0; distance < wall.length; distance += 0.25) {
+          const along = distance - wall.length / 2;
+          const sample = new THREE.Vector2(
+            wall.midX + along * wall.ex + 0.8 * wall.nx,
+            wall.midZ + along * wall.ez + 0.8 * wall.nz,
+          );
+          expect(paved(sample), `bank approach ${distance}`).toBe(true);
         }
         const start = new THREE.Vector2(...path[0]!);
         const direction = new THREE.Vector2(...path[2]!).sub(start).normalize();
@@ -260,6 +378,8 @@ describe("surveyed street openings", () => {
         const nearest = Math.min(...north.map(({ center }) => center.x - eastWall));
         expect(nearest).toBeGreaterThan(0.6);
         expect(nearest).toBeLessThan(2.5);
+        const front = surfaceBounds(bank.geometry).maxX;
+        expect(Math.min(...north.map(({ center }) => center.x - front))).toBeGreaterThan(3.5);
         const kiosk = HOME_NEIGHBORHOOD.buildings.find(
           (b) => b.localId === "building-focal-corner-ne",
         )!;

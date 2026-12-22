@@ -278,16 +278,26 @@ export function createMetricExtrudeUVGenerator(
 
 export function paintExtrudedShellColors(
   geometry: THREE.BufferGeometry,
-  hexColor: string,
+  hexColor: string | readonly string[],
   wallHeight: number,
 ) {
   const pos = geometry.getAttribute("position");
   const norm = geometry.getAttribute("normal");
   const count = pos.count;
   const colors = new Float32Array(count * 3);
-  const base = new THREE.Color(hexColor);
+  const base = new THREE.Color();
+  const perShape = typeof hexColor === "string" ? null : hexColor;
+  if (typeof hexColor === "string") base.set(hexColor);
+  let nextShape = 0;
+  let shapeIndex = 0;
   const safeHeight = Math.max(wallHeight, 0.5);
   for (let i = 0; i < count; i += 1) {
+    if (perShape && i === nextShape) {
+      // ExtrudeGeometry emits a cap group followed by a side group for each shape.
+      const walls = geometry.groups[shapeIndex * 2 + 1]!;
+      nextShape = walls.start + walls.count;
+      base.set(perShape[shapeIndex++]!);
+    }
     const x = pos.getX(i);
     const y = pos.getY(i);
     const z = pos.getZ(i);

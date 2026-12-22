@@ -426,6 +426,54 @@ it("never places or moves agents into source footprints or an empty lot, and lea
   expect(JSON.stringify(input)).toBe(before);
 });
 
+it("preserves live journeys across tier, density and FPS changes with a stationary clock", () => {
+  const sim = createLifeSimulation(
+    HOME_NEIGHBORHOOD,
+    90421,
+    {
+      motorbikeToCarRatio: 6,
+      pedestriansPer100m: 3.5,
+      coreFocusRadius: 200,
+      signalIntersection: HOME_SIGNAL_INTERSECTION,
+    },
+    planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT!),
+    "low",
+  );
+  const running = { hour: 15.5, speed: 1, weather: "sunny" } as const;
+  try {
+    for (let frame = 0; frame < 90; frame++) sim.update(1 / 30, running);
+    const clock = sim.clock;
+    const original = sim.agents.slice();
+    const snapshots = original.map((agent) => ({ ...agent }));
+    expect(original).toHaveLength(60);
+    expect(original.some((agent) => agent.speed > 0 && agent.junction >= 0)).toBe(true);
+    for (const [tier, density, fps, count] of [
+      ["mid", 1, 60, 200],
+      ["mid", 0.5, 60, 200],
+      ["mid", 1, 15, 60],
+      ["low", 0, 60, 0],
+      ["low", 1, 60, 60],
+    ] as const) {
+      sim.update(0, { ...running, tier, density, fps });
+      expect(sim.clock).toBe(clock);
+      expect(sim.agents).toHaveLength(count);
+      if (count === 0) continue;
+      for (const [id, agent] of original.entries()) {
+        expect(sim.agents[id] === agent).toBe(true);
+        expect(sim.agents[id]).toEqual(snapshots[id]);
+      }
+    }
+    sim.update(1 / 30, running);
+    expect(sim.agents.some((a, i) => a.x !== snapshots[i]!.x)).toBe(true);
+    for (const [i, a] of sim.agents.entries()) {
+      const before = snapshots[i]!;
+      expect(Math.hypot(a.x - before.x, a.z - before.z)).toBeLessThan(0.5);
+    }
+  } finally {
+    sim.dispose();
+  }
+});
+
 it("keeps exact tier caps, disables low-tier animals and degrades on observed FPS", () => {
   const input = world([
     road(
@@ -786,6 +834,78 @@ it("walks the north crossing in both directions during protected phases with liv
     expect(closestVehicle).toBeLessThan(10);
     expect(closestVehicle).toBeGreaterThan(0);
     expect(traversals).toEqual(new Set(["-1,0,1,2,3", "3,2,1,0,-1"]));
+  } finally {
+    sim.dispose();
+  }
+}, 45_000);
+
+it("walks both southern crossings from pavement to pavement in live traffic", () => {
+  const world = HOME_NEIGHBORHOOD;
+  const sim = createLifeSimulation(
+    world,
+    90422,
+    {
+      motorbikeToCarRatio: 6,
+      pedestriansPer100m: 3.5,
+      coreFocusRadius: 200,
+      signalIntersection: HOME_SIGNAL_INTERSECTION,
+    },
+    planMassing(world, HOME_ENRICHMENT!),
+  );
+  const crossings = [716738900, 716735608].map((way) => {
+    const road = world.roads.find((item) => item.localId.includes(`-way-${way}-`))!;
+    const [west, east] = [...road.polylineENU].sort((a, b) => a[0] - b[0]);
+    const dx = east![0] - west![0];
+    const dz = east![1] - west![1];
+    const length = Math.hypot(dx, dz);
+    const visits = new Map<number, { start: number; last: number; median: boolean }>();
+    const directions = new Set<number>();
+    let gap = Infinity;
+    return {
+      sample(walker: LifeAgent, frame: number) {
+        const x = walker.x - west![0];
+        const z = walker.z - west![1];
+        const along = (x * dx + z * dz) / length;
+        const lateral = Math.abs(x * dz - z * dx) / length;
+        if (lateral > 1.5 || along < -8 || along > length + 8) return;
+        // Both sets of stripes end 5.12 m from their carriageway axes.
+        const side = along < -5.13 ? -1 : along > length + 5.13 ? 1 : 0;
+        let visit = visits.get(walker.id);
+        if (!visit || visit.last !== frame - 1) {
+          visit = { start: side, last: frame, median: false };
+          visits.set(walker.id, visit);
+        }
+        visit.last = frame;
+        if (Math.abs(along - length / 2) < 0.3) visit.median = true;
+        if (side) {
+          if (visit.start === -side && visit.median) directions.add(side);
+          visit.start = side;
+          visit.median = false;
+          return;
+        }
+        for (const vehicle of sim.agents) {
+          if (!vehicle.active || !vehicles.has(vehicle.kind)) continue;
+          if (Math.abs(walker.x - vehicle.x) > 12 || Math.abs(walker.z - vehicle.z) > 12) continue;
+          gap = Math.min(gap, minObbDistance(walker, vehicle));
+        }
+      },
+      verify() {
+        expect(directions, String(way)).toEqual(new Set([-1, 1]));
+        expect(gap, String(way)).toBeLessThan(10);
+        expect(gap, String(way)).toBeGreaterThan(0);
+      },
+    };
+  });
+  try {
+    for (let frame = 0; frame < 180 * 30; frame++) {
+      sim.update(1 / 30, { tier: "mid", hour: 15.5, weather: "sunny" });
+      for (const agent of sim.agents) {
+        if (agent.active && !agent.ending && agent.kind === "pedestrian") {
+          for (const crossing of crossings) crossing.sample(agent, frame);
+        }
+      }
+    }
+    for (const crossing of crossings) crossing.verify();
   } finally {
     sim.dispose();
   }
@@ -12474,7 +12594,9 @@ it("deactivates lowered walkers overlapping a low ground obstacle immediately wh
       });
       for (const a of sim.agents) {
         if (!a.active) continue;
-        expect(safePose(a.x, a.z, a.rotation, a.kind, undefined, a.y)).toBe(true);
+        if (!safePose(a.x, a.z, a.rotation, a.kind, undefined, a.y)) {
+          throw new Error("Unsafe pose after lowering at tick " + tick + " for agent " + a.id);
+        }
         if (a.kind === "pedestrian") {
           if (a.junction === -1 && a.edge === slabEdge.id) walkersOnSlabInConfidence += 1;
           else activeClearWalkers += 1;
@@ -12485,7 +12607,7 @@ it("deactivates lowered walkers overlapping a low ground obstacle immediately wh
     expect(activeClearWalkers).toBeGreaterThan(0);
 
     let resumedOnSlab = 0;
-    for (let tick = 0; tick < 300; tick += 1) {
+    for (let tick = 0; tick < 300 && resumedOnSlab === 0; tick += 1) {
       sim.update(1 / 30, {
         tier: "high",
         density: 1,

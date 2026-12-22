@@ -1,18 +1,17 @@
 import { ClientOnly } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { SITE_CONFIG } from "@/config/site";
 import { useT } from "@/i18n";
-import { useAppStore, type Language } from "@/state/appStore";
+import { useAppStore } from "@/state/appStore";
+import { loadHomeStreets } from "@/engine/homeStreets";
 import { StaticScene } from "./StaticScene";
 
 function ViewportInner() {
   const t = useT();
-  const lang = useAppStore((s) => s.language);
+  const uiHidden = useAppStore((s) => s.uiHidden);
   const sceneStatus = useAppStore((s) => s.sceneStatus);
   const viewMode = useAppStore((s) => s.viewMode);
   const hasSelectedFeature = useAppStore((s) => s.selectedFeature !== null);
   const host = useRef<HTMLDivElement>(null);
-  const marker = useRef<HTMLDivElement>(null);
   const runtime = useRef<ReturnType<typeof import("@/engine/demoScene").createDemoScene> | null>(
     null,
   );
@@ -38,27 +37,32 @@ function ViewportInner() {
     const store = useAppStore.getState();
     store.setLoadingProgress(0.15);
     useAppStore.setState({ sceneStatus: "loading" });
-    import("@/engine/demoScene")
-      .then(({ createDemoScene }) => {
-        if (cancelled || !host.current || !marker.current) return;
+    const preparation = new AbortController();
+    Promise.all([import("@/engine/demoScene"), loadHomeStreets(preparation.signal)])
+      .then(([{ createDemoScene }, streets]) => {
+        if (cancelled || !host.current) return;
         store.setLoadingProgress(0.55);
         try {
-          const created = createDemoScene(host.current, marker.current, () => {
-            if (cancelled) return;
-            runtime.current?.dispose();
-            runtime.current = null;
-            setFailed(true);
-            useAppStore.setState({ sceneStatus: "fallback" });
-            // A loss during startup must not leave the splash over the recovery card.
-            store.setLoadingProgress(1);
-            if (recoveryAttempts.current === 0) {
-              recoveryAttempts.current++;
-              setRecovering(true);
-              recoveryTimer = setTimeout(() => {
-                if (!cancelled) setAttempt((value) => value + 1);
-              }, 250);
-            }
-          });
+          const created = createDemoScene(
+            host.current,
+            () => {
+              if (cancelled) return;
+              runtime.current?.dispose();
+              runtime.current = null;
+              setFailed(true);
+              useAppStore.setState({ sceneStatus: "fallback" });
+              // A loss during startup must not leave the splash over the recovery card.
+              store.setLoadingProgress(1);
+              if (recoveryAttempts.current === 0) {
+                recoveryAttempts.current++;
+                setRecovering(true);
+                recoveryTimer = setTimeout(() => {
+                  if (!cancelled) setAttempt((value) => value + 1);
+                }, 250);
+              }
+            },
+            streets,
+          );
           runtime.current = created;
           setRecovering(false);
           setFailed(false);
@@ -96,6 +100,7 @@ function ViewportInner() {
       });
     return () => {
       cancelled = true;
+      preparation.abort();
       clearTimeout(recoveryTimer);
       runtime.current?.dispose();
       runtime.current = null;
@@ -103,8 +108,8 @@ function ViewportInner() {
   }, [attempt]);
 
   useEffect(() => {
-    runtime.current?.setLabel(t.sceneControls);
-  }, [t.sceneControls, attempt, failed, sceneStatus]);
+    runtime.current?.setLabel(uiHidden ? t.restoreInterface : t.sceneControls);
+  }, [uiHidden, t.restoreInterface, t.sceneControls, attempt, failed, sceneStatus]);
 
   return (
     <div
@@ -116,18 +121,6 @@ function ViewportInner() {
     >
       <div ref={host} data-testid="demo-scene" className="absolute inset-0" />
       {failed && <StaticScene />}
-      <div
-        ref={marker}
-        data-testid="world-center-marker"
-        className={`pointer-events-none absolute left-0 top-0 z-10 ${failed ? "hidden" : ""}`}
-        style={{ visibility: "hidden" }}
-      >
-        <div className="rounded-xl border border-white/70 bg-primary px-3 py-2 text-center text-xs text-primary-foreground shadow-lg">
-          <span className="block font-medium">{SITE_CONFIG.homeLabel[lang]}</span>
-          <span className="block opacity-80">{t.homePinSubtitle}</span>
-        </div>
-        <div className="mx-auto h-3 w-px bg-primary" />
-      </div>
       {failed ? (
         <div
           className={`pointer-events-none absolute inset-0 z-40 grid px-6 ${shortLandscape ? "items-start justify-start" : "place-items-center"}`}
@@ -157,7 +150,7 @@ function ViewportInner() {
             </button>
           </div>
         </div>
-      ) : viewMode === "diorama" && !hasSelectedFeature ? (
+      ) : !uiHidden && viewMode === "diorama" && !hasSelectedFeature ? (
         <p
           data-testid="scene-hint"
           className="h6-scene-hint pointer-events-none absolute bottom-36 left-4 hidden max-w-56 rounded-lg bg-background/80 px-3 py-2 text-xs text-foreground md:block lg:bottom-5"

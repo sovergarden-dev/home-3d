@@ -1,5 +1,117 @@
 # Quyết định — Codex hiện hành, các pha trước giữ làm lịch sử
 
+## Hình học nhà số 58 trong chế độ đi bộ (22/12/2026)
+
+Dựng một danh sách công trình sau khi căn mặt tiền trong kế hoạch khu phố. Thân nhà dùng để vẽ và chọn, vùng va chạm của camera và vùng kiểm tra bước đi của người mô phỏng cùng lấy hình học từ danh sách này. Cửa, đèn và điểm nhìn vào cổng bám mặt tiền đã căn. Điểm đứng bám vỉa hè. Khi kiểm tra độ tin cậy, hình hiển thị và vùng va chạm chuyển về dữ liệu nguồn. [Kế hoạch khu phố](../src/world/enrichment/focalLandmarks.ts) · [Chuyển lớp](../src/engine/life/runtime.ts) · [Mặt tiền](../src/engine/world/focalHome.ts)
+
+Gần vòng xoay, hai hướng rẽ cùng băng qua lòng đường có thể đưa người đi bộ tới vỉa hè đối diện hoặc dọc dải phân cách. Ưu tiên hướng nối nhánh vỉa hè với vạch qua đường sau khi xét đường rời khu vực. Vẫn xét hướng khác khi bị chặn. [Tuyến qua đường](../src/engine/life/routing.ts) · [Chọn hướng](../src/engine/life/simulation.ts)
+
+## Nhà số 58 và quyền ưu tiên tại giao lộ (22/12/2026)
+
+Mã công trình `FOCAL_HOME_ID` liên kết mô hình, nhãn và thao tác chọn nhà. Mô-đun nhà số 58 xác định thân nhà, chi tiết hai mặt, cửa và đèn. Điểm dừng, hướng nhìn vào cổng và lối quay về lấy theo mép vỉa hè của dãy nhà phía đông để tuyến đi bộ độc lập với chiều sâu của mặt tiền. Các chi tiết dùng chung lượt vẽ với khu phố. [Nhà số 58](../src/engine/world/focalHome.ts) · [Tuyến đi bộ](../src/engine/life/streetWalk.ts)
+
+Mỗi phiên mô phỏng quản lý riêng lượt chờ qua đường, quyền rẽ và lối ra. Đầu mỗi bước, chỉ xoá các lượt đã dùng ở bước trước. Ưu tiên thời gian chờ dài hơn, sau đó chọn mã tác nhân nhỏ hơn khi bằng nhau. Phép xét giao nhau giữa hai hướng rẽ dùng mạng đường đang hiển thị để theo đúng thay đổi khi bật hoặc tắt vỉa hè ước lượng. [Cấp lượt](../src/engine/life/junctionPriority.ts) · [Xét đường rẽ](../src/engine/life/turnConflicts.ts)
+
+## Đoạn đi bộ ngắn và lượt rẽ (22/12/2026)
+
+Trong khu phố chuẩn có hiển thị vỉa hè ước lượng, đoạn đi bộ giữa hai nút không đèn có thể quá ngắn để xếp hàng. Khi chỉ có một hướng đi tiếp và chiều dài trống nhỏ hơn chiều dài người đi cộng khoảng cách bám đuôi, xét cả người trên đoạn đó, người đã nhận lượt rẽ vào và vật cản đứng hoặc đi chậm trên lối rẽ kế tiếp. Dùng cùng điều kiện khi cấp lượt và khi vào nút để người sau tránh dừng giữa giao lộ.
+
+Chỉ xe đầu hàng được đổi hướng khi chờ lâu. Xe đang lùi và người đang bước tránh nhường lượt cho các hướng khác. Giữ hướng đã được ưu tiên khi có thể đi ngay. Khi đổi hướng, xét cả quyền sử dụng lối ra và đường rẽ của người đang được ưu tiên. [Mô phỏng giao thông](../src/engine/life/simulation.ts)
+
+## Lối qua đường và góc Toàn khu (22/12/2026)
+
+Xe có đầu đã nằm trong vùng cần chừa cho người qua đường được đi tiếp khi phía trước đủ chỗ. Dùng cùng bán kính người đi bộ cộng khoảng hở 12 cm cho cả lúc tiếp cận và lúc xác định xe đã chiếm lối. Vẫn kiểm tra va chạm từng bước. [Nhường ở lối từ nhà chờ](../src/engine/life/streetVisits.ts)
+
+Trên chuỗi nút không đèn, nếu người phía sau đã chờ ít nhất hai giây trên đoạn nối và bị người phía trước chắn, cho người trước rẽ khi đường rẽ của họ đủ xa người sau. Xét cả hai đường đi còn lại để tránh việc giữ chỗ cho một chuyển động chưa thể diễn ra. Thử tăng bước né ngang vẫn gặp ca dừng 399 giây. [Xung đột giữa các nút](../src/engine/life/simulation.ts)
+
+Với chi tiết mặt tiền có hai chiều không quá 25 cm và chiều dài tối đa 3 m, xếp chỉ số tam giác vào hai đầu dải vẽ. Khi bề ngang ước tính dưới nửa điểm ảnh, chỉ gửi phần giữa lên GPU. Tính theo kích thước bộ đệm và phép chiếu đang dùng để khôi phục chi tiết khi phóng gần hay xuất ảnh lớn. Góc nhìn thẳng từ trên tiếp tục lấy đủ mặt hướng lên. [Hình học](../src/engine/world/storefrontJoinery.ts) · [Phép đo](CODEX_LOG.md#chi-tiết-khi-thu-nhỏ-sa-bàn)
+
+## Nhường đường và tầm nhìn (22/12/2026)
+
+Khi hai bên gặp nhau ngược chiều trên một đoạn đường mặt đất, bên đã lùi tới giới hạn có thể bước ngang để nhường bên đang qua chỗ nối. Chỉ khởi động bước tránh trên lòng đường khi hai đầu đoạn đều không có đèn, bên nhường đã ra khỏi vùng chờ qua đường và bên đối diện đang đi theo hướng ngược của cùng đoạn. Mỗi bước phải ở cùng một trục giao thông, đủ chỗ và có mặt đỡ. [Xét quyền nhường](../src/engine/life/simulation.ts) · [Chọn phía tránh](../src/engine/life/sidewalkPassing.ts)
+
+Ở mức đồ họa thấp, sau khi cập nhật phép chiếu camera, xét khối cầu bao từng tác nhân trước khi gửi thân, chi tiết và đèn cho GPU. Mô phỏng và va chạm tiếp tục tính cả tác nhân ngoài khung. Khi thay góc lúc tạm dừng hoặc xuất bưu thiếp, tính lại phần nhìn thấy theo khung mới. Lớp mây trên có độ mờ bằng 0 khi camera ở độ cao đến 90 m, nên chỉ gửi lớp dưới ở dải này. [Tầm nhìn](../src/engine/life/rendering.ts) · [Mây](../src/engine/atmosphere/cloudBank.ts) · [Kết quả](CODEX_LOG.md#đồ-họa-theo-tầm-nhìn)
+
+## Quyền rẽ và chi tiết mặt tiền (22/12/2026)
+
+Trước khi ưu tiên người đi bộ chờ lâu, kiểm tra khoảng trống giữa lối rẽ như khi vào giao lộ, cả trên đường đã chọn lẫn đường thay thế. Nếu lối giữa đang bị chặn, người chắn lối có cơ hội đi trước. Thử áp toàn bộ điều kiện vào nút ở bước giữ chỗ làm tăng tổng lượt đứng lâu ở mật độ 3,5 lên 38 so với 17 khi chỉ kiểm tra thêm đoạn giữa. [Mô phỏng](../src/engine/life/simulation.ts)
+
+Trên màn hình cảm ứng khi mở lần đầu, cho worker tải đồng thời với động cơ nếu trình duyệt báo một tệp JavaScript cùng nguồn từ 64 KiB trở lên vừa tải đủ nhanh cho khoảng 1,2 MB trong 500 ms. Bỏ qua tải sớm khi tiết kiệm dữ liệu. Khi trang do service worker quản lý, dùng gói đã lưu. Giữ giới hạn 500 ms và đường dựng cục bộ khi gặp lỗi. [Tải đường phố](../src/engine/homeStreets.ts)
+
+Sắp thứ tự mặt tam giác để dùng một lượt vẽ cho từng góc. Khi bề rộng nẹp cửa 7,5 cm ước tính dưới một điểm ảnh ở khoảng cách gần nhất tới hộp bao, chỉ vẽ các khối gốc. Mặt bằng giữ các mặt hướng lên. [Chi tiết cửa](../src/engine/world/storefrontJoinery.ts) · [Số đo](CODEX_LOG.md#mở-khu-phố-qua-usb-và-giả-lập-4g)
+
+## Lối rẽ và dữ liệu mái nhà (22/12/2026)
+
+Khi hai người đi bộ chờ ở hai lối rẽ và mỗi người chắn đường của người kia, xét vùng quét của cả hai đường cong. Ở lối vào nút không có đèn, người có định danh lớn hơn nhường trước để hai người tránh cùng lùi. Mỗi bước vẫn phải đủ chỗ, có mặt đỡ và đúng tín hiệu. Nếu bị chặn giữa lúc quay lại làn, người nhường thử bước ra phía trống lần nữa. Xe nhường người từ nhà chờ khi mép ngoài của người, gồm cả khoảng hở 12 cm, tới gần làn. [Nhường tại chỗ rẽ](../src/engine/life/simulation.ts) · [Bước ngang](../src/engine/life/sidewalkPassing.ts) · [Qua đường](../src/engine/life/streetVisits.ts)
+
+Khi đóng gói khu phố chuẩn, dựng mái và chi tiết nhà sau khi căn mặt tiền. Ghép các mảng số thực 32 bit của bốn lưới và ma trận cửa sổ vào một bộ đệm nén riêng. Khi mở lại, worker giải nén đồng thời với dữ liệu đường phố rồi chuyển quyền sở hữu bộ đệm cho trang. Lần mở đầu, gói riêng và đường dự phòng khi quá hạn tiếp tục dựng tại chỗ. [Tạo gói](../build/prepareHome.ts) · [Đóng gói trong Vite](../build/homeStreetsPlugin.ts) · [Giải nén](../src/engine/homeStreets.worker.ts)
+
+Trên màn hình cảm ứng khởi động ở mức thấp, tính thời gian giữa lúc gửi lệnh và lúc kiểm tra GPU bằng đồng hồ thực. Mốc 26 ms cho phép gửi khung thứ hai nếu khung cũ hơn đã xong. Mô phỏng tiếp tục dùng thời gian hoạt ảnh. Khi chuyển nắng mưa, chỉ duyệt lại lớp vật liệu thay thế nếu có vùng chọn hoặc đang kiểm tra độ tin cậy. [Điều tiết khung](../src/engine/frameFence.ts)
+
+## Dựng theo chiều cao và nhường chỗ trên hè (21/12/2026)
+
+Khi dựng nhiều khối minh họa và tạo vùng chọn theo yêu cầu, gộp các đa giác cùng chiều cao và cao độ nền trước khi đùn hình. Tô màu theo từng cặp mặt đáy, mái và tường do Three.js tạo cho mỗi đa giác. Giữ đủ lỗ sân trong và ánh xạ từng nhà về định danh nguồn để chọn riêng. Dùng chung danh sách khối hợp lệ khi tạo vùng chọn và khi dựng nhà. [Dựng khối nhà](../src/engine/world/buildWorldMeshes.ts)
+
+Người lùi lại trên hè chừa vị trí cho người cùng chiều đang bước sang bên. Tính khoảng chừa dọc làn từ nửa chiều dài hai thân và khoảng hở 12 cm. Dùng danh sách cùng làn ở đầu bước mô phỏng. Cách này tránh việc người lùi chiếm chỗ mà người né cần để quay lại. [Xử lý bước lùi](../src/engine/life/simulation.ts)
+
+Xe đang xếp hàng phải chừa lối khi người ở nhà chờ bắt đầu sang đường, kể cả lúc xe trước vừa nhích lên. Khi dòng xe thông thoáng, tiếp tục xét khoảng cách tới làn xe để xác định lúc cần nhường. [Đường từ nhà chờ đến cửa](../src/engine/life/streetVisits.ts)
+
+Trên màn hình cảm ứng, nút chọn thời tiết nhận lần chạm đơn và đổi màu ngay. Ở mức thấp có tăng tốc phần cứng, khi đang chạy hoạt ảnh, cập nhật thời tiết cùng khung tiếp theo. Với thiết bị thiếu biên dịch song song, gửi một lượt vẽ các hiệu ứng mưa ẩn trong khung khởi động, tắt ghi màu và khôi phục trạng thái sau lượt vẽ. [Chuẩn bị hiệu ứng](../src/engine/atmosphere/index.ts)
+
+## Đuôi xe và nhịp gửi khung (21/12/2026)
+
+Khi xe đã ra khỏi đoạn nối, dùng vị trí dọc làn và nửa chiều dài để nhận diện phần đuôi còn gần nút giao. Trước khi cho xe khác rẽ sang một nhánh riêng, kiểm tra đường quét của thân xe theo chiều cao và hướng tại từng điểm. Quy tắc áp dụng cả khi xe trước đang nhích. Hai xe vào cùng nhánh tiếp tục theo cơ chế giữ khoảng cách. [Kiểm tra nút liền kề](../src/engine/life/simulation.ts)
+
+Với máy cảm ứng khởi tạo ở mức thấp và có tăng tốc WebGL, cho phép tối đa hai khung hoạt ảnh liên tục đang chờ GPU. Nếu khung vừa gửi chưa hoàn thành, chỉ cho phép gửi chồng khi đã qua 30 ms và khung trước đó đã xong. Mỗi lần kiểm tra trả về ngay. Khi mất ngữ cảnh hoặc rời cảnh, giải phóng cả hai dấu đồng bộ. [Điều tiết khung](../src/engine/frameFence.ts)
+
+Với gói chuẩn, lúc đóng gói ghi lại cặp làn đã vượt kiểm tra mặt đường và khoảng trống theo từng loại tác nhân, riêng cho từng chế độ. Dựng lại đường cong khi mở cảnh và dùng kết quả đó cho đường nối trực tiếp. Các phương án vòng qua bó vỉa, quy tắc đèn, điều kiện vào nút và va chạm vẫn được tính khi chạy. [Cách chọn đường nối](../src/engine/life/routing.ts)
+
+## Chừa lối trên hè và mở lại khu phố (21/12/2026)
+
+Khi hai người đi ngược hướng hoặc cắt ngang nhau bị giữ trong nửa mét suốt 12 giây, một bên tìm chỗ đứng tránh trên mặt hè cùng tầng. Mô phỏng kiểm tra hai phía, lấy sáu mẫu dọc lối định đi rồi kiểm tra lại từng bước. Bước ngang tối đa 92 cm với tốc độ 0,9 m/s. Khi trở lại, người đi bộ chờ đủ chỗ trên lối cũ. Nhịp chân theo quãng đường thực. Hàng cùng chiều tiếp tục xếp theo thứ tự. Hai phương án thay đổi ưu tiên xe ở các nút liền kề làm tăng ùn tắc trong phép thử. Giữ quy tắc đèn hiện tại. [Chuyển động tránh nhau](../src/engine/life/sidewalkPassing.ts)
+
+Khi đóng gói, Vite chạy chính bộ lập tuyến và dựng phố trên gói chuẩn. Phần tĩnh gồm khối nhà, mặt tiền, khối bổ sung, vỉa hè và lựa chọn làn cho chế độ thường và kiểm tra độ tin cậy. Từng cảnh khởi tạo đoạn nối, đèn và người xe theo trạng thái của riêng nó. Gói mở từ máy người dùng tự tính theo dữ liệu của phiên. [Chuẩn bị hình học và làn](../build/prepareHome.ts)
+
+Ở lần mở đầu, trình duyệt dựng cảnh trực tiếp. Sau khi cảnh sẵn sàng, bộ nhớ đệm ngoại tuyến lưu thêm tệp worker 874.544 byte theo phiên bản. Lần mở lại ở cửa sổ chính có service worker kiểm soát, ứng dụng giải nén song song với nạp bộ dựng hình. Khi worker gặp lỗi, bị chặn hoặc vượt 500 ms, ứng dụng dựng trực tiếp. Rời cảnh sẽ hủy công việc đang chờ. Kết quả thành công được dùng lại trong cùng trang. [Vòng đời dữ liệu chuẩn bị sẵn](../src/engine/homeStreets.ts)
+
+## Lối đi xuyên suốt và mép sa bàn (21/12/2026)
+
+Mỗi đoạn đường trên mặt đất có một dải dành cho lòng đường và hai vỉa hè. Các dải bám góc gấp thực của tim đường và xét thêm phần nối ở nút giao. Với từng khối nhà minh họa chạm dải, cắt theo phía giữ lại diện tích sàn lớn nhất trong đường bao cũ. Ưu tiên phần giao lớn trước và kiểm tra tính hợp lệ sau mỗi lần cắt. Khoảng chừa cơ bản cho chi tiết mặt tiền là 10 cm, tăng thêm ở cửa hàng và các góc có khung cửa hoặc chân tường dày. Cầu và hầm có cao độ riêng. Đường bao nguồn giữ trong lớp độ tin cậy.
+
+Thân nhà, mái, mặt tiền, nhãn, vùng chọn và va chạm cùng dùng mặt bằng đã căn. Các dải lát phẳng nối những đoạn vỉa hè nổi. Mô phỏng chừa chỗ cho người ghé cửa quay đầu khi chọn tuyến đi xuyên qua khu vực. Cặp đi cùng dừng theo nhóm khi giảm mật độ. Khi nhìn từ sa bàn, bộ dựng hình bỏ phần chỉ thấy rõ ở tầm mắt như tai, tay, kính chắn gió mũ bảo hiểm và gương xe. Các tư thế và quãng đường vẫn dùng chung hai nhóm hình học cho mỗi loại.
+
+Tấm ốp màu đồng của rạp bắt đầu ở đáy mái đón. Cửa kính, tay nắm và bậc cửa nằm trong khoảng lùi của lối vào. Khi bước lên bó vỉa, người đi bộ trên tuyến mẫu bắt đầu chuyển trọng lượng trước khi tới bậc và hoàn tất cả khi vừa dừng ở cửa. Độ cao lấy từ chính mặt vỉa hè đang mô phỏng.
+
+Khung hiển thị của khu phố là đĩa bán kính 300 m quanh tâm duy nhất. Mặt đất khép với thành và đáy. Các bức tường bị cắt ở vành được bịt theo khoảng giao của cung xấp xỉ với đa giác, kể cả lỗ. Đường, cảnh vật, bóng và người xe dùng cùng giới hạn bán kính khi vẽ. Tia chọn bỏ các điểm nằm ngoài vành. Tầm nhìn đi bộ dừng cách mép một bán kính người xem. Dữ liệu gốc và đồ thị tiếp tục chứa các đoạn đường dẫn ra ngoài khung để mô phỏng xe ra vào.
+
+Góc **Toàn khu** ngắm về tâm nhà và tính ống kính theo tỷ lệ màn hình, bù chênh lệch phối cảnh giữa mép trước và sau. Mây bên dưới sa bàn và dải sương phía trên trôi theo thời gian cảnh. Khi camera lên cao, lớp sương gần mặt đất có chiều dày hữu hạn để người xem còn phân biệt được các dãy phố. Mặt bằng giữ ánh sáng trung tính và thước đo theo khung trực giao. Các thông số tạo hình là minh họa. [Cách kiểm tra ở hiện trường](T5_SURVEY.md)
+
+## Liên tục mô phỏng và tuyến đi bộ qua rạp (21/12/2026)
+
+Chất lượng tự động dựa trên hai cạnh của khung nhìn và giới hạn texture. Khi xoay điện thoại, cặp độ dài cạnh vẫn như cũ. Đổi chất lượng dựng hình sử dụng lại người và xe. Đổi lưu lượng thêm hoặc bớt vị trí trong danh sách, giữ định danh, pha chuyển động và hành trình của những tác nhân còn lại. Mức thấp dành chỗ của động vật cho người đi bộ hoặc xe đạp. Mật độ 0 tạm ngưng danh sách.
+
+Mặt bằng giữ thước đo theo mét trên pixel CSS và tăng trần thu phóng ở cửa sổ thấp. Nhãn dùng chiều rộng chữ thực tế, ưu tiên đối tượng được chọn và tránh các bảng điều khiển. Cách này giữ nguyên cách đọc tỷ lệ trong khi vẫn cho phép xem nhãn chi tiết ở chiều cao 320 px. Theo dõi kích thước và thay đổi của bảng chỉ hoạt động khi đang hiện nhãn mặt bằng.
+
+Lộ trình dạo phố dùng khung mặt tiền, hai nhà chờ và vạch sang đường của lớp minh họa. BVH kiểm tra toàn tuyến trước khi khởi hành. Xe đang chạy có thể khiến người xem tạm dừng, xe đứng chắn lối khi mô phỏng bị đóng băng được ẩn trên chặng liên quan. Cặp người đi cùng dùng chung điều kiện mật độ. Bốn người có đích đến nằm trong giới hạn tác nhân hiện tại. Cửa kính, kệ hàng, bậc, thoát nước, tán cây và hiệu ứng ướt đều thuộc lớp trình bày. Mô hình nhà tiếp tục dùng khối đại diện chờ [số đo và mô hình được phép](T5_SURVEY.md).
+
+Các điểm chụp so sánh dùng cùng lộ trình, tách đồng hồ người xem khỏi đồng hồ giao thông. Chỉ dùng các lượt chạy theo giai đoạn để tìm chi phí khởi động, thay đổi trạng thái và tài nguyên còn giữ. Giữ chênh lệch bộ nhớ có dấu để phát hiện tiến trình khác nhả bộ nhớ giữa lượt. [Phương pháp đo](M3_DESKTOP_RUNBOOK.md#đo-riêng-từng-giai-đoạn)
+
+Loại bỏ các phụ thuộc trực tiếp `date-fns`, `@tanstack/react-query` và `sonner` sau khi bỏ phần giao diện dùng chúng. Xóa bản vá riêng cùng kiểm thử dành cho Sonner. Việc đặt tâm bản đồ và chọn công trình dùng camera hiện hành sau khi bỏ bộ chiếu ghim cũ.
+
+## Dãy nhà phía đông và chế độ ẩn giao diện (20/12/2026)
+
+Mười hai mặt tiền trong lớp minh họa dùng chung đường song song với mép phần xe chạy. Khoảng lùi 2,1 m gồm chiều rộng vỉa hè suy luận 1,8 m và 0,3 m cho chi tiết mặt tiền. Các phần tường được cắt bên trong đường bao gốc, giữ mép sau và các vách chung. Hình khối, cửa, vùng chọn và vật cản của người đi bộ dùng cùng mặt bằng minh họa. Khi bật độ tin cậy, lớp nguồn hiển thị lại hình học ban đầu. Kích thước minh họa chờ đối chiếu tại C, D và H trong [phiếu khảo sát](T5_SURVEY.md).
+
+Tâm camera độc lập với nhãn nổi. Nút mắt gạch chéo ẩn các bảng điều khiển, gợi ý và nhãn mặt bằng trong phiên. Lần chạm đầu tiên hoặc phím Esc khôi phục giao diện tại góc nhìn hiện tại. Kéo và chụm hai ngón tiếp tục điều khiển camera.
+
+Người đi bộ và xe máy lấy pha chuyển động theo quãng đường mô phỏng. Góc nghiêng xe phụ thuộc vận tốc và độ cong quỹ đạo. Khi bật âm thanh, hướng tiếng xe máy gần nhất đang chạy lấy theo trục trái phải của camera. Các cửa sổ giảm sáng vào các thời điểm khác nhau trong đêm.
+
+## Đường đi và lớp độ tin cậy (20/12/2026)
+
+Người đi bộ, chó, mèo và gà dùng chung điểm rẽ bên vạch ở hai đầu dải phân cách phía nam. Trước dãy chung cư, động vật cùng chiều lên ngã tư đi theo hàng phía trong của người đi bộ. Khoảng cách giữa hai hàng ngược chiều trong mô hình là 0,75 m. Hướng về vòng xoay của động vật đi dọc dải phân cách.
+
+Sau khi vẽ khung hình đầu tiên của khu phố, ứng dụng chuẩn bị sẵn các tuyến theo hình học nguồn trước khi mở điều khiển. Khi người xem bật độ tin cậy, trình dựng gộp các đế công trình chưa rõ chiều cao, nằm ở cao độ 0 và không chia phần vào một lưới. Ứng dụng chỉ tạo vùng chọn riêng cho các đế này khi có tia chạm hoặc yêu cầu chọn công trình. Cách này giảm thời gian chờ khi chuyển lớp, với chi phí chuẩn bị tuyến ở lúc khởi động. [Cách đo](M3_DESKTOP_RUNBOOK.md)
+
 ## Hai lối qua đường phía nam (20/12/2026)
 
 Hai đường đi bộ trong gói G1 nối các tim đường ở hai đầu dải phân cách. Mỗi lối có hai nhóm vạch, một khoảng chờ lát gạch giữa đường và hai dải cảnh báo sát vỉa hè ngoài. Vạch, mép lát và khoảng trống cho người đi bộ cùng dựa vào trục từng lối. Cây minh họa và hàng xe máy đỗ được dịch dọc lề để chừa đường qua. [Lối gần ngã tư](https://www.openstreetmap.org/way/716738900) · [Lối gần vòng xoay](https://www.openstreetmap.org/way/716735608)

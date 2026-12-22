@@ -5103,11 +5103,14 @@ export function getCachedStructureSidewalks(world: WorldData): StructureSidewalk
   return compute();
 }
 
-export function getCachedRaisedSidewalks(world: WorldData): RaisedSidewalkPlan {
+export function getCachedRaisedSidewalks(
+  world: WorldData,
+  prepared?: RaisedSidewalkPlan,
+): RaisedSidewalkPlan {
   if (isDeeplyImmutableWorld(world)) {
     const cached = frozenRaisedSidewalksCache.get(world);
     if (cached) return cached;
-    const computed = deepFreezePlain(planRaisedSidewalks(world));
+    const computed = deepFreezePlain(prepared ?? planRaisedSidewalks(world));
     frozenRaisedSidewalksCache.set(world, computed);
     return computed;
   }

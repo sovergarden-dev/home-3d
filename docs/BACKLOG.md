@@ -1,10 +1,27 @@
 # Backlog — Codex tiếp quản
 
+## Kiểm chứng khu phố sau PR #69
+
+- [x] Căn các mặt tiền dọc toàn mạng đường mặt đất, đặt lại chi tiết trên tường, kiểm tra lối đi ở bốn góc và sự liên tục của người ghé cửa.
+- [x] Dựng sa bàn tròn có mặt cắt, hai lớp mây và góc Toàn khu vừa màn hình dọc lẫn ngang. [Quyết định về hình học](DECISIONS.md#lối-đi-xuyên-suốt-và-mép-sa-bàn-21122026)
+
+- [ ] Đối chiếu mô hình với số đo thực địa theo [phiếu A–H](T5_SURVEY.md), ưu tiên hai lối từ nhà chờ tới cửa rạp, mặt tiền cụm tâm và các chỗ hạ vỉa. Chờ ảnh được phép dùng, kích thước đã kiểm tra và mô hình nhà từ kiến trúc sư.
+- [x] Đo trên Android thật qua USB, gồm tỷ lệ điểm ảnh, nhiệt độ pin, đổi góc nhìn, thu phóng hai ngón và khôi phục giao diện. [Kết quả trên điện thoại](CODEX_LOG.md#điện-thoại-android-qua-usb)
+- [ ] Xác minh mục tiêu 30 FPS khi mưa trên Android sau khi giảm chi tiết dưới nửa điểm ảnh. [Đối chiếu trên máy tính](CODEX_LOG.md#chi-tiết-khi-thu-nhỏ-sa-bàn)
+- [ ] Thử lại trên iPhone thật và mạng di động khi có thiết bị và kết nối phù hợp.
+- [x] Đo riêng ba mức chi tiết và giảm độ trễ lần đầu bật lớp độ tin cậy. [Cách đo trên máy tính](M3_DESKTOP_RUNBOOK.md)
+- [x] Ước lượng tài nguyên WebGL ở chín trạng thái mỗi mức và kiểm tra thu hồi ảnh nhãn qua 24 lần chuyển lớp. [Số liệu và phương pháp](CODEX_LOG.md#mặt-bằng-và-bộ-nhớ-đồ-họa)
+- [ ] Xác minh mức sử dụng bộ nhớ GPU vật lý riêng của ứng dụng ở hai mức thấp và trung bình. Bộ đếm toàn GPU còn chịu ảnh hưởng của các tiến trình khác. [Kết quả mới nhất](CODEX_LOG.md#hiệu-năng-và-độ-bền-trên-máy-tính)
+- [x] Hai lượt chạy trên gói 931 công trình nguồn, mỗi lượt hơn 30 phút. Lần lượt 40 và 39 vòng đổi lớp, thời tiết, âm thanh và góc nhìn sau mẫu ban đầu. [Số đo bộ nhớ](CODEX_LOG.md#hiệu-năng-và-độ-bền-trên-máy-tính)
+- [x] Gỡ trường hợp chờ 399 giây và chuỗi xe tại hạt 793 ở mật độ 3,5. [Đối chiếu sáu lượt](CODEX_LOG.md#hai-nút-rẽ-liền-nhau-và-nhà-chờ)
+- [ ] Kiểm chứng tác động của [thay đổi cách cấp lượt](DECISIONS.md#đoạn-đi-bộ-ngắn-và-lượt-rẽ-22122026) đối với ca chờ 218 giây ở hạt 793 và tổng thời gian chờ ở hạt 90422 tại mật độ mặc định. Theo dõi cả số lượt chuyển đoạn và thời gian chờ từ 30 đến 120 giây.
+- [x] Mở lại cảnh 3D dưới hai giây trên máy tính giả lập 4G. [Đối chiếu tải lại với mái nhà chuẩn bị sẵn](CODEX_LOG.md#kiểm-chứng-tích-hợp-trên-bản-khu-phố)
+
 ## Hiệu năng khi kiểm tra độ tin cậy (18/12/2026)
 
 - [x] Gộp công trình theo màu độ tin cậy và dùng lại mặt đường đã gộp. Tại hai góc nhìn dọc đường trước rạp và sát sân Đông Bắc, số lệnh vẽ mỗi khung giảm từ 294 và 359 xuống 36 ở cả hai góc. Khung cập nhật bóng giảm từ 1.236 và 1.301 xuống 38, dưới ngưỡng 200. Đã thử chọn công trình gốc và bật tắt bốn lần ở mức `mid`, 1.490 × 880, DPR 1, Chrome 159.0.8154.59, GTX 1660 Ti, driver 32.0.16.1074.
 
-## Hiện hành từ 17/12/2026 — Khu phố `300 m` (`931` công trình nguồn), mỹ thuật Sài Gòn và hoàn thiện UX (PR #50 → #58)
+## Mốc 17/12/2026 — Khu phố `300 m` (`931` công trình nguồn), mỹ thuật Sài Gòn và hoàn thiện UX (PR #50 → #58)
 
 - **Trạng thái `main`:** đã hợp nhất **PR #58** tại `e4e55451c66d4f3bf14c974dafac1ec1aa58d748` (PR CI `49856300062` **4/4 PASS** WebKit H6 `+3,24 %`; `main` CI `49859536306` **4/4 PASS** WebKit H6 `17.209 / 20.943 ms` = **`−17,83 %`**). Gói khu phố chuẩn bán kính `300 m` (`3b02f761…19c7`) gồm **`138` tuyến đường OSM** và **`931` công trình nguồn** = **`15` khảo sát cụm tâm** + **`368` OSM** + **`7` Overture (`ODbL 1.0`)** + **`541` Google Open Buildings (`CC BY 4.0`)**, kèm **`916` khối dựng cao ước lượng**, **`116` khối lấp nền (`estimated_infill`)** và **`413` đoạn vỉa hè nổi suy luận**. Toàn bộ tag lịch sử (`audit/2026-11-09`, `audit/2026-11-10`, `audit/2026-11-11`, `audit/2026-11-11-receipts`, `baseline/p10-published`, `handoff/2026-11-11-grok`, `handoff/2026-11-12-grok`) và bất biến tuyến POV `43` đoạn (`16d5114b…`) đều giữ nguyên.
 - **Các bước đã hoàn tất từ PR #50 → #58:**
@@ -23,7 +40,7 @@
 - **Danh sách Tier 3 chờ chủ dự án quyết định / cung cấp (`NOT_VERIFIED` / `REAL_WORLD_NOT_VERIFIED` / `NOT_DONE`):**
   - Kiểm tra bản Preview trên Lovable và bấm **Publish** cập nhật `nhacvl.lovable.app` sau khi merge PR #58/#59 (đồng bộ SHA đang phục vụ công khai).
   - Khảo sát thực địa, ảnh/video đối chiếu (gồm vị trí, kích thước và công năng hiện tại của cụm rạp Đại Quang ở phía Tây Bắc và xác nhận hiển thị công trình tâm `#58`), ranh lô, cao độ đo đạc, model kiến trúc sư (P6) và bản quét khi xây xong (P11) để gỡ `REAL_WORLD_NOT_VERIFIED`.
-  - Đo thực tế trên thiết bị thật iPhone Safari / Android, Firefox GPU thật, `DPR > 1`, và chạy lại soak liên tục 30 phút trên gói `300 m` (`931` nhà) nếu cần nâng mức chứng nhận ngoài mốc M3 lịch sử.
+  - Bổ sung phép đo trên iPhone Safari và Android thật. Kết quả máy tính và lượt chạy liên tục trên gói 931 công trình nằm ở [mốc kiểm chứng sau PR #69](#kiểm-chứng-khu-phố-sau-pr-69).
   - Deploy riêng tư Cloudflare Workers + Access + R2 (theo `docs/PRIVATE_DEPLOY_RUNBOOK.md`) và chọn giấy phép mã nguồn (`LICENSE`).
 
 ### Lịch sử trước chuỗi 300 m (PR #24 → #49 — lõi `180 m`, Wave 1–5)

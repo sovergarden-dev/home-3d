@@ -32,15 +32,17 @@ function entranceGeometry(face: FaceFrame) {
   for (const piece of parts) {
     piece.translate(0, 0, -radius - 0.28);
   }
-  const front = new THREE.BoxGeometry(face.length * 0.99, 8.9, 0.24);
-  front.translate(0, 4.45, 0.07);
-  const soffit = new THREE.BoxGeometry(face.length, 0.22, 1.28);
-  soffit.translate(0, 3.31, 0.84);
+  const canopyBase = 3.2;
+  const parapetTop = 8.9;
+  const front = new THREE.BoxGeometry(face.length * 0.99, parapetTop - canopyBase, 0.24);
+  front.translate(0, (parapetTop + canopyBase) / 2, 0.07);
+  const soffit = new THREE.BoxGeometry(face.length, 0.22, 1.3);
+  soffit.translate(0, canopyBase + 0.11, 0.83);
   const marquee = new THREE.BoxGeometry(face.length, 0.32, 1.3);
   marquee.translate(0, 3.56, 0.87);
   parts.push(
-    paint(front, "#805125", 8.9),
-    paint(soffit, "#805125", 3.42),
+    paint(front, "#805125", parapetTop),
+    paint(soffit, "#805125", canopyBase + 0.22),
     paint(marquee, "#e8ba61", 3.72),
   );
   for (const piece of parts) {

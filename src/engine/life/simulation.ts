@@ -1,6 +1,6 @@
 import type { SurfaceGeometry, WorldData } from "@/world/schema";
 import type { MassingPlan, PlannedMassingItem } from "@/world/enrichment/planMassing";
-import { estimatedStreetSolids } from "@/world/enrichment/focalLandmarks";
+import { estimatedStreetSolids, planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import { junctionTrafficRoads } from "@/world/enrichment/boulevard";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import {
@@ -13,6 +13,10 @@ import {
 } from "@/world/geometry";
 import { assessWallHeight } from "@/world/wallHeight";
 import { buildLifeGraph, type LifeEdge, type LifeGraph } from "./graph";
+import { createStreetVisits, throughWalkClearance, type PedestrianVisit } from "./streetVisits";
+import { createSidewalkPassing } from "./sidewalkPassing";
+import type { WalkPoint } from "./streetWalk";
+import { createPopulation, isAnimal, LIFE_CAPS as caps, populationTier } from "./population";
 import {
   LIFE_DIMENSIONS,
   orientedBoxOverlapsPolygon,
@@ -33,6 +37,7 @@ import {
   type CurvePiece,
   type DirectedLane,
   type LanePoseOut,
+  type LaneLayouts,
   type PieceChainSampleMetaOut,
   type RoutingNetwork,
   type SafePoseFn,
@@ -61,13 +66,14 @@ import {
   type RoadSignalAxisResolver,
   type RoadSurfaceIndex,
 } from "@/engine/world/streetStyling";
-
-type RoutingConnector = RoutingNetwork["connectors"][number];
+import { createJunctionPriority, PRIORITY_WAIT_TICKS } from "./junctionPriority";
+import { connectorsConflict, type RoutingConnector } from "./turnConflicts";
 
 export type { LifeKind } from "./dimensions";
 export type LifeTier = "low" | "mid" | "high" | "ultra";
 
 export interface LifeAgent {
+  visit?: PedestrianVisit;
   id: number;
   kind: LifeKind;
   x: number;
@@ -96,6 +102,7 @@ export interface LifeAgent {
 export interface LifeSettings {
   speed?: 0 | 1 | 4;
   tier?: LifeTier;
+  geometryTier?: LifeTier;
   density?: number;
   visible?: boolean;
   fps?: number;
@@ -121,6 +128,8 @@ export interface LifeDiagnostics {
 }
 
 export interface LifeGenerationProfile {
+  streetWalk?: readonly WalkPoint[];
+  laneLayouts?: { street: LaneLayouts; inspection: LaneLayouts };
   motorbikeToCarRatio: number;
   pedestriansPer100m: number;
   coreFocusRadius?: number;
@@ -169,7 +178,6 @@ export interface LifeSimulation {
   dispose(): void;
 }
 
-const caps: Record<LifeTier, number> = { low: 60, mid: 200, high: 800, ultra: 2000 };
 const SIM_FIXED_DT = 1 / 30;
 const fixed = SIM_FIXED_DT;
 const LANE_STEP_CAP_METRES = 0.233;
@@ -178,7 +186,6 @@ const EXIT_FADE_DECAY_RATE = 5;
 export const PERIMETER_EXIT_FADE_TRAVEL_METRES =
   Math.ceil(1 / (EXIT_FADE_DECAY_RATE * SIM_FIXED_DT)) * EXIT_FADE_STEP_CAP_METRES +
   LANE_STEP_CAP_METRES;
-const BASE_NON_PEDESTRIAN_PER_100M = 5.5;
 const MAX_HEADING_DELTA_RAD = ((120 * Math.PI) / 180) * fixed;
 const FOLLOW_MIN_GAP = 0.45;
 const FOLLOW_TIME_HEADWAY = 0.8;
@@ -194,7 +201,6 @@ const MODE_EXIT_FADE = 2;
 const MODE_DORMANT = 3;
 
 const clamp = (n: number, a: number, b: number) => Math.max(a, Math.min(b, n));
-const isAnimal = (kind: LifeKind) => kind === "dog" || kind === "cat" || kind === "chicken";
 
 const wrapAngle = (a: number): number => {
   let d = (a + Math.PI) % (Math.PI * 2);
@@ -209,228 +215,7 @@ const stepHeading = (current: number, target: number, walker: boolean): number =
   return wrapAngle(current + clamp(diff, -maxDelta, maxDelta));
 };
 
-const ptSegDistSq = (
-  px: number,
-  pz: number,
-  ax: number,
-  az: number,
-  bx: number,
-  bz: number,
-): number => {
-  const abx = bx - ax;
-  const abz = bz - az;
-  const abLenSq = abx * abx + abz * abz;
-  if (abLenSq <= 1e-10) {
-    const dx = px - ax;
-    const dz = pz - az;
-    return dx * dx + dz * dz;
-  }
-  const t = Math.max(0, Math.min(1, ((px - ax) * abx + (pz - az) * abz) / abLenSq));
-  const dx = px - (ax + t * abx);
-  const dz = pz - (az + t * abz);
-  return dx * dx + dz * dz;
-};
-
-const segSegDistSq = (
-  ax0: number,
-  az0: number,
-  ax1: number,
-  az1: number,
-  bx0: number,
-  bz0: number,
-  bx1: number,
-  bz1: number,
-): number => {
-  const dax = ax1 - ax0;
-  const daz = az1 - az0;
-  const dbx = bx1 - bx0;
-  const dbz = bz1 - bz0;
-  const c1 = dax * (bz0 - az0) - daz * (bx0 - ax0);
-  const c2 = dax * (bz1 - az0) - daz * (bx1 - ax0);
-  const c3 = dbx * (az0 - bz0) - dbz * (ax0 - bx0);
-  const c4 = dbx * (az1 - bz0) - dbz * (ax1 - bx0);
-  if (((c1 > 0 && c2 < 0) || (c1 < 0 && c2 > 0)) && ((c3 > 0 && c4 < 0) || (c3 < 0 && c4 > 0))) {
-    return 0;
-  }
-  if (
-    Math.abs(c1) <= 1e-7 &&
-    Math.abs(c2) <= 1e-7 &&
-    Math.max(ax0, ax1) >= Math.min(bx0, bx1) - 1e-7 &&
-    Math.max(bx0, bx1) >= Math.min(ax0, ax1) - 1e-7 &&
-    Math.max(az0, az1) >= Math.min(bz0, bz1) - 1e-7 &&
-    Math.max(bz0, bz1) >= Math.min(az0, az1) - 1e-7
-  ) {
-    return 0;
-  }
-  return Math.min(
-    ptSegDistSq(ax0, az0, bx0, bz0, bx1, bz1),
-    ptSegDistSq(ax1, az1, bx0, bz0, bx1, bz1),
-    ptSegDistSq(bx0, bz0, ax0, az0, ax1, az1),
-    ptSegDistSq(bx1, bz1, ax0, az0, ax1, az1),
-  );
-};
-
-const connectorsConflict = (
-  cA: RoutingConnector,
-  kindA: LifeKind,
-  cB: RoutingConnector,
-  kindB: LifeKind,
-  startPos = 0,
-  maxSegA = 4,
-): boolean => {
-  const startJ = Math.min(4, Math.max(0, Math.floor(startPos)));
-  if (startJ >= 4) return false;
-  const firstT = Math.max(0, startPos - startJ);
-  const dimsA = LIFE_DIMENSIONS[kindA];
-  const dimsB = LIFE_DIMENSIONS[kindB];
-  const extraA = isWalkerKind(kindA) ? SIDEWALK_RISE_METRES : 0;
-  const extraB = isWalkerKind(kindB) ? SIDEWALK_RISE_METRES : 0;
-  if (
-    cA.maxY + extraA + dimsA.height <= cB.minY + 0.05 ||
-    cB.maxY + extraB + dimsB.height <= cA.minY + 0.05
-  ) {
-    return false;
-  }
-  const pad = dimsA.collisionRadius + dimsB.collisionRadius + 0.2;
-  if (
-    cA.maxX + pad < cB.minX ||
-    cB.maxX + pad < cA.minX ||
-    cA.maxZ + pad < cB.minZ ||
-    cB.maxZ + pad < cA.minZ
-  ) {
-    return false;
-  }
-  const latThreshSq = (dimsA.halfWidth + dimsB.halfWidth + 0.25) ** 2;
-  const crossThreshSq = pad * pad;
-  for (let i = 0; i < maxSegA; i++) {
-    const t0 = i / 4;
-    const t1 = (i + 1) / 4;
-    const ay0 = cA.y0 + (cA.y1 - cA.y0) * t0;
-    const ay1 = cA.y0 + (cA.y1 - cA.y0) * t1;
-    const aSegMinY = Math.min(ay0, ay1);
-    const aSegMaxY = Math.max(ay0, ay1) + extraA + dimsA.height;
-    const ax0 = cA.pts[i * 2]!;
-    const az0 = cA.pts[i * 2 + 1]!;
-    const ax1 = cA.pts[(i + 1) * 2]!;
-    const az1 = cA.pts[(i + 1) * 2 + 1]!;
-    const axMin = (ax0 < ax1 ? ax0 : ax1) - pad;
-    const axMax = (ax0 > ax1 ? ax0 : ax1) + pad;
-    const azMin = (az0 < az1 ? az0 : az1) - pad;
-    const azMax = (az0 > az1 ? az0 : az1) + pad;
-    const atx = cA.tans[i * 2]!;
-    const atz = cA.tans[i * 2 + 1]!;
-    for (let j = startJ; j < 4; j++) {
-      const u0 = (j + (j === startJ ? firstT : 0)) / 4;
-      const u1 = (j + 1) / 4;
-      const by0 = cB.y0 + (cB.y1 - cB.y0) * u0;
-      const by1 = cB.y0 + (cB.y1 - cB.y0) * u1;
-      const bSegMinY = Math.min(by0, by1);
-      const bSegMaxY = Math.max(by0, by1) + extraB + dimsB.height;
-      if (aSegMaxY <= bSegMinY + 0.05 || bSegMaxY <= aSegMinY + 0.05) continue;
-      let bx0 = cB.pts[j * 2]!;
-      let bz0 = cB.pts[j * 2 + 1]!;
-      const bx1 = cB.pts[(j + 1) * 2]!;
-      const bz1 = cB.pts[(j + 1) * 2 + 1]!;
-      if (j === startJ && firstT > 0) {
-        bx0 += (bx1 - bx0) * firstT;
-        bz0 += (bz1 - bz0) * firstT;
-      }
-      if (
-        (bx0 > bx1 ? bx0 : bx1) < axMin ||
-        (bx0 < bx1 ? bx0 : bx1) > axMax ||
-        (bz0 > bz1 ? bz0 : bz1) < azMin ||
-        (bz0 < bz1 ? bz0 : bz1) > azMax
-      ) {
-        continue;
-      }
-      const dSq = segSegDistSq(ax0, az0, ax1, az1, bx0, bz0, bx1, bz1);
-      if (dSq >= crossThreshSq) continue;
-      const dot = Math.abs(atx * cB.tans[j * 2]! + atz * cB.tans[j * 2 + 1]!);
-      if (dot > 0.92) {
-        if (dSq < latThreshSq) return true;
-      } else {
-        return true;
-      }
-    }
-  }
-  return false;
-};
-
 export const lifeRadius = (kind: LifeKind) => LIFE_DIMENSIONS[kind].collisionRadius;
-
-const defaultKinds: LifeKind[] = [
-  "motorbike",
-  "motorbike",
-  "motorbike",
-  "pedestrian",
-  "pedestrian",
-  "car",
-  "pedestrian",
-  "bicycle",
-  "motorbike",
-  "car",
-  "bus",
-  "tricycle",
-  "pedestrian",
-  "vendor",
-  "dog",
-  "cat",
-  "chicken",
-];
-
-function buildLifeRoster(profile?: LifeGenerationProfile | undefined): {
-  roster: LifeKind[];
-  hasPedestrians: boolean;
-  pedestriansPer100m: number | null;
-} {
-  if (!profile) {
-    return { roster: defaultKinds, hasPedestrians: true, pedestriansPer100m: null };
-  }
-  const ratio = clamp(
-    Number.isFinite(profile.motorbikeToCarRatio) ? profile.motorbikeToCarRatio : 2.5,
-    1,
-    20,
-  );
-  const pedsPer100m = clamp(
-    Number.isFinite(profile.pedestriansPer100m) ? profile.pedestriansPer100m : 3,
-    0,
-    30,
-  );
-  const carSlots = 2;
-  const motorbikeSlots = Math.max(2, Math.round(carSlots * ratio));
-  const supportKinds: LifeKind[] = [
-    "bus",
-    "tricycle",
-    "bicycle",
-    "vendor",
-    "dog",
-    "cat",
-    "chicken",
-  ];
-  const nonPedSlots = motorbikeSlots + carSlots + supportKinds.length;
-  const pedSlots =
-    pedsPer100m <= 0
-      ? 0
-      : Math.max(1, Math.round((nonPedSlots * pedsPer100m) / BASE_NON_PEDESTRIAN_PER_100M));
-  const groups: Array<{ kind: LifeKind; count: number }> = [
-    { kind: "motorbike", count: motorbikeSlots },
-    { kind: "car", count: carSlots },
-    ...(pedSlots > 0 ? [{ kind: "pedestrian" as const, count: pedSlots }] : []),
-    ...supportKinds.map((kind) => ({ kind, count: 1 })),
-  ];
-  const slots: Array<{ kind: LifeKind; position: number; order: number }> = [];
-  groups.forEach(({ kind, count }, order) => {
-    for (let slot = 0; slot < count; slot++) {
-      slots.push({ kind, position: (slot + 0.5) / count, order });
-    }
-  });
-  slots.sort((a, b) => a.position - b.position || a.order - b.order);
-  return {
-    roster: slots.map((slot) => slot.kind),
-    hasPedestrians: pedSlots > 0,
-    pedestriansPer100m: pedsPer100m,
-  };
-}
 
 export function isBoxDisjoint(
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number } | null,
@@ -643,6 +428,7 @@ function buildSafePoseSolid(
 export function createWorldSafePose(
   world: WorldData,
   massingPlan?: MassingPlan | null,
+  reserveForecourts = false,
 ): SafePoseFn {
   const solidBounds: SafePoseSolid[] = [];
   const pushSolid = (
@@ -669,17 +455,21 @@ export function createWorldSafePose(
       pushSolid(geometry, baseY, topY);
     }
   };
+  const landmarks = planFocalLandmarks(world, massingPlan);
+  // A newly recessed doorway provides local walking space, not a new through lane.
+  const streetWalls = reserveForecourts ? landmarks?.easternMassing : landmarks?.streetMassing;
   let massingBySource: Map<string, PlannedMassingItem[]> | null = null;
   if (massingPlan?.items.length) {
     massingBySource = new Map();
-    for (const item of massingPlan.items) {
+    for (const planned of massingPlan.items) {
+      const item = streetWalls?.get(planned.sourceBuildingId) ?? planned;
       const bucket = massingBySource.get(item.sourceBuildingId);
       if (bucket) bucket.push(item);
       else massingBySource.set(item.sourceBuildingId, [item]);
     }
   }
   const syntheticWorld = Boolean(world.manifest.isSynthetic);
-  for (const building of world.buildings) {
+  for (const building of (landmarks?.streetWorld ?? world).buildings) {
     if (building.hidden) continue;
     const fallbackBaseY = building.baseElevation ?? 0;
     const hasUnknownParentHeight = assessWallHeight(building, syntheticWorld).status === "unknown";
@@ -2055,10 +1845,15 @@ export function createLifeSimulation(
   seed = 1,
   profile?: LifeGenerationProfile | undefined,
   massingPlan?: MassingPlan | null | undefined,
-  initialTier: LifeTier = "mid",
-): LifeSimulation {
-  const { roster, hasPedestrians, pedestriansPer100m } = buildLifeRoster(profile);
+  initialTier?: LifeTier,
+): LifeSimulation & { warmInspectionRoutes(): void } {
   const graph = getCachedLifeGraph(world);
+  const population = createPopulation(
+    graph.edges.reduce((m, edge) => m + edge.length, 0),
+    profile,
+  );
+  const { agents, roster, rank: slotRosterRank } = population;
+  const emptyPopulation: LifeAgent[] = [];
   const discardChainMeta: PieceChainSampleMetaOut = {
     pieceIndex: 0,
     vCapUpcoming: Infinity,
@@ -2095,10 +1890,12 @@ export function createLifeSimulation(
   const crossPose: LanePoseOut = { x: 0, z: 0, tx: 1, tz: 0, angle: 0, vCap: 0 };
 
   const sidewalkIndex = graph.enabled ? getCachedRaisedSidewalkElevationIndex(world) : null;
+  const visits =
+    profile?.streetWalk && sidewalkIndex
+      ? createStreetVisits(profile.streetWalk, sidewalkIndex)
+      : null;
   let includeEstimatedSidewalks = true;
   const roadSurfaceIndex = graph.enabled ? getCachedRoadSurfaceIndex(world) : null;
-  const agents: LifeAgent[] = [];
-  const unplacedPedestrians: LifeAgent[] = [];
   const effectiveMassingPlan = massingPlan ?? profile?.massingPlan;
 
   const coreRadius =
@@ -2135,14 +1932,20 @@ export function createLifeSimulation(
     useEstimatedSidewalks: boolean,
   ): CachedRoutingBundle => {
     const safePose = getCachedWorldSafePose(world, bundleMassingPlan);
+    const through =
+      bundleMassingPlan && world === HOME_NEIGHBORHOOD
+        ? createWorldSafePose(world, bundleMassingPlan, true)
+        : safePose;
+    const layouts = world === HOME_NEIGHBORHOOD && visits ? profile?.laneLayouts : undefined;
     const builtRouting = buildRoutingNetwork(
       graph,
-      safePose,
+      useEstimatedSidewalks && visits ? throughWalkClearance(visits.entrances, through) : through,
       coreRadius,
       world,
       allowConnector,
       resolveConnectorEntryS,
       useEstimatedSidewalks,
+      useEstimatedSidewalks ? layouts?.street : layouts?.inspection,
     );
     const builtCoreDirectedIds = new Map<LifeKind, number[]>();
     const getCoreDirectedIds = (kind: LifeKind): readonly number[] | undefined => {
@@ -2188,7 +1991,8 @@ export function createLifeSimulation(
       byConfig = new Map<string, CachedRoutingBundle>();
       byMassing.set(massingKey, byConfig);
     }
-    const configKey = `${useEstimatedSidewalks ? 1 : 0}|${coreRadius ?? "none"}|${signalIntersectionCacheKey(signalIntersection)}`;
+    const visitKey = useEstimatedSidewalks ? (visits?.routingKey ?? "") : "";
+    const configKey = `${useEstimatedSidewalks ? 1 : 0}|${coreRadius ?? "none"}|${signalIntersectionCacheKey(signalIntersection)}|${visitKey}`;
     let cached = byConfig.get(configKey);
     if (!cached) {
       cached = createRoutingBundle(bundleMassingPlan, useEstimatedSidewalks);
@@ -2199,12 +2003,12 @@ export function createLifeSimulation(
 
   const normalBundle = getOrBuildRoutingBundle(effectiveMassingPlan, true);
   let confidenceBundle: CachedRoutingBundle | null = null;
+  const inspectionRoutes = () => (confidenceBundle ??= getOrBuildRoutingBundle(null, false));
   let safeAt = normalBundle.safeAt;
   let routing = normalBundle.routing;
   let getCoreDirectedIds = normalBundle.getCoreDirectedIds;
   const dCount = routing.dCount;
 
-  const slotRosterRank = new Uint16Array(caps.ultra);
   const slotMode = new Uint8Array(caps.ultra).fill(MODE_DORMANT);
   const slotDId = new Int32Array(caps.ultra);
   const slotS = new Float32Array(caps.ultra);
@@ -2258,30 +2062,12 @@ export function createLifeSimulation(
   const snapDId = new Int32Array(caps.ultra).fill(-1);
   const snapS = new Float32Array(caps.ultra);
   const snapSpeed = new Float32Array(caps.ultra);
-  const nodeBestWaiter = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
-  const nodeBestWaitTicks = new Uint16Array(Math.max(1, graph.nodes.length));
-  const nodeBestWaiterConn = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
-  const dirtyNodeWaiters = new Int32Array(Math.max(1, graph.nodes.length));
-  let dirtyNodeWaiterCount = 0;
-  const exitLaneBestWaiter = new Int32Array(Math.max(1, dCount)).fill(-1);
-  const exitLaneBestWaitTicks = new Uint16Array(Math.max(1, dCount));
-  const exitLaneDirtyMark = new Uint8Array(Math.max(1, dCount));
-  const dirtyExitLanes = new Int32Array(Math.max(1, dCount));
-  let dirtyExitLaneCount = 0;
   const signalWalkerIds = new Int32Array(caps.ultra);
   const longWaiterCandidateIds = new Int32Array(caps.ultra);
   const longWaiterIds = new Int32Array(caps.ultra);
   const longWaiterLinkIdx = new Int32Array(caps.ultra);
   const longWaiterCrosswalkClear = new Uint8Array(caps.ultra);
   const longWaiterExitY = new Float32Array(caps.ultra);
-  const readyWalkHead = new Int32Array(Math.max(1, graph.nodes.length)).fill(-1);
-  const readyWalkNext = new Int32Array(caps.ultra).fill(-1);
-  const readyWalkConn = new Int32Array(caps.ultra).fill(-1);
-  const readyWalkNarrow = new Uint8Array(caps.ultra);
-  const dirtyReadyWalkNodes = new Int32Array(Math.max(1, graph.nodes.length));
-  let dirtyReadyWalkNodeCount = 0;
-  let hasNodeBestWaiter = false;
-  let hasExitLaneReservation = false;
   const isControlledNode = (node: number) =>
     routing.physicalDeg[node]! > 2 || routing.physicalDeg[node]! === 1;
   const insertAgentGrid = (id: number, x: number, z: number) => {
@@ -2307,8 +2093,8 @@ export function createLifeSimulation(
   let tickCount = 0;
   let disposed = false;
   let density = 1;
-  let requestedTier: LifeTier = initialTier;
-  let populatedTier: LifeTier | null = null;
+  let requestedTier: LifeTier = initialTier ?? "mid";
+  let awaitingInitialTier = initialTier === undefined;
   let fps = 60;
 
   const diagnostics: LifeDiagnostics = {
@@ -2317,7 +2103,7 @@ export function createLifeSimulation(
     simulatedSeconds: 0,
     droppedCatchup: 0,
     graphEnabled: graph.enabled,
-    tier: initialTier,
+    tier: requestedTier,
     fps: 60,
     edgeTransitions: 0,
     altLinkSignalBlocks: 0,
@@ -2559,6 +2345,10 @@ export function createLifeSimulation(
         if (list[idx]!.rankDelta < list[best]!.rankDelta) best = idx;
       }
       if (list[best]!.rankDelta < 0) return best;
+    }
+    // Finish the marked crossing before turning onto the median path.
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]!.connectsPavement) return i;
     }
     const topBand = list.length > 2 ? 2 : list.length;
     return (agent.id + agent.transitions) % topBand;
@@ -3009,6 +2799,7 @@ export function createLifeSimulation(
 
   const deactivateAgent = (agent: LifeAgent) => {
     const id = agent.id;
+    passing?.reset(id);
     agent.active = false;
     agent.fade = 0;
     agent.ending = false;
@@ -3573,82 +3364,99 @@ export function createLifeSimulation(
     return false;
   };
 
-  const populate = (tier: LifeTier) => {
-    agents.length = 0;
-    unplacedPedestrians.length = 0;
-    gridHead.fill(-1);
-    occupiedNeighbors.fill(0);
-    gridNext.fill(-1);
-    slotMode.fill(MODE_DORMANT);
-    slotPlannedLink.fill(-1);
-    slotConnId.fill(-1);
-    slotConnNode.fill(-1);
-    slotPostCrossNode.fill(-1);
-    extraPostCrossNodes.clear();
-    slotApproachSpeed.fill(0);
-    slotCrossSpeed.fill(0);
-    slotConnTouchedRoad.fill(0);
-    slotConnOnRoad.fill(0);
-    slotConnHeld.fill(0);
-    slotConnHeldMask.fill(0);
-    slotWaitTicks.fill(0);
-    slotYieldTicks.fill(0);
-    slotRetire.fill(0);
-    slotDormantTick.fill(-1);
-    populatedTier = tier;
-    if (!graph.enabled || density === 0) return;
+  function canYieldOnRoad(agent: LifeAgent, opponent: LifeAgent) {
+    const id = agent.id;
+    const dId = slotDId[id]!;
+    const lane = routing.forKind(agent.kind).lanes[dId]!;
+    const minBack = laneReverseYieldMinS(
+      lane,
+      routing.physicalDeg,
+      LIFE_DIMENSIONS[agent.kind].halfLength,
+    );
+    return (
+      slotMode[id] === MODE_LANE &&
+      slotS[id]! <= minBack + 0.1 &&
+      slotConnNode[id]! < 0 &&
+      slotPostCrossNode[id]! < 0 &&
+      !signalNode[lane.fromNode] &&
+      !signalNode[lane.toNode] &&
+      slotMode[opponent.id] === MODE_CONN &&
+      slotConnHeld[opponent.id] === 0 &&
+      slotDId[opponent.id] === (dId ^ 1) &&
+      Math.cos(agent.rotation - opponent.rotation) < -0.9
+    );
+  }
 
-    let totalRoad = 0;
-    for (const edge of graph.edges) totalRoad += edge.length;
-    const rawTarget =
-      pedestriansPer100m === null
-        ? Math.round(totalRoad / 16)
-        : Math.round((totalRoad / 100) * (BASE_NON_PEDESTRIAN_PER_100M + pedestriansPer100m));
-    const count = Math.min(caps[tier], Math.max(8, rawTarget));
-    for (let i = 0; i < count; i++) {
-      let kind = roster[i % roster.length]!;
-      if (tier === "low" && isAnimal(kind)) kind = hasPedestrians ? "pedestrian" : "bicycle";
-      const agent: LifeAgent = {
-        id: agents.length,
-        kind,
-        x: 0,
-        z: 0,
-        y: 0.036,
-        rotation: 0,
-        speed: 0,
-        targetSpeed: 0,
-        edge: 0,
-        distance: 0,
-        fade: 1,
-        active: false,
-        seed: Math.floor(random() * 0xffffffff),
-        direction: 1,
-        ending: false,
-        transitions: 0,
-        junction: -1,
-        committedJunction: -1,
-        committedConnectorLength: 0,
-        committedConnectorCrosswalk: false,
-        plannedTargetEdge: -1,
-        waitTicks: 0,
-        blockedAltTargetEdge: -1,
-      };
-      if (!placeInitial(agent)) {
-        const canReturn =
-          !includeEstimatedSidewalks &&
-          (kind === "pedestrian" || routing.forKind(kind).spawnableDIds.length === 0);
-        if (!canReturn || normalBundle.routing.forKind(kind).spawnableDIds.length === 0) {
-          if (kind === "pedestrian") unplacedPedestrians.push(agent);
-          continue;
-        }
-        deactivateAgent(agent);
-      }
-      slotRosterRank[agent.id] = agent.id;
-      agents.push(agent);
+  function passingFooting(agent: LifeAgent, x: number, z: number, opponent?: LifeAgent) {
+    const edge = slotDId[agent.id]! >> 1;
+    const layer = roadLayerByEdge[edge]!;
+    if (layer !== 0) return null;
+    const currentMask = walkerOnCarriagewayMask(agent, -1);
+    // An existing head-on conflict may clear sideways, but cannot enter or cross a new traffic axis.
+    if (currentMask && opponent && !canYieldOnRoad(agent, opponent)) return null;
+    const nextMask = walkerPoseCarriagewayMask(
+      agent.kind,
+      x,
+      z,
+      agent.rotation,
+      roadRenderYByEdge[edge]!,
+      layer,
+      -1,
+    );
+    if (nextMask !== currentMask || (nextMask !== 0 && nextMask !== 1 && nextMask !== 2))
+      return null;
+    const { deckY, agentY } = resolveSurfaceAtDeck(agent.kind, edge, -1, 0, x, z);
+    if (
+      !canStepToHeight(agent, agentY) ||
+      !safeAt(x, z, agent.rotation, agent.kind, deckY, agentY) ||
+      !roomAt(agent, agent.kind, x, z, agent.rotation, 0.12, false, agentY)
+    )
+      return null;
+    return agentY;
+  }
+
+  const passing =
+    visits && world === HOME_NEIGHBORHOOD
+      ? createSidewalkPassing(agents, caps.ultra, fixed, passingFooting)
+      : null;
+  // A walker stepping aside still needs the original lane position when returning.
+  const blocksWalkerRetreat = (agent: LifeAgent, dId: number, curS: number, backS: number) => {
+    if (!passing) return false;
+    for (let o = laneHead[dId]!; o !== -1; o = laneNext[o]!) {
+      if (o === agent.id || !passing.isPassing(o) || snapS[o]! > curS) continue;
+      const clearance =
+        LIFE_DIMENSIONS[agent.kind].halfLength + LIFE_DIMENSIONS[agents[o]!.kind].halfLength + 0.12;
+      if (backS - snapS[o]! < clearance) return true;
     }
+    return false;
   };
 
-  populate(initialTier);
+  const placeForRoster = (agent: LifeAgent) => {
+    passing?.reset(agent.id);
+    if (agent.kind === "pedestrian" && includeEstimatedSidewalks && visits?.assign(agent, roomAt)) {
+      insertAgentGrid(agent.id, agent.x, agent.z);
+      return true;
+    }
+    if (placeInitial(agent)) return true;
+    const { kind } = agent;
+    const canReturn =
+      !includeEstimatedSidewalks &&
+      (kind === "pedestrian" || routing.forKind(kind).spawnableDIds.length === 0) &&
+      normalBundle.routing.forKind(kind).spawnableDIds.length > 0;
+    if (canReturn) deactivateAgent(agent);
+    return canReturn;
+  };
+
+  const resizePopulation = (tier: LifeTier) => {
+    diagnostics.tier = tier;
+    if (!graph.enabled) return;
+    gridHead.fill(-1);
+    occupiedNeighbors.fill(0);
+    population.resize(tier, random, deactivateAgent, insertAgentGrid, placeForRoster);
+    visits?.retain(agents);
+  };
+
+  resizePopulation(requestedTier);
 
   const schedule = (agent: LifeAgent, hour: number) =>
     agent.kind === "vendor"
@@ -3693,20 +3501,60 @@ export function createLifeSimulation(
     return true;
   };
 
-  const isNextMedianClear = (
-    agentId: number,
-    kind: LifeKind,
-    walker: boolean,
-    fromDId: number,
-    link: TransitionLink,
-  ): boolean => {
-    if (walker) return true;
+  const hasRoomBeyondTurn = (agent: LifeAgent, link: TransitionLink): boolean => {
+    const { id: agentId, kind } = agent;
     const kr = routing.forKind(kind);
     const nextLane = kr.lanes[link.toDId]!;
-    if (nextLane.isPerimeterExit || !isControlledNode(nextLane.toNode)) {
-      return true;
+    if (nextLane.isPerimeterExit) return true;
+    if (isWalkerKind(kind)) {
+      if (
+        world !== HOME_NEIGHBORHOOD ||
+        !includeEstimatedSidewalks ||
+        signalNode[nextLane.fromNode] ||
+        signalNode[nextLane.toNode]
+      )
+        return true;
+      const turns = kr.transitions[link.toDId]!;
+      if (turns.length !== 1) return true;
+      const onward = turns[0]!;
+      // A forced turn with no queuing space needs a clear landing on the far side.
+      if (onward.fromS - link.entryS >= LIFE_DIMENSIONS[kind].length + FOLLOW_MIN_GAP) return true;
+      for (let o = laneHead[link.toDId]!; o !== -1; o = laneNext[o]!) {
+        const other = agents[o]!;
+        if (o !== agentId && other.active && other.kind !== "vendor" && isWalkerKind(other.kind))
+          return false;
+      }
+      for (let o = connNodeHead[nextLane.fromNode]!; o !== -1; o = connNodeNext[o]!) {
+        const other = agents[o]!;
+        if (
+          o === agentId ||
+          !other.active ||
+          slotConnNode[o] !== nextLane.fromNode ||
+          !isWalkerKind(other.kind)
+        )
+          continue;
+        const target =
+          slotMode[o] === MODE_CONN
+            ? slotTargetDId[o]
+            : routing.forKind(other.kind).transitions[slotDId[o]!]![slotPlannedLink[o]!]?.toDId;
+        if (target === link.toDId) return false;
+      }
+      const exit = routing.connectors[onward.connectorId]!;
+      const surface = resolveAgentSurface(
+        kind,
+        MODE_LANE,
+        onward.toDId,
+        onward.entryS,
+        exit.endX,
+        exit.endZ,
+      );
+      return (
+        roomAt(agent, kind, exit.endX, exit.endZ, exit.endAngle, 0.15, true, surface.agentY) &&
+        isWalkerConnectorInteriorClear(agent, exit)
+      );
     }
-    if (!isDownstreamSignalEntryClear(kind, fromDId, link)) {
+    if (!isControlledNode(nextLane.toNode)) return true;
+    if (!isDownstreamSignalEntryClear(kind, link.fromDId, link)) {
       return false;
     }
     const usable = nextLane.length - nextLane.trimStart - nextLane.trimEnd;
@@ -3824,6 +3672,18 @@ export function createLifeSimulation(
           const other = agents[o]!;
           if (!other.active) continue;
           if (slotConnNode[o] === node) continue;
+          // A long vehicle can enter a short exit while its rear still blocks a different turn.
+          if (
+            slotMode[o] === MODE_LANE &&
+            slotDId[o] !== link.toDId &&
+            !isWalkerKind(agent.kind) &&
+            !isWalkerKind(other.kind) &&
+            slotS[o]! < LIFE_DIMENSIONS[other.kind].halfLength + 0.2 &&
+            routing.forKind(other.kind).lanes[slotDId[o]!]!.fromNode === node &&
+            connectorSweepsAgent(c, agent.kind, other, 0.2)
+          ) {
+            return false;
+          }
           const otherConnId = slotConnId[o]!;
           if (slotConnNode[o]! < 0 || otherConnId < 0) continue;
           if (slotConnHeld[o] === 1) {
@@ -3838,6 +3698,22 @@ export function createLifeSimulation(
             continue;
           }
           const otherConn = routing.connectors[otherConnId]!;
+          // A stalled follower may be waiting for this lane or for the short approach just behind it.
+          if (
+            slotMode[o] === MODE_CONN &&
+            slotWaitTicks[o]! >= 60 &&
+            isWalkerKind(agent.kind) &&
+            isWalkerKind(other.kind) &&
+            !signalNode[node] &&
+            !signalNode[selfLane.fromNode] &&
+            !signalNode[slotConnNode[o]!] &&
+            (slotTargetDId[o] === selfDId ||
+              routing.forKind(other.kind).lanes[slotTargetDId[o]!]!.toNode === selfLane.fromNode) &&
+            connectorSweepsAgent(otherConn, other.kind, agent, 0.12, slotS[o]!) &&
+            !connectorSweepsAgent(c, agent.kind, other, 0.2)
+          ) {
+            continue;
+          }
           if (
             connectorsConflict(
               c,
@@ -3855,96 +3731,18 @@ export function createLifeSimulation(
     return true;
   };
 
-  const yieldsToReadyCrosswalk = (
-    agent: LifeAgent,
-    node: number,
-    link: TransitionLink,
-  ): boolean => {
-    if (dirtyReadyWalkNodeCount === 0 || !signalNode[node] || readyWalkHead[node]! === -1) {
-      return false;
-    }
-    const walker = isWalkerKind(agent.kind);
-    const incoming = routing.connectors[link.connectorId]!;
-    const wait = slotWaitTicks[agent.id]!;
-    for (let w = readyWalkHead[node]!; w !== -1; w = readyWalkNext[w]!) {
-      if (slotConnNode[w]! >= 0 && slotConnHeld[w] === 0) continue;
-      const wConnId = readyWalkConn[w]!;
-      if (wConnId < 0) continue;
-      if (
-        walker &&
-        (slotConnHeld[w] !== 1 || slotConnNode[w] !== node || wConnId === link.connectorId)
-      )
-        continue;
-      if (wait >= 150 && slotWaitTicks[w]! < 75 && readyWalkNarrow[w] === 0) continue;
-      const wConn = routing.connectors[wConnId]!;
-      const otherKind = agents[w]!.kind;
-      const start = walker ? otherStartSeg(w, wConn, otherKind) : 0;
-      if (connectorsConflict(incoming, agent.kind, wConn, otherKind, start)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const isExitLaneReservedByOther = (agent: LifeAgent, link: TransitionLink): boolean => {
-    if (
-      !hasExitLaneReservation ||
-      isWalkerKind(agent.kind) ||
-      link.toDId < 0 ||
-      link.toDId >= dCount
-    ) {
-      return false;
-    }
-    const exitWaiterId = exitLaneBestWaiter[link.toDId]!;
-    return exitWaiterId >= 0 && exitWaiterId !== agent.id;
-  };
-
-  const tryClaimExitLaneReservation = (
-    id: number,
-    kind: LifeKind,
-    toDId: number,
-    waitTicks: number,
-  ): void => {
-    if (toDId < 0 || toDId >= dCount) return;
-    const targetLane = routing.forKind(kind).lanes[toDId]!;
-    if (!targetLane.isPerimeterExit && targetLane.length < LIFE_DIMENSIONS[kind].length + 0.5) {
-      return;
-    }
-    const prevExitBest = exitLaneBestWaiter[toDId]!;
-    const prevExitTicks = exitLaneBestWaitTicks[toDId]!;
-    if (
-      prevExitBest < 0 ||
-      waitTicks > prevExitTicks ||
-      (waitTicks === prevExitTicks && id < prevExitBest)
-    ) {
-      if (exitLaneDirtyMark[toDId] === 0) {
-        exitLaneDirtyMark[toDId] = 1;
-        dirtyExitLanes[dirtyExitLaneCount++] = toDId;
-      }
-      exitLaneBestWaiter[toDId] = id;
-      exitLaneBestWaitTicks[toDId] = waitTicks;
-      hasExitLaneReservation = true;
-    }
-  };
-
-  const yieldsToNodeWaiter = (agent: LifeAgent, node: number, link: TransitionLink): boolean => {
-    if (isExitLaneReservedByOther(agent, link)) {
-      return true;
-    }
-    if (!hasNodeBestWaiter) return false;
-    const wId = nodeBestWaiter[node]!;
-    if (wId < 0 || wId === agent.id) return false;
-    const wConnId = nodeBestWaiterConn[node]!;
-    if (wConnId < 0) return true;
-    const waiter = agents[wId]!;
-    return connectorsConflict(
-      routing.connectors[link.connectorId]!,
-      agent.kind,
-      routing.connectors[wConnId]!,
-      waiter.kind,
-      0,
-    );
-  };
+  const priority = createJunctionPriority({
+    agents,
+    signalNode,
+    slotWaitTicks,
+    slotConnNode,
+    slotConnHeld,
+    otherStartSeg,
+    get routing() {
+      return routing;
+    },
+  });
+  const { yieldsToReadyCrosswalk, isExitLaneReservedByOther, yieldsToNodeWaiter } = priority;
 
   const isWalkerConnectorInteriorClear = (
     agent: LifeAgent,
@@ -4012,7 +3810,7 @@ export function createLifeSimulation(
     if (!walker && !isDownstreamSignalEntryClear(agent.kind, slotDId[agent.id]!, link)) {
       return false;
     }
-    if (!isControlledNode(node)) return true;
+    if (!isControlledNode(node)) return !walker || hasRoomBeyondTurn(agent, link);
     const c = routing.connectors[link.connectorId]!;
     const degNode = routing.physicalDeg[node]!;
     const dims = LIFE_DIMENSIONS[agent.kind];
@@ -4081,7 +3879,7 @@ export function createLifeSimulation(
     if (walker && !isWalkerConnectorInteriorClear(agent, c)) {
       return false;
     }
-    if (!isNextMedianClear(agent.id, agent.kind, walker, slotDId[agent.id]!, link)) {
+    if (!hasRoomBeyondTurn(agent, link)) {
       return false;
     }
     return isCrossNodeClear(agent, node, link);
@@ -4103,6 +3901,39 @@ export function createLifeSimulation(
     return false;
   };
 
+  function blocksOpposingTurn(agent: LifeAgent, curS: number) {
+    const dId = slotDId[agent.id]!;
+    const network = routing.forKind(agent.kind);
+    const lane = network.lanes[dId]!;
+    const link = network.transitions[dId]![slotPlannedLink[agent.id]!];
+    if (!link || curS < link.fromS - 1.2 || signalNode[lane.toNode]) return false;
+    const conn = routing.connectors[link.connectorId]!;
+    // Use a stable tie-break so two blocked walkers cannot retreat at the same time.
+    for (const other of agents) {
+      const id = other.id;
+      if (
+        id >= agent.id ||
+        !other.active ||
+        other.visit ||
+        other.kind === "vendor" ||
+        !isWalkerKind(other.kind) ||
+        slotWaitTicks[id]! < 60 ||
+        slotMode[id] !== MODE_LANE ||
+        slotConnNode[id]! >= 0 ||
+        !connectorSweepsAgent(conn, agent.kind, other, 0.15)
+      )
+        continue;
+      const otherNetwork = routing.forKind(other.kind);
+      const turn = otherNetwork.transitions[slotDId[id]!]![slotPlannedLink[id]!];
+      if (
+        turn &&
+        connectorSweepsAgent(routing.connectors[turn.connectorId]!, other.kind, agent, 0.15)
+      )
+        return true;
+    }
+    return false;
+  }
+
   const noteLaneWait = (
     agent: LifeAgent,
     curS: number,
@@ -4121,7 +3952,15 @@ export function createLifeSimulation(
       return;
     }
     if (nextWait < 45 || curS <= minBackS + 0.1) return;
-    if (blockedBySpace) {
+    if (
+      blockedBySpace ||
+      (passing &&
+        includeEstimatedSidewalks &&
+        isWalkerKind(agent.kind) &&
+        nextWait >= 120 &&
+        (tickCount + id) % 30 === 0 &&
+        blocksOpposingTurn(agent, curS))
+    ) {
       slotYieldTicks[id] = 25;
       return;
     }
@@ -5002,26 +4841,7 @@ export function createLifeSimulation(
     }
     dirtyConnNodeCount = 0;
     activeCrosswalkAxisMask.fill(0);
-    for (let i = 0; i < dirtyReadyWalkNodeCount; i++) {
-      readyWalkHead[dirtyReadyWalkNodes[i]!] = -1;
-    }
-    dirtyReadyWalkNodeCount = 0;
-    for (let i = 0; i < dirtyNodeWaiterCount; i++) {
-      const n = dirtyNodeWaiters[i]!;
-      nodeBestWaiter[n] = -1;
-      nodeBestWaitTicks[n] = 0;
-      nodeBestWaiterConn[n] = -1;
-    }
-    dirtyNodeWaiterCount = 0;
-    hasNodeBestWaiter = false;
-    for (let i = 0; i < dirtyExitLaneCount; i++) {
-      const d = dirtyExitLanes[i]!;
-      exitLaneBestWaiter[d] = -1;
-      exitLaneBestWaitTicks[d] = 0;
-      exitLaneDirtyMark[d] = 0;
-    }
-    dirtyExitLaneCount = 0;
-    hasExitLaneReservation = false;
+    priority.beginStep();
 
     const agentCount = agents.length;
     let signalWalkerCount = 0;
@@ -5035,7 +4855,14 @@ export function createLifeSimulation(
       agent.blockedAltTargetEdge = -1;
       if (!agent.active) continue;
       insertAgentGrid(id, agent.x, agent.z);
+      if (agent.visit) continue;
       const modeNow = slotMode[id]!;
+      const readyOnLane =
+        modeNow === MODE_LANE &&
+        agent.kind !== "vendor" &&
+        slotConnNode[id]! < 0 &&
+        slotYieldTicks[id] === 0 &&
+        !passing?.isPassing(id);
       if (modeNow === MODE_LANE && dCount > 0) {
         const dId = slotDId[id]!;
         if (laneHead[dId] === -1) {
@@ -5043,7 +4870,7 @@ export function createLifeSimulation(
         }
         laneNext[id] = laneHead[dId]!;
         laneHead[dId] = id;
-        if (agent.kind !== "vendor" && slotConnNode[id]! < 0 && slotWaitTicks[id]! >= 75) {
+        if (readyOnLane && slotWaitTicks[id]! >= PRIORITY_WAIT_TICKS) {
           longWaiterCandidateIds[longWaiterCandidateCount++] = id;
         }
       }
@@ -5167,7 +4994,7 @@ export function createLifeSimulation(
               slotConnNode[id]! >= 0 &&
               slotConnId[id]! >= 0 &&
               signalNode[slotConnNode[id]!]) ||
-            (modeNow === MODE_LANE && slotConnNode[id]! < 0 && slotYieldTicks[id]! === 0)
+            readyOnLane
           ) {
             signalWalkerIds[signalWalkerCount++] = id;
           }
@@ -5211,13 +5038,7 @@ export function createLifeSimulation(
           ) {
             continue;
           }
-          readyWalkConn[id] = cId;
-          readyWalkNarrow[id] = 1;
-          if (readyWalkHead[cNode] === -1) {
-            dirtyReadyWalkNodes[dirtyReadyWalkNodeCount++] = cNode;
-          }
-          readyWalkNext[id] = readyWalkHead[cNode]!;
-          readyWalkHead[cNode] = id;
+          priority.markCrosswalkReady(id, cNode, cId, true);
           continue;
         }
         const dId = slotDId[id]!;
@@ -5284,16 +5105,9 @@ export function createLifeSimulation(
         )
           continue;
         if (!isWalkerConnectorInteriorClear(agent, pConn)) continue;
-        readyWalkConn[id] = planned.connectorId;
-        readyWalkNarrow[id] =
-          crosswalkAdmissionCutoff(curS, stopS, planned, agent.speed, cw, dryFallback) < 7.99
-            ? 1
-            : 0;
-        if (readyWalkHead[node] === -1) {
-          dirtyReadyWalkNodes[dirtyReadyWalkNodeCount++] = node;
-        }
-        readyWalkNext[id] = readyWalkHead[node]!;
-        readyWalkHead[node] = id;
+        const narrow =
+          crosswalkAdmissionCutoff(curS, stopS, planned, agent.speed, cw, dryFallback) < 7.99;
+        priority.markCrosswalkReady(id, node, planned.connectorId, narrow);
       }
     }
 
@@ -5301,8 +5115,6 @@ export function createLifeSimulation(
     for (let li = 0; li < longWaiterCandidateCount; li++) {
       const id = longWaiterCandidateIds[li]!;
       const agent = agents[id]!;
-      const waitTicks = slotWaitTicks[id]!;
-
       const dId = slotDId[id]!;
       const kr = routing.forKind(agent.kind);
       const lane = kr.lanes[dId]!;
@@ -5372,7 +5184,7 @@ export function createLifeSimulation(
           plannedExitDeckY,
         )
       ) {
-        tryClaimExitLaneReservation(id, agent.kind, planned.toDId, waitTicks);
+        priority.claimExit(agent, planned.toDId);
       }
       longWaiterIds[longWaiterCount] = id;
       longWaiterLinkIdx[longWaiterCount] = linkIdx;
@@ -5384,7 +5196,6 @@ export function createLifeSimulation(
     for (let wi = 0; wi < longWaiterCount; wi++) {
       const id = longWaiterIds[wi]!;
       const agent = agents[id]!;
-      const waitTicks = slotWaitTicks[id]!;
       const dId = slotDId[id]!;
       const kr = routing.forKind(agent.kind);
       const lane = kr.lanes[dId]!;
@@ -5406,7 +5217,7 @@ export function createLifeSimulation(
           includeEstimatedSidewalks ||
           isWalkerTransitionSupported(agent.kind, planned)) &&
         plannedCrosswalkClear &&
-        isNextMedianClear(id, agent.kind, walker, dId, planned) &&
+        hasRoomBeyondTurn(agent, planned) &&
         roomAt(
           agent,
           agent.kind,
@@ -5417,6 +5228,7 @@ export function createLifeSimulation(
           true,
           plannedExitY,
         ) &&
+        (!walker || isWalkerConnectorInteriorClear(agent, plannedConn)) &&
         isCrossNodeClear(agent, lane.toNode, planned);
       if (!feasible && list.length > 1) {
         for (let alt = 1; alt < list.length; alt++) {
@@ -5455,7 +5267,7 @@ export function createLifeSimulation(
               includeEstimatedSidewalks ||
               isWalkerTransitionSupported(agent.kind, altLink)) &&
             !yieldsToReadyCrosswalk(agent, lane.toNode, altLink) &&
-            isNextMedianClear(id, agent.kind, walker, dId, altLink) &&
+            hasRoomBeyondTurn(agent, altLink) &&
             roomAt(
               agent,
               agent.kind,
@@ -5473,6 +5285,7 @@ export function createLifeSimulation(
                 altConn.endZ,
               ).agentY,
             ) &&
+            (!walker || isWalkerConnectorInteriorClear(agent, altConn)) &&
             isCrossNodeClear(agent, lane.toNode, altLink)
           ) {
             feasible = true;
@@ -5481,20 +5294,7 @@ export function createLifeSimulation(
           }
         }
       }
-      if (feasible) {
-        const node = lane.toNode;
-        const prevBest = nodeBestWaiter[node]!;
-        const prevTicks = nodeBestWaitTicks[node]!;
-        if (prevBest < 0 || waitTicks > prevTicks || (waitTicks === prevTicks && id < prevBest)) {
-          if (prevBest < 0) {
-            dirtyNodeWaiters[dirtyNodeWaiterCount++] = node;
-          }
-          nodeBestWaiter[node] = id;
-          nodeBestWaitTicks[node] = waitTicks;
-          nodeBestWaiterConn[node] = waiterConnId;
-          hasNodeBestWaiter = true;
-        }
-      }
+      if (feasible) priority.claimTurn(id, lane.toNode, waiterConnId);
     }
 
     for (let ai = 0; ai < agentCount; ai++) {
@@ -5503,6 +5303,22 @@ export function createLifeSimulation(
       const mode = slotMode[id]!;
       const eligible = slotRosterRank[id]! < desired && schedule(agent, hour);
       const walker = isWalkerKind(agent.kind);
+      if (agent.visit && visits) {
+        if (!includeEstimatedSidewalks) continue;
+        const present = eligible && visits.groupReady(agent.visit, slotRosterRank, desired);
+        if (
+          !agent.active &&
+          present &&
+          roomAt(agent, agent.kind, agent.x, agent.z, agent.rotation, 0.12, false, agent.y)
+        ) {
+          agent.active = true;
+          insertAgentGrid(id, agent.x, agent.z);
+        }
+        if (agent.active) visits.advance(agent, dt, present, wet, safeAt, roomAt);
+        slotWaitTicks[id] =
+          agent.active && agent.speed === 0 ? Math.min(65535, slotWaitTicks[id]! + 1) : 0;
+        continue;
+      }
 
       if (agent.kind === "vendor") {
         if (!eligible) {
@@ -5651,6 +5467,14 @@ export function createLifeSimulation(
             : agent.kind === "car"
               ? 6
               : 7;
+      if (
+        walker &&
+        includeEstimatedSidewalks &&
+        passing?.advance(agent, slotS[id]!, tickCount, slotConnHeld[id] === 1)
+      ) {
+        slotYieldTicks[id] = 0;
+        continue;
+      }
       const laneForPause =
         mode === MODE_LANE && dCount > 0 && agent.kind === "pedestrian"
           ? routing.forKind(agent.kind).lanes[slotDId[id]!]
@@ -6429,19 +6253,14 @@ export function createLifeSimulation(
         curS >= initialStopS - 3.0 &&
         isInfeasibleSignalCrosswalk(agent.kind, initialStopS, lane.toNode, initialLink, walker);
       const initialControlled = initialLink !== null && isControlledNode(lane.toNode);
-      const holdsInitialExitReservation =
-        hasExitLaneReservation &&
-        !walker &&
-        initialLink !== null &&
-        initialLink.toDId >= 0 &&
-        initialLink.toDId < dCount &&
-        exitLaneBestWaiter[initialLink.toDId] === id;
       if (
         !committed &&
+        slotYieldTicks[id] === 0 &&
         initialLink &&
         list.length > 1 &&
         (initialInfeasibleCrosswalk ||
           (slotWaitTicks[id]! >= 30 &&
+            (walker || !hasSameBandLeader(id, agent.kind, dId, curS)) &&
             !isHeldBySignal(
               agent.kind,
               dId,
@@ -6453,7 +6272,7 @@ export function createLifeSimulation(
               agent.speed,
               dryFallback,
             ) &&
-            (!holdsInitialExitReservation ||
+            (!priority.holdsPriority(agent, lane.toNode, initialLink) ||
               !canEnterJunction(agent, lane.toNode, initialLink) ||
               (initialControlled && yieldsToNodeWaiter(agent, lane.toNode, initialLink)))))
       ) {
@@ -6499,38 +6318,12 @@ export function createLifeSimulation(
             continue;
           }
           if (
-            !isExitLaneReservedByOther(agent, candLink) &&
-            canEnterJunction(agent, lane.toNode, candLink) &&
-            (!holdsInitialExitReservation ||
-              !initialControlled ||
-              !yieldsToNodeWaiter(agent, lane.toNode, candLink))
+            !yieldsToNodeWaiter(agent, lane.toNode, candLink) &&
+            canEnterJunction(agent, lane.toNode, candLink)
           ) {
             linkIdx = candIdx;
             setPlannedLink(agent, dId, candIdx);
-            if (hasNodeBestWaiter && nodeBestWaiter[lane.toNode] === id) {
-              nodeBestWaiterConn[lane.toNode] = candLink.connectorId;
-            }
-            if (!walker && initialLink.toDId !== candLink.toDId) {
-              if (
-                hasExitLaneReservation &&
-                initialLink.toDId >= 0 &&
-                initialLink.toDId < dCount &&
-                exitLaneBestWaiter[initialLink.toDId] === id
-              ) {
-                exitLaneBestWaiter[initialLink.toDId] = -1;
-                exitLaneBestWaitTicks[initialLink.toDId] = 0;
-              }
-              const waitTicks = slotWaitTicks[id]!;
-              const candCommitS = Math.max(0.1, candLink.fromS - dims.halfLength - 0.25);
-              if (
-                waitTicks >= 75 &&
-                initialControlled &&
-                curS >= candCommitS - 3.0 &&
-                !hasSameBandLeader(id, agent.kind, dId, curS)
-              ) {
-                tryClaimExitLaneReservation(id, agent.kind, candLink.toDId, waitTicks);
-              }
-            }
+            priority.changeTurn(agent, lane.toNode, initialLink, candLink, curS, initialControlled);
             diagnostics.altLinkSwitches!++;
             switched = true;
             break;
@@ -6640,6 +6433,7 @@ export function createLifeSimulation(
         const backS =
           requestedBackS < curS - 1e-4 ? sampleMovement(agent, lane, curS, requestedBackS) : null;
         if (backS !== null) {
+          if (walker && blocksWalkerRetreat(agent, dId, curS, backS)) continue;
           const backEdgeIdx = dId >> 1;
           const backRoadY = roadRenderYByEdge[backEdgeIdx] ?? 0.02;
           const backLayer = roadLayerByEdge[backEdgeIdx] ?? 0;
@@ -6837,10 +6631,28 @@ export function createLifeSimulation(
               ? Math.max(cruise, 1.15)
               : cruise
           : cruise;
-      const targetSpeed = Math.min(laneCruise, vCurve, vFollow, vStop);
+      if (visits && !walker && !committed) {
+        vStop = Math.min(
+          vStop,
+          visits.yieldSpeed(
+            agent,
+            dims.halfLength,
+            dims.halfWidth,
+            SERVICE_BRAKE,
+            bestGap,
+            bestSpeed,
+          ),
+        );
+      }
+      const personalPace = visits && !walker && !committed ? 0.92 + (agent.seed % 9) * 0.01 : 1;
+      const targetSpeed = Math.min(laneCruise * personalPace, vCurve, vFollow, vStop);
       agent.targetSpeed = targetSpeed;
+      const acceleration =
+        visits && !walker && !committed
+          ? ACCEL_RATE * (0.78 + (agent.seed % 23) * 0.01)
+          : ACCEL_RATE;
       agent.speed = clamp(
-        agent.speed + clamp(targetSpeed - agent.speed, -SERVICE_BRAKE * dt, ACCEL_RATE * dt),
+        agent.speed + clamp(targetSpeed - agent.speed, -SERVICE_BRAKE * dt, acceleration * dt),
         0,
         7,
       );
@@ -7563,29 +7375,35 @@ export function createLifeSimulation(
 
   const syncAgentDiagnostics = () => {
     let activeCount = 0;
-    for (const agent of agents) {
+    const visibleAgents = density === 0 ? emptyPopulation : agents;
+    for (const agent of visibleAgents) {
       if (agent.active && agent.fade >= 0.05) activeCount += 1;
     }
-    diagnostics.agentCount = agents.length;
+    diagnostics.agentCount = visibleAgents.length;
     diagnostics.activeAgentCount = activeCount;
   };
 
   return {
     graph,
-    agents,
+    get agents() {
+      return density === 0 ? emptyPopulation : agents;
+    },
     get clock() {
       return clock;
     },
     get diagnostics() {
       return diagnostics;
     },
+    warmInspectionRoutes() {
+      if (disposed || !graph.enabled) return;
+      const inspection = inspectionRoutes();
+      for (const kind of new Set(roster)) inspection.routing.forKind(kind);
+    },
     update(dt, settings = {}) {
       if (disposed) return;
       includeEstimatedSidewalks = !settings.hideEstimatedSidewalks;
       const prevRouting = routing;
-      const targetBundle = !includeEstimatedSidewalks
-        ? (confidenceBundle ??= getOrBuildRoutingBundle(null, false))
-        : normalBundle;
+      const targetBundle = includeEstimatedSidewalks ? normalBundle : inspectionRoutes();
       const routingChanged = targetBundle.routing !== routing;
       if (routingChanged) {
         routing = targetBundle.routing;
@@ -7596,40 +7414,28 @@ export function createLifeSimulation(
       if (Number.isFinite(settings.density)) density = clamp(settings.density!, 0, 1);
       requestedTier = settings.tier ?? requestedTier;
       fps = Number.isFinite(settings.fps) ? clamp(settings.fps!, 1, 240) : fps;
-      const tier =
-        fps < 24
-          ? "low"
-          : requestedTier === "ultra" && fps < 40
-            ? "high"
-            : requestedTier === "high" && fps < 40
-              ? "mid"
-              : requestedTier;
-      if (tier !== populatedTier || (density > 0 && agents.length === 0)) {
-        diagnostics.tier = tier;
-        populate(tier);
-      } else if (
+      const tier = populationTier(requestedTier, fps);
+      // Legacy callers select their seeded starting roster on the first update.
+      if (awaitingInitialTier && requestedTier !== diagnostics.tier) {
+        population.clear();
+        visits?.retain(agents);
+        resizePopulation(tier);
+      }
+      awaitingInitialTier = false;
+      if (
         routingChanged &&
-        density > 0 &&
-        unplacedPedestrians.length > 0 &&
+        population.deferred.length > 0 &&
         routing.forKind("pedestrian").spawnableDIds.length > 0
       ) {
-        const survivorCount = agents.length;
-        let survivor = 0;
-        let rank = 0;
-        for (const agent of unplacedPedestrians) {
-          // A deferred ID counts the retained slots preceding that roster request.
-          while (survivor < agent.id) slotRosterRank[survivor++] = rank++;
-          agent.id = agents.length;
-          slotRosterRank[agent.id] = rank++;
-          deactivateAgent(agent);
-          agents.push(agent);
-        }
-        while (survivor < survivorCount) slotRosterRank[survivor++] = rank++;
-        unplacedPedestrians.length = 0;
+        population.restorePedestrians(deactivateAgent);
       }
-      if (density === 0) agents.length = 0;
       if (routingChanged) {
         for (const agent of agents) {
+          passing?.reset(agent.id);
+          if (agent.visit) {
+            agent.active = false;
+            continue;
+          }
           if (!agent.active) continue;
           const { id, kind, x, z, rotation } = agent;
           const mode = slotMode[id]!;
@@ -7751,6 +7557,7 @@ export function createLifeSimulation(
           agent.y = surface.agentY;
         }
       }
+      if (tier !== diagnostics.tier) resizePopulation(tier);
       diagnostics.fps = fps;
       if (settings.visible === false || settings.speed === 0) {
         if (settings.visible === false) accumulator = 0;
@@ -7761,7 +7568,7 @@ export function createLifeSimulation(
       accumulator += safeDt * (settings.speed === 4 ? 4 : 1);
       let steps = 0;
       while (accumulator + 1e-10 >= fixed && steps < 12) {
-        step(fixed, settings);
+        if (density > 0) step(fixed, settings);
         accumulator = Math.max(0, accumulator - fixed);
         clock += fixed;
         steps++;
@@ -7775,8 +7582,8 @@ export function createLifeSimulation(
     },
     dispose() {
       disposed = true;
-      agents.length = 0;
-      unplacedPedestrians.length = 0;
+      population.clear();
+      visits?.retain(agents);
       slotMode.fill(MODE_DORMANT);
       slotConnNode.fill(-1);
       slotConnId.fill(-1);

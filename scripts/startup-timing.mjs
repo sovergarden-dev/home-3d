@@ -69,15 +69,25 @@ try {
         const paint = performance
           .getEntriesByType("paint")
           .find((entry) => entry.name === "first-contentful-paint");
-        const probe = document.createElement("canvas").getContext("webgl2");
+        const host = document.querySelector('[data-testid="demo-scene"]');
+        const probe = host.querySelector("canvas").getContext("webgl2");
         return {
           ...window.__startupMarks,
+          firstSubmissionMs: Number(host.dataset.firstSubmissionMs),
+          inspectionWarmMs: Number(host.dataset.inspectionWarmMs),
           fcp: paint ? Math.round(paint.startTime) : null,
           parallelShaderCompile: Boolean(probe?.getExtension("KHR_parallel_shader_compile")),
         };
       });
-      const required = [marks.fcp, marks.firstFrame, marks.allVariants, marks.ready];
-      if (required.some((mark) => typeof mark !== "number")) throw Error("STARTUP_MARKS_MISSING");
+      const required = [
+        marks.fcp,
+        marks.firstSubmissionMs,
+        marks.firstFrame,
+        marks.inspectionWarmMs,
+        marks.allVariants,
+        marks.ready,
+      ];
+      if (!required.every(Number.isFinite)) throw Error("STARTUP_MARKS_MISSING");
       const row = {
         run,
         ...marks,
@@ -94,12 +104,22 @@ try {
 } finally {
   await browser.close();
 }
-const keys = ["fcp", "firstFrame", "allVariants", "ready", "firstFrameToReadyMs"];
+const keys = [
+  "fcp",
+  "firstSubmissionMs",
+  "inspectionWarmMs",
+  "firstFrame",
+  "allVariants",
+  "ready",
+  "firstFrameToReadyMs",
+];
 await writeFile(
   `${output}/startup-timing.json`,
   JSON.stringify(
     {
-      syntheticOnly: true,
+      syntheticOnly: measured.syntheticOnly,
+      submissionMethod:
+        "firstSubmissionMs is the CPU return from the initial render. inspectionWarmMs times the synchronous route preparation that follows it. The firstFrame DOM observation can include both.",
       method:
         "Production build behind scripts/production-server.mjs, headed browser on the real GPU, 1280x720 DPR 1, service worker blocked, a new context per run after a same-origin document without scripts, no network or CPU throttling. Times are performance.now() in the page: firstFrame = data-memory-geometries first appears, allVariants = data-startup-variants first reads n/n, ready = data-scene-state first reads ready. Long tasks come from PerformanceObserver; longTasksAfterFirstFrame counts those starting at or after firstFrame. Median of all runs; no sample removed.",
       environment: measured,

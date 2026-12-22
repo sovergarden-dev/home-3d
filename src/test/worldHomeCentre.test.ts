@@ -1,9 +1,10 @@
 import * as THREE from "three";
+import { frameDistrict } from "@/engine/world/districtDisc";
+import { CAMERA_PRESETS } from "@/world/cameraPresets";
 import { describe, expect, it } from "vitest";
 import {
   deriveShadowCameraBounds,
   dioramaFocusSpan,
-  homeMarkerElevation,
   isSoftwareWebGLContext,
   resolveShadowMapNeedsUpdate,
   shouldInvalidateShadowMap,
@@ -49,7 +50,36 @@ const worldWithoutLot: WorldData = {
 };
 
 describe("fixed home camera frame", () => {
-  it("fits the full OSM extent and preserves the home-origin marker at usable zoom", () => {
+  it("fits the entire circular rim in the overview on both orientations and releases the lens at street level", () => {
+    const { distance, yaw, pitch, target } = CAMERA_PRESETS.find(
+      (preset) => preset.id === "overview",
+    )!.fly;
+    const focus = new THREE.Vector3(...target);
+    for (const aspect of [390 / 844, 844 / 390, 1440 / 900]) {
+      const camera = new THREE.PerspectiveCamera(42, aspect, 0.3, 4000);
+      camera.position.setFromSphericalCoords(distance, Math.PI / 2 - pitch, yaw).add(focus);
+      camera.lookAt(focus);
+      frameDistrict(camera, focus, distance);
+      camera.updateMatrixWorld();
+      let outer = 0;
+      for (let i = 0; i < 360; i++) {
+        const angle = THREE.MathUtils.degToRad(i);
+        for (const y of [-30, 0, 18]) {
+          const p = new THREE.Vector3(300 * Math.sin(angle), y, 300 * Math.cos(angle)).project(
+            camera,
+          );
+          outer = Math.max(outer, Math.abs(p.x), Math.abs(p.y));
+        }
+      }
+      expect(outer).toBeGreaterThan(0.65);
+      expect(outer).toBeLessThan(0.98);
+      frameDistrict(camera, focus, 30);
+      expect(camera.zoom).toBe(1);
+      expect(camera.view?.enabled).toBe(false);
+    }
+  });
+
+  it("fits the full OSM extent and keeps a usable opening zoom", () => {
     const frame = worldCameraFrame(HOME_NEIGHBORHOOD);
     expect(frame.radius).toBeGreaterThan(800);
     expect(frame.groundSize / 2).toBeGreaterThan(frame.radius);
@@ -73,82 +103,6 @@ describe("private-world home centre", () => {
   it("uses the configured ENU origin when parcel geometry is not available", () => {
     const centre = worldHomeCentre(worldWithoutLot);
     expect([centre.x, centre.z]).toEqual([0, 0]);
-  });
-
-  it("raises the center marker above a verified building covering the origin while keeping empty sites at ground height", () => {
-    expect(homeMarkerElevation(worldWithoutLot, [0, 0])).toBe(0.35);
-
-    const occupiedWorld: WorldData = {
-      ...worldWithoutLot,
-      buildings: [
-        {
-          localId: "building-focal-test",
-          geometry: {
-            type: "Polygon",
-            coordinates: [
-              [
-                [-2, -2],
-                [6, -2],
-                [6, 2],
-                [-2, 2],
-                [-2, -2],
-              ],
-            ],
-          },
-          footprintKind: "footprint",
-          wallHeight: 7.4,
-          levels: 2,
-          roofType: "corrugated",
-          roofHeight: 0.9,
-          provenance: { source: "survey", quality: "verified" },
-          attributes: { wallHeight: { source: "survey", quality: "verified" } },
-          parts: [
-            {
-              localId: "building-focal-test-front",
-              geometry: {
-                type: "Polygon",
-                coordinates: [
-                  [
-                    [-2, -2],
-                    [2, -2],
-                    [2, 2],
-                    [-2, 2],
-                    [-2, -2],
-                  ],
-                ],
-              },
-              wallHeight: 7.8,
-              levels: 2,
-              roofType: "flat",
-              provenance: { source: "survey", quality: "verified" },
-              attributes: { wallHeight: { source: "survey", quality: "verified" } },
-            },
-            {
-              localId: "building-focal-test-rear",
-              geometry: {
-                type: "Polygon",
-                coordinates: [
-                  [
-                    [2, -2],
-                    [6, -2],
-                    [6, 2],
-                    [2, 2],
-                    [2, -2],
-                  ],
-                ],
-              },
-              wallHeight: 7.0,
-              levels: 2,
-              roofType: "corrugated",
-              roofHeight: 0.9,
-              provenance: { source: "survey", quality: "verified" },
-              attributes: { wallHeight: { source: "survey", quality: "verified" } },
-            },
-          ],
-        },
-      ],
-    };
-    expect(homeMarkerElevation(occupiedWorld, [0, 0])).toBeCloseTo(8.6, 5);
   });
 });
 

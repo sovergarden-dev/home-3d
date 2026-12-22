@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { expect, onTestFinished, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeArrayBuffer } from "geotiff";
@@ -14,6 +14,7 @@ for (const projected of [false, true])
   for (const shiftedTiePoint of [false, true])
     test(`reads real synthetic GeoTIFF bytes in ${projected ? "UTM" : "WGS84"}, using only the latest year; shifted tie point ${shiftedTiePoint}`, async () => {
       const dir = mkdtempSync(join(tmpdir(), "home3d-open-buildings-synthetic-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
       const origin = { longitude: 0.6, latitude: 0.4, altitude: 0 };
       const point = proj4("EPSG:4326", "+proj=utm +zone=31 +datum=WGS84 +units=m +no_defs", [
         origin.longitude,
