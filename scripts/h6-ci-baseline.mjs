@@ -1,15 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import {
-  copyFile,
-  lstat,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  symlink,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { cpus, tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -45,11 +35,12 @@ try {
   }
   execFileSync("git", ["worktree", "add", "--detach", checkout, sourceSha], { stdio: "pipe" });
   worktreeAdded = true;
-  await symlink(
-    path.join(root, "node_modules"),
-    path.join(checkout, "node_modules"),
-    process.platform === "win32" ? "junction" : "dir",
-  );
+  // The pinned application imports packages that the live application no longer uses.
+  execFileSync("bun", ["install", "--frozen-lockfile", "--ignore-scripts"], {
+    cwd: checkout,
+    stdio: "inherit",
+    windowsHide: true,
+  });
   await copyFile(
     path.join(root, "tests/e2e/cycle-budget.spec.ts"),
     path.join(checkout, "tests/e2e/cycle-budget.spec.ts"),
@@ -57,7 +48,7 @@ try {
   const launcher = path.join(temporary, "serve-baseline.mjs");
   await writeFile(
     launcher,
-    `import { createServer } from ${JSON.stringify(pathToFileURL(path.join(root, "node_modules/vite/dist/node/index.js")).href)};\nconst server = await createServer(${JSON.stringify({ root: checkout, configFile: path.join(checkout, "vite.config.ts"), cacheDir: path.join(temporary, "vite-cache"), server: { host: "127.0.0.1", port, strictPort: true } })});\nawait server.listen();\nconst address = server.httpServer.address();\nif (!address || typeof address === "string" || address.port !== ${port}) throw Error("BASELINE_BOUND_PORT_MISMATCH");\nconsole.log("HOME3D_BASELINE_READY:" + address.port);\n`,
+    `import { createServer } from ${JSON.stringify(pathToFileURL(path.join(checkout, "node_modules/vite/dist/node/index.js")).href)};\nconst server = await createServer(${JSON.stringify({ root: checkout, configFile: path.join(checkout, "vite.config.ts"), cacheDir: path.join(temporary, "vite-cache"), server: { host: "127.0.0.1", port, strictPort: true } })});\nawait server.listen();\nconst address = server.httpServer.address();\nif (!address || typeof address === "string" || address.port !== ${port}) throw Error("BASELINE_BOUND_PORT_MISMATCH");\nconsole.log("HOME3D_BASELINE_READY:" + address.port);\n`,
   );
   server = spawn(process.execPath, [launcher], {
     cwd: checkout,
@@ -169,9 +160,6 @@ try {
   await mkdir(".qa-ci", { recursive: true });
   await writeFile(".qa-ci/h6-baseline.json", JSON.stringify(receipt, null, 2) + "\n");
   if (worktreeAdded) {
-    const dependencyLink = path.join(checkout, "node_modules");
-    if ((await lstat(dependencyLink).catch(() => null))?.isSymbolicLink())
-      await unlink(dependencyLink);
     execFileSync("git", ["worktree", "remove", "--force", checkout], { stdio: "pipe" });
   }
   await rm(temporary, { recursive: true, force: true });

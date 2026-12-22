@@ -6,6 +6,8 @@ Phiên bản 0.11.0 dùng cùng hình học đã căn cho thân nhà, vùng ch�
 
 Trên Windows, `bun run check` đạt 865 bài có đo độ phủ, 2 bài hiệu năng và 281 bài xử lý dữ liệu. Hai bài quyền tệp POSIX được bỏ qua. Vỏ ứng dụng sau nén gzip 139.270 byte. Kiểm tra Chromium trước khi chỉnh hướng qua đường đạt 10/10. Sau khi chỉnh, cả hai lối phía nam có người đi trọn hai chiều trong bài hồi quy. Bản dựng đạt 5/5 bài PWA và kiểm tra Worker cục bộ với dữ liệu giả lập. Kết quả này chưa xác nhận thời gian chờ tối đa trong lượt chạy dài.
 
+Ở [lượt CI đầu của PR #70](https://github.com/sovergarden-dev/home-3d/actions/runs/51071240912), WebKit hết thời gian tải các gói Ubuntu. Chromium đạt sau khi chạy lại trên cùng mã. Hai lần sau, bản mới hoàn thành 20 lần chuyển góc nhưng bản tham chiếu không khởi động đúng. Bản tham chiếu `ba0c67a` cần `sonner` và `@tanstack/react-query` đã gỡ ở bản mới. Cài riêng theo tệp khóa của bản tham chiếu trong thư mục tạm, kiểm tra cục bộ đạt 20.114 ms. [Cách chạy](../scripts/h6-ci-baseline.mjs)
+
 ## Nhà số 58 và quyền ưu tiên tại giao lộ (22/12/2026)
 
 Đã tách phần dựng nhà số 58, các điểm đi bộ trước cửa, logic cấp lượt và phép xét giao nhau giữa các hướng rẽ. Nhãn hiện hành là “Mô hình minh họa” và “Illustrative model”. Mô hình nhà mới chờ bản vẽ hoặc dữ liệu khảo sát. Đã rà soát mã và phần thay đổi. Hiển thị và chuyển động sau khi tách ở trạng thái `NOT_VERIFIED`. [Quyết định kỹ thuật](DECISIONS.md#nhà-số-58-và-quyền-ưu-tiên-tại-giao-lộ-22122026)
