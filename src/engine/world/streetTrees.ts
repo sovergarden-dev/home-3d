@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { bakeStaticParts } from "./surroundingsMeshes";
+import { leafMaterial } from "./streetWeather";
 
 export interface StreetTree {
   x: number;
@@ -10,7 +11,11 @@ export interface StreetTree {
 
 type Part = { matrix: THREE.Matrix4; color: number };
 
-export function buildStreetTrees(trees: StreetTree[], disposables: { dispose(): void }[]) {
+export function buildStreetTrees(
+  trees: StreetTree[],
+  disposables: { dispose(): void }[],
+  wind?: THREE.Vector2,
+) {
   const group = new THREE.Group();
   group.name = "focal-streetscape:street-trees";
   group.userData = { nonPickable: true, illustrationOnly: true };
@@ -28,21 +33,27 @@ export function buildStreetTrees(trees: StreetTree[], disposables: { dispose(): 
   for (const [index, tree] of trees.entries()) {
     const { x, z, base, height } = tree;
     const root = new THREE.Vector3(x, base, z);
-    const fork = root.clone().setY(base + height * 0.5);
+    const spread = [0.89, 1.08, 0.96][index % 3]!;
+    const fork = root.clone().setY(base + height * (0.46 + (index % 3) * 0.035));
     branch(root, fork, height * 0.055);
     for (let i = 0; i < 7; i++) {
       const angle = index * 1.73 + i * 2.4;
-      const reach = height * (0.17 + 0.04 * Math.sin(angle * 2));
+      const reach = height * spread * (0.17 + 0.04 * Math.sin(angle * 2));
       const tip = new THREE.Vector3(
         x + Math.cos(angle) * reach,
         base + height * (0.66 + i * 0.033),
         z + Math.sin(angle) * reach,
       );
-      branch(fork, tip, height * 0.021);
+      const elbow = fork.clone().lerp(tip, 0.46);
+      elbow.y += Math.sin(angle) * height * 0.052;
+      branch(fork, elbow, height * 0.022);
+      branch(elbow, tip, height * 0.016);
       for (let j = 0; j < 3; j++) {
         const size = height * (j === 0 ? 0.37 : 0.24);
         const matrix = new THREE.Matrix4().makeRotationY(angle + j);
-        matrix.scale(new THREE.Vector3(size, size * 0.81, size * 0.92));
+        matrix.scale(
+          new THREE.Vector3(size * spread, size * (0.82 - (index % 2) * 0.17), size * 0.92),
+        );
         matrix.setPosition(
           tip.x + Math.cos(angle + j) * j * size * 0.21,
           tip.y + j * size * 0.09,
@@ -54,19 +65,20 @@ export function buildStreetTrees(trees: StreetTree[], disposables: { dispose(): 
   }
 
   const material = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
-  disposables.push(material);
-  const attach = (prototype: THREE.BufferGeometry, parts: Part[]) => {
+  const foliage = leafMaterial(wind);
+  disposables.push(material, foliage);
+  const attach = (prototype: THREE.BufferGeometry, parts: Part[], finish: THREE.Material) => {
     const geometry = bakeStaticParts(prototype, parts);
     prototype.dispose();
     if (!geometry) return;
-    const mesh = new THREE.Mesh(geometry, material);
+    const mesh = new THREE.Mesh(geometry, finish);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     mesh.raycast = () => {};
     group.add(mesh);
     disposables.push(geometry);
   };
-  attach(new THREE.CylinderGeometry(0.31, 0.5, 1, 6), timber);
-  attach(new THREE.IcosahedronGeometry(0.5), leaves);
+  attach(new THREE.CylinderGeometry(0.31, 0.5, 1, 6), timber, material);
+  attach(new THREE.IcosahedronGeometry(0.5), leaves, foliage);
   return group;
 }

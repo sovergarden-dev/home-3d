@@ -32,10 +32,11 @@ export function TopInfo() {
         </span>
       </div>
       <div className="mt-1 text-xs font-medium text-muted-foreground">
-        {t.sceneSummary} · {t.presets[periodKey]} · {t.weather[activeWeather]}
+        <span className="h6-sources">{t.sceneSummary} · </span>
+        {t.presets[periodKey]} · {t.weather[activeWeather]}
       </div>
       <a
-        className="mt-1 inline-block text-[10px] text-muted-foreground underline decoration-dotted underline-offset-2"
+        className="inline-flex min-h-11 items-center text-[10px] text-muted-foreground underline decoration-dotted underline-offset-2"
         href="https://www.openstreetmap.org/copyright"
         target="_blank"
         rel="noreferrer"

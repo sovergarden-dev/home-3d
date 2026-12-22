@@ -9,6 +9,7 @@ export function PwaUpdate() {
   const descId = useId();
   const location = useLocation();
   const sceneStatus = useAppStore((state) => state.sceneStatus);
+  const uiHidden = useAppStore((state) => state.uiHidden);
   const ready = location.pathname !== "/" || sceneStatus === "ready" || sceneStatus === "fallback";
   const [available, setAvailable] = useState(false);
   const [dismissed, setDismissed] = useState(false);
@@ -111,7 +112,7 @@ export function PwaUpdate() {
       if (returnTarget?.isConnected) returnTarget.focus();
     };
   }, [confirm]);
-  if (!available || dismissed) return null;
+  if (!available || dismissed || (uiHidden && !confirm)) return null;
   const apply = () => {
     setConfirm(false);
     setFailed(false);

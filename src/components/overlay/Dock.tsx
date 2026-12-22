@@ -1,9 +1,9 @@
-import { CloudRain, Sun, Sunset } from "lucide-react";
+import { CloudRain, Clock, Moon, Sun } from "lucide-react";
 import { SITE_CONFIG } from "@/config/site";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/state/appStore";
 
-const timeIcons = { noon: Sun, night: Sunset } as const;
+const timeIcons = { noon: Clock, night: Moon } as const;
 const weatherIcons = { sunny: Sun, rain: CloudRain } as const;
 
 export function Dock() {
@@ -28,7 +28,6 @@ export function Dock() {
       aria-label={t.dockLabel}
       className="h6-dock glass pointer-events-auto flex flex-col gap-2 rounded-2xl p-2.5 shadow-lg"
     >
-      {/* Hàng 1: 2 mốc thời gian (Chiều | Tối) */}
       <div role="radiogroup" aria-label={t.tabs.time} className="grid grid-cols-2 gap-1.5">
         {SITE_CONFIG.timePresets.map(({ key, minutes: presetMinutes, labelVi, labelEn }) => {
           const Icon = timeIcons[key];
@@ -39,8 +38,9 @@ export function Dock() {
               type="button"
               role="radio"
               aria-checked={active}
+              aria-label={lang === "vi" ? labelVi : labelEn}
               onClick={() => selectPresetMinutes(presetMinutes)}
-              className={`chip min-h-10 justify-center gap-1.5 px-3 py-2 text-xs font-medium sm:text-sm ${
+              className={`chip justify-center gap-1.5 px-3 py-2 text-xs font-medium sm:text-sm ${
                 active ? "chip-active shadow-sm" : ""
               }`}
             >
@@ -51,7 +51,6 @@ export function Dock() {
         })}
       </div>
 
-      {/* Hàng 2: 2 trạng thái thời tiết (Nắng | Mưa) */}
       <div role="radiogroup" aria-label={t.tabs.weather} className="grid grid-cols-2 gap-1.5">
         {SITE_CONFIG.weatherPresets.map(({ key, weather: presetWeather, labelVi, labelEn }) => {
           const Icon = weatherIcons[key];
@@ -62,8 +61,9 @@ export function Dock() {
               type="button"
               role="radio"
               aria-checked={active}
+              aria-label={lang === "vi" ? labelVi : labelEn}
               onClick={() => setWeather(presetWeather)}
-              className={`chip min-h-10 justify-center gap-1.5 px-3 py-2 text-xs font-medium sm:text-sm ${
+              className={`chip justify-center gap-1.5 px-3 py-2 text-xs font-medium sm:text-sm ${
                 active ? "chip-active shadow-sm" : ""
               }`}
             >

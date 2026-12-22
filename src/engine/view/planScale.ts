@@ -1,3 +1,9 @@
+export const DETAIL_METRES_PER_PIXEL = 0.2;
+
+export function planZoomLimit(spanMetres: number, heightCss: number) {
+  return Math.max(4, Math.min(8, Math.ceil(spanMetres / (heightCss * DETAIL_METRES_PER_PIXEL))));
+}
+
 export interface PlanScaleBar {
   metres: number;
   cssPixels: number;

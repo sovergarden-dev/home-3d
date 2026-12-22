@@ -1,7 +1,10 @@
 import type { OrientationStatus } from "./orientation";
+import type { WalkGuideStatus } from "./streetWalk";
 
 /** Client-only commands: never persist world, files, sensor samples or positions in SSR state. */
 export type LifeCommand =
+  | { kind: "startStreetWalk" }
+  | { kind: "toggleWalkPause" }
   | { kind: "move"; forward: number; right: number }
   | { kind: "pause" }
   | { kind: "soundGesture" }
@@ -12,6 +15,8 @@ export interface LifeStatus {
   graphReady: boolean;
   reason: string | null;
   rideEnded: boolean;
+  walkGuide: WalkGuideStatus;
+  walkAvailable: boolean;
   orientation: OrientationStatus;
   audio: "synthetic" | "local" | "error";
 }
@@ -19,6 +24,8 @@ const initial: LifeStatus = {
   graphReady: false,
   reason: null,
   rideEnded: false,
+  walkGuide: "off",
+  walkAvailable: false,
   orientation: "off",
   audio: "synthetic",
 };

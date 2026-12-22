@@ -93,7 +93,9 @@ export function pickFeature(
     }
   }
   const hits = targets.length > 0 ? raycaster.intersectObjects(targets, false) : [];
+  const radius = root.userData["districtRadius"] as number | undefined;
   for (const hit of hits) {
+    if (radius && hit.point.x ** 2 + hit.point.z ** 2 > radius ** 2) continue;
     if (hit.object.userData["mergedStatic"]) continue;
     let current: THREE.Object3D | null = hit.object;
     let hidden = false;

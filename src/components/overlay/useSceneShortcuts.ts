@@ -81,7 +81,19 @@ export function useSceneShortcuts() {
       }
     };
 
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const state = useAppStore.getState();
+      if (!event.repeat && !state.uiHidden) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!event.repeat) state.setUiHidden(false);
+    };
+    window.addEventListener("keydown", handleEscape, true);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleEscape, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, []);
 }

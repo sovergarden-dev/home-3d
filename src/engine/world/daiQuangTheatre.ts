@@ -212,31 +212,55 @@ function addMarquee(
     h: number,
     color: string,
   ) => pushFaceBox(details, face, along, y, from, to, w, h, color);
-  panel(0, 1.64, 0.19, 0.32, span * 0.84, 3.28, "#283335");
+  panel(0, 1.64, 0, 0.015, span * 0.84, 3.28, "#283335");
   panel(0, 5.9, 0.19, 0.36, span * 0.87, 4.8, brass);
+  const leaf = span * 0.14;
+  const stile = 0.085;
+  const pane = leaf - stile;
+  const glassFront = 0.045;
+  panel(0, 1.61, 0.015, 0.095, stile, 3.22, bronze);
+  panel(0, 0.265, 0.015, portal.trimDepth, 2 * leaf + stile, 0.03, "#bfa985");
   for (const side of [-1, 1]) {
-    panel(side * span * 0.44, 4.6, 0.18, 0.48, 0.38, 9.2, brass);
-    panel(side * span * 0.44, 4.65, 0.48, portal.trimDepth, 0.12, 8.65, "#ffebad");
-    panel(side * span * 0.29, 1.6, 0.32, 0.4, 0.11, 3.2, brass);
-    const along = side * span * 0.19;
-    panel(along, 1.55, 0.33, 0.46, 0.93, 1.52, enamel);
-    panel(along, 1.55, 0.46, 0.5, 0.86, 1.42, "#f0c179");
+    panel(side * span * 0.44, 4.6, 0.01, 0.175, 0.38, 9.2, brass);
+    panel(side * span * 0.44, 4.65, 0.175, portal.trimDepth, 0.12, 8.65, "#ffebad");
+    panel(side * span * 0.34, 1.6, 0.015, 0.095, 0.11, 3.2, brass);
+    const jamb = side * leaf;
+    const center = jamb / 2;
+    panel(jamb, 1.61, 0.015, 0.095, stile, 3.22, bronze);
+    panel(center, 1.54, 0.015, glassFront, pane, 1.98, "#345358");
+    panel(center, 0.42, 0.015, 0.09, pane, 0.28, bronze);
+    panel(center, 0.53, 0.09, 0.105, pane, 0.035, brass);
+    panel(center, 2.51, glassFront, 0.09, pane, 0.065, bronze);
+    for (const y of [0.62, 2.21]) panel(jamb, y, 0.095, 0.141, 0.045, 0.15, brass);
+    const grip = side * 0.12;
+    for (const y of [1.14, 1.58]) {
+      panel(grip, y, glassFront, 0.075, 0.094, 0.094, bronze);
+      panel(grip, y, 0.075, 0.147, 0.036, 0.036, brass);
+    }
+    panel(grip, 1.36, 0.14, 0.18, 0.042, 0.52, brass);
+    const along = side * span * 0.24;
+    panel(along, 1.55, 0.015, 0.155, 0.93, 1.52, enamel);
+    panel(along, 1.55, 0.155, 0.195, 0.86, 1.42, "#f0c179");
     signs.push({
       face: { ...face, midX: face.midX + along * face.ex, midZ: face.midZ + along * face.ez },
       height: 1.55,
-      offset: 0.525,
+      offset: 0.22,
       width: 0.79,
       rise: 1.31,
       poster: side > 0 ? "moon" : "sunset",
     });
   }
-  for (const along of [-0.52, 0, 0.52]) panel(along, 1.61, 0.32, 0.4, 0.085, 3.22, bronze);
-  for (const side of [-1, 1]) panel(side * 0.1, 1.36, 0.35, 0.46, 0.05, 0.42, brass);
-  panel(0, 2.58, 0.32, 0.43, span * 0.84, 0.085, bronze);
-  for (let i = -3; i <= 3; i++) {
-    pushFaceBox(bulbs, face, i * span * 0.112, 2.88, 0.33, 0.36, span * 0.097, 0.37, "#e5ac5d");
+  panel(0, 2.58, 0.015, 0.125, span * 0.84, 0.085, bronze);
+  for (const bay of [-1, 0, 1]) {
+    const along = bay * span * 0.32;
+    panel(along, 3.17, 0.68, 1.18, 0.54, 0.065, bronze);
+    panel(along, 3.13, 0.73, 1.13, 0.44, 0.025, brass);
+    pushFaceBox(bulbs, face, along, 3.11, 0.77, 1.09, 0.36, 0.025, "#ffedb4");
   }
-  panel(0, 0.21, 0.02, 0.68, span * 0.9, 0.08, "#b8a792");
+  for (let i = -3; i <= 3; i++) {
+    pushFaceBox(bulbs, face, i * span * 0.112, 2.88, 0.025, 0.055, span * 0.097, 0.37, "#e5ac5d");
+  }
+  panel(0, 0.21, 0.02, portal.trimDepth, span * 0.9, 0.08, "#b8a792");
   for (let i = -7; i <= 7; i++) {
     pushFaceBox(bulbs, face, (i * span) / 16, 3.56, 1.52, 1.6, 0.11, 0.115, "#fff2b7");
   }

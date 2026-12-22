@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { expect, onTestFinished, test } from "bun:test";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeArrayBuffer } from "geotiff";
@@ -9,6 +9,7 @@ import { runCanonicalEnrichment } from "./enrich-canonical";
 
 test("canonical enrichment preserves geometry, requires exact G1 binding and writes a newly bound companion only to new files", async () => {
   const dir = mkdtempSync(join(tmpdir(), "home3d-canonical-height-synthetic-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   const world = structuredClone(SYNTHETIC_NEIGHBORHOOD);
   world.roads = [];
   world.lots = [];

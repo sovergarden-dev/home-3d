@@ -1,10 +1,12 @@
 import { EPSILON, pointInPolygon, polygonsOf, surfaceBounds } from "@/world/geometry";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
+import { SITE_CONFIG } from "@/config/site";
 import { offsetPolyline } from "@/engine/world/streetStyling";
 import type { Position2, WorldData } from "@/world/schema";
 import * as THREE from "three";
 import { buildLifeGraph, type LifeEdge } from "./graph";
 import { POV_EYE_HEIGHT } from "./dimensions";
+import { StreetWalk, walkIsClear, type WalkPoint, type WalkGuideStatus } from "./streetWalk";
 import {
   boxEntryFraction,
   buildCollisionBvh,
@@ -39,6 +41,7 @@ export interface PovControllerOptions {
   isInputBlocked?: (() => boolean) | undefined;
   onStateChange?: (mode: PovMode) => void;
   onOrientationChange?: (status: OrientationStatus) => void;
+  onWalkGuide?: (status: WalkGuideStatus) => void;
   onInvalidate?: () => void;
 }
 export interface PovDiagnostics {
@@ -53,6 +56,10 @@ export interface PovDiagnostics {
   bvhSegments: number;
 }
 export interface PovController {
+  startWalk(points: readonly WalkPoint[]): void;
+  toggleWalkPause(): void;
+  guiding(): boolean;
+  soundOccluded(source: { x: number; z: number }): boolean;
   setMode(mode: PovMode): void;
   active(): boolean;
   update(dt: number): void;
@@ -62,7 +69,11 @@ export interface PovController {
   orientation(sample: OrientationSample): void;
   requestOrientationPermission(): Promise<OrientationPermission>;
   blocksRide(box: TrafficObstacle): boolean;
-  setObstacles(obstacles: CollisionBox[], footprints?: readonly CollisionFootprint[]): void;
+  setObstacles(
+    obstacles: CollisionBox[],
+    footprints?: readonly CollisionFootprint[],
+    collisionWorld?: WorldData,
+  ): void;
   diagnostics(): PovDiagnostics;
   dispose(): void;
 }
@@ -440,6 +451,14 @@ export function createPovController(options: PovControllerOptions): PovControlle
     options.onOrientationChange,
   );
   const keys = new Set<string>();
+  let guide: StreetWalk | null = null;
+  let walkStatus: WalkGuideStatus = "off";
+  function setWalkStatus(next: WalkGuideStatus) {
+    if (walkStatus === next) return;
+    if (next === "off" || next === "complete") guide = null;
+    walkStatus = next;
+    options.onWalkGuide?.(next);
+  }
   let dragging = false;
   let pointerId: number | null = null;
   let lastX = 0,
@@ -528,7 +547,7 @@ export function createPovController(options: PovControllerOptions): PovControlle
         bvh,
         radius,
         eyeHeightFor(mode),
-        world === HOME_NEIGHBORHOOD ? 300 : Infinity,
+        world === HOME_NEIGHBORHOOD ? SITE_CONFIG.districtRadius : Infinity,
       );
       if (moved || rideIndex >= route.length) finishRide();
     }
@@ -536,6 +555,7 @@ export function createPovController(options: PovControllerOptions): PovControlle
 
   function enter(next: PovMode) {
     if (next === mode) return;
+    setWalkStatus("off");
     if (mode === "ride" && !rideEnded) orient.stop();
     if (mode !== null) releasePointer();
     rideEnded = false;
@@ -599,6 +619,7 @@ export function createPovController(options: PovControllerOptions): PovControlle
   function move(value: { x: number; z: number }) {
     if (!Number.isFinite(value.x) || !Number.isFinite(value.z)) return;
     const length = Math.hypot(value.x, value.z);
+    if (length > 0) setWalkStatus("off");
     const nextX = length > 1 ? value.x / length : value.x;
     const nextZ = length > 1 ? value.z / length : value.z;
     if (nextX === inputX && nextZ === inputZ) return;
@@ -630,6 +651,7 @@ export function createPovController(options: PovControllerOptions): PovControlle
       changed ||= value.dy !== 0;
     }
     if (mode && changed) {
+      setWalkStatus("off");
       applyPose();
       invalidate();
     }
@@ -701,6 +723,27 @@ export function createPovController(options: PovControllerOptions): PovControlle
       applyPose();
       return;
     }
+    if (guide) {
+      if (!guide.advance(camera.position.x, camera.position.z, elapsed)) {
+        setWalkStatus("complete");
+        return;
+      }
+      const { x: dx, y: dz } = guide.step;
+      collisionFrom.x = camera.position.x;
+      collisionFrom.z = camera.position.z;
+      const traffic =
+        typeof options.dynamicObstacles === "function"
+          ? options.dynamicObstacles()
+          : options.dynamicObstacles;
+      const fraction =
+        traffic?.length && (dx || dz) ? trafficFraction(collisionFrom, dx, dz, radius, traffic) : 1;
+      camera.position.x += dx * fraction;
+      camera.position.z += dz * fraction;
+      yaw = guide.yaw;
+      pitch = guide.pitch;
+      applyPose();
+      return;
+    }
     const forwardX = -Math.sin(yaw),
       forwardZ = -Math.cos(yaw),
       rightX = Math.cos(yaw),
@@ -719,6 +762,16 @@ export function createPovController(options: PovControllerOptions): PovControlle
     collisionFrom.z = camera.position.z;
     collisionDelta.x = velocityX * elapsed;
     collisionDelta.z = velocityZ * elapsed;
+    if (world === HOME_NEIGHBORHOOD) {
+      const x = collisionFrom.x + collisionDelta.x;
+      const z = collisionFrom.z + collisionDelta.z;
+      const distance = Math.hypot(x, z);
+      const limit = SITE_CONFIG.districtRadius - radius;
+      if (distance > limit) {
+        collisionDelta.x = (x * limit) / distance - collisionFrom.x;
+        collisionDelta.z = (z * limit) / distance - collisionFrom.z;
+      }
+    }
     const result = resolveMovement(
       bvh,
       collisionFrom,
@@ -850,12 +903,42 @@ export function createPovController(options: PovControllerOptions): PovControlle
   };
   return {
     setMode: enter,
+    startWalk(points) {
+      if (disposed || mode !== "walk" || !walkIsClear(points, bvh, radius, eyeHeightFor(mode)))
+        return;
+      clearKeys();
+      velocityX = velocityZ = 0;
+      guide = new StreetWalk(points);
+      camera.position.x = points[0]!.position.x;
+      camera.position.z = points[0]!.position.y;
+      yaw = guide.yaw;
+      pitch = guide.pitch;
+      applyPose();
+      setWalkStatus("playing");
+      canvas.focus?.({ preventScroll: true });
+      invalidate();
+    },
+    guiding() {
+      return guide !== null;
+    },
+    soundOccluded(source) {
+      const ear = camera.position;
+      return sweepStatic(bvh, ear, source.x - ear.x, source.z - ear.z, 0.01, hit, 0.8, ear.y) < 1;
+    },
+    toggleWalkPause() {
+      if (!guide) return;
+      guide.paused = !guide.paused;
+      setWalkStatus(guide.paused ? "paused" : "playing");
+      if (!guide.paused) canvas.focus?.({ preventScroll: true });
+      invalidate();
+    },
     active() {
       if (disposed) return false;
       if (poseDirty) return true;
       if (paused) return false;
       if (!mode) return false;
       if (mode === "ride") return !rideEnded;
+      if (guide) return !guide.paused;
       return Math.hypot(inputX, inputZ) > 0.001 || Math.hypot(velocityX, velocityZ) > 0.001;
     },
     update,
@@ -870,6 +953,20 @@ export function createPovController(options: PovControllerOptions): PovControlle
       return orient.start();
     },
     blocksRide(box) {
+      if (guide) {
+        collisionFrom.minY = 0;
+        collisionFrom.maxY = eyeHeightFor("walk");
+        for (let i = guide.index + 1; i < guide.points.length; i++) {
+          const previous = guide.points[i - 1]!.position;
+          const next = guide.points[i]!.position;
+          collisionFrom.x = previous.x;
+          collisionFrom.z = previous.y;
+          if (
+            vehicleEntry(collisionFrom, next.x - previous.x, next.y - previous.y, radius, box) < 1
+          )
+            return true;
+        }
+      }
       if (mode !== "ride") return false;
       collisionFrom.minY = 0;
       collisionFrom.maxY = eyeHeightFor("ride");
@@ -889,8 +986,9 @@ export function createPovController(options: PovControllerOptions): PovControlle
       }
       return false;
     },
-    setObstacles(value, footprints) {
-      bvh = buildCollisionBvh(world, value, footprints);
+    setObstacles(value, footprints, collisionWorld = world) {
+      setWalkStatus("off");
+      bvh = buildCollisionBvh(collisionWorld, value, footprints);
       syncObstacles();
       if (mode) invalidate();
     },

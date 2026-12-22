@@ -21,6 +21,7 @@ import { resolveSceneDetailTier } from "@/state/appStore";
 import { HOME_ENRICHMENT } from "@/world/enrichment/homeEnrichment";
 import { planMassing } from "@/world/enrichment/planMassing";
 import { planMassingFacades } from "@/world/enrichment/planMassingFacades";
+import { planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import { planUrbanInfill } from "@/world/enrichment/planUrbanInfill";
 import { pointInPolygon, polygonsOf, ringWithoutClosure, signedRingArea } from "@/world/geometry";
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
@@ -75,6 +76,7 @@ describe("post-PR #56 correctness, picking, DPR, and shader anchors", () => {
     try {
       const buildingById = new Map(HOME_NEIGHBORHOOD.buildings.map((b) => [b.localId, b]));
       const probeItems = massingPlan.items.slice(0, 50);
+      const fronts = planFocalLandmarks(HOME_NEIGHBORHOOD, massingPlan)!.streetMassing;
       expect(probeItems).toHaveLength(50);
 
       let coveredBaseHits = 0;
@@ -135,7 +137,8 @@ describe("post-PR #56 correctness, picking, DPR, and shader anchors", () => {
         const startY = Math.min(4.5, item.wallHeight * 0.9);
         const targetY = Math.min(1.5, item.wallHeight * 0.3);
         camera.position.set(edgeProbeX, startY, edgeProbeZ);
-        camera.lookAt(midX + inX * 0.25, targetY, midZ + inZ * 0.25);
+        const aim = fronts.get(item.sourceBuildingId)?.position;
+        camera.lookAt(aim?.[0] ?? midX + inX * 0.25, targetY, aim?.[1] ?? midZ + inZ * 0.25);
         camera.updateMatrixWorld();
         const angledPick = pickFeature(raycaster, centerNdc, camera, bundle.group);
         if (angledPick && angledPick.featureId === item.sourceBuildingId) {

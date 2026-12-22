@@ -8,6 +8,7 @@ import { hash01 } from "@/world/enrichment/planSurroundings";
 import { planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import { infillItemFrame, type UrbanInfillPlan } from "@/world/enrichment/planUrbanInfill";
 import {
+  pointInPolygonXZ,
   polygonsOf,
   ringWithoutClosure,
   surfaceBounds,
@@ -35,8 +36,14 @@ import { type AtlasTileName, type HouseMaterialSet } from "./houseMaterials";
 import { addFocalRoof, addHouseRoof, type RoofBuilders } from "./houseRoofs";
 import { EAST_BANK_REAR, EAST_GLASS_FRONT, terraceDepth } from "./easternFrontages";
 import { resolveOutwardFace } from "./focalDetails";
+import { closeDistrictSection } from "./districtDisc";
 import type { NightWindowPane } from "./nightIllumination";
-import { isDeeplyImmutableWorld } from "./streetStyling";
+import { EASTERN_CARRIAGEWAY } from "@/world/enrichment/boulevard";
+import {
+  getCachedRaisedSidewalks,
+  isDeeplyImmutableWorld,
+  SIDEWALK_CURB_WIDTH_METRES,
+} from "./streetStyling";
 
 type Disposable = { dispose: () => void };
 
@@ -307,7 +314,7 @@ interface PackedNightPane {
   readonly b: number;
 }
 
-interface PackedNeighborhoodLayout {
+export interface PackedNeighborhoodLayout {
   readonly corrugated: PackedHouseGeometry | null;
   readonly terrace: PackedHouseGeometry | null;
   readonly clay: PackedHouseGeometry | null;
@@ -324,7 +331,7 @@ interface CachedNeighborhoodEntry {
 
 const frozenNeighborhoodLayoutCache = new WeakMap<WorldData, CachedNeighborhoodEntry[]>();
 
-function computeNeighborhoodLayout(
+export function computeNeighborhoodLayout(
   world: WorldData,
   massingPlan: MassingPlan | null | undefined,
   facadePlan: MassingFacadePlan | null | undefined,
@@ -345,7 +352,10 @@ function computeNeighborhoodLayout(
     for (const item of massingPlan.items) massingBySourceId.set(item.sourceBuildingId, item);
   }
   const landmarks = planFocalLandmarks(world, massingPlan);
-  if (landmarks) massingBySourceId.set(landmarks.row.sourceBuildingId, landmarks.row);
+  if (landmarks) {
+    for (const [id, item] of landmarks.streetMassing) massingBySourceId.set(id, item);
+    massingBySourceId.set(landmarks.row.sourceBuildingId, landmarks.row);
+  }
 
   const indexSurface = (id: string, geometry: SurfaceGeometry, baseY: number, topY: number) => {
     for (const polygon of polygonsOf(geometry)) {
@@ -380,7 +390,8 @@ function computeNeighborhoodLayout(
     }
   }
 
-  for (const building of world.buildings) {
+  for (const source of world.buildings) {
+    const building = landmarks?.streetBuildings.get(source.localId) ?? source;
     if (building.hidden) continue;
     const baseElevation = building.baseElevation ?? 0;
     const massing = massingBySourceId.get(building.localId);
@@ -458,6 +469,8 @@ function computeNeighborhoodLayout(
   if (infillPlan) {
     for (const item of infillPlan.items) {
       indexSurface(item.localId, infillPolygon(item), 0, item.heightMetres);
+      if (landmarks)
+        closeDistrictSection(builders.trim, item.geometry, 0, item.heightMetres, item.bodyColor);
     }
   }
 
@@ -853,6 +866,79 @@ function computeNeighborhoodLayout(
   };
 
   if (landmarks) {
+    const { pavement, yard } = landmarks;
+    // Flush paving fills the space between existing raised runs and the recessed street walls.
+    for (const surface of landmarks.paving) {
+      builders.terrace.addMetricRoofPolygon(surface, () => 0, 1, 0, 2, 2, "#b6b6aa");
+    }
+    const edge = footprintWalls(pavement)[0]!;
+    const pavingY = 0.036;
+    builders.terrace.addMetricRoofPolygon(
+      pavement,
+      () => pavingY,
+      edge.ex,
+      edge.ez,
+      2,
+      2,
+      "#bcbdb5",
+    );
+    // The raised runs retain their ramp profiles under the same paving finish as the rest of the row.
+    for (const run of getCachedRaisedSidewalks(world).runs) {
+      if (run.roadId !== EASTERN_CARRIAGEWAY || run.origin !== "estimated_procedural") continue;
+      if (!run.points.every((point) => pointInPolygonXZ(point.curb[0], point.curb[1], pavement)))
+        continue;
+      for (let i = 1; i < run.points.length; i++) {
+        const a = run.points[i - 1]!;
+        const b = run.points[i]!;
+        const finish: PolygonGeometry = {
+          type: "Polygon",
+          coordinates: [[[...a.curb], [...b.curb], [...b.outer], [...a.outer], [...a.curb]]],
+        };
+        builders.terrace.addMetricRoofPolygon(
+          finish,
+          (x, z) => {
+            const atStart =
+              (x === a.curb[0] && z === a.curb[1]) || (x === a.outer[0] && z === a.outer[1]);
+            return (atStart ? a.topY : b.topY) + 0.005;
+          },
+          edge.ex,
+          edge.ez,
+          2,
+          2,
+          "#bcbdb5",
+        );
+      }
+    }
+    const cornerLength = resolveOutwardFace(yard.geometry, -1, 0)!.length;
+    const curbLength = edge.length - cornerLength;
+    const width = SIDEWALK_CURB_WIDTH_METRES;
+    const count = Math.ceil(curbLength / 0.85);
+    const pitch = curbLength / count;
+    for (let i = 0; i < count; i++) {
+      const along = cornerLength + (i + 0.5) * pitch;
+      builders.terrace.addWorldBox(
+        edge.ax + along * edge.ex - (width * edge.nx) / 2,
+        pavingY,
+        edge.az + along * edge.ez - (width * edge.nz) / 2,
+        edge.ex,
+        edge.ez,
+        pitch - 0.012,
+        width,
+        0.01,
+        {},
+        i % 2 ? "#d8d5c8" : "#d1cfc2",
+        true,
+      );
+    }
+    builders.terrace.addMetricRoofPolygon(
+      polygonsOf(yard.geometry)[0]!,
+      () => (yard.baseElevation ?? 0) + 0.09,
+      edge.ex,
+      edge.ez,
+      2,
+      2,
+      "#9c8c71",
+    );
     const { loft, townhouse, returnShop, southShop, rear, forecourt } = landmarks.frontages;
     const apron = footprintWalls(forecourt)[1]!;
     builders.terrace.addMetricRoofPolygon(
@@ -878,9 +964,9 @@ function computeNeighborhoodLayout(
         builders,
       );
     }
-    const awning = world.buildings.find((b) => b.localId === "building-focal-north-awning")!;
+    const awning = landmarks.streetBuildings.get("building-focal-north-awning")!;
     addFocalRoof(awning.parts![1]!, builders);
-    const glass = world.buildings.find((b) => b.localId === EAST_GLASS_FRONT)!;
+    const glass = landmarks.streetBuildings.get(EAST_GLASS_FRONT)!;
     const face = resolveOutwardFace(glass.geometry, -1, 0)!;
     addFocalRoof(glass, builders, { face, depth: terraceDepth(face) });
     for (const id of [EAST_BANK_REAR, "building-focal-east-c10f630e"]) {
@@ -892,6 +978,14 @@ function computeNeighborhoodLayout(
   }
   // 4. Build roofs and facades for every target building.
   for (const target of targets) {
+    if (landmarks)
+      closeDistrictSection(
+        builders.trim,
+        target.footprint,
+        target.baseElevation,
+        target.wallHeight,
+        target.wallColor,
+      );
     if (!target.skipRoof) {
       addHouseRoof(
         {
@@ -1859,7 +1953,9 @@ function computeNeighborhoodLayout(
     },
   ];
   for (const spec of focalSecondaryBackings) {
-    const building = world.buildings.find((b) => b.localId === spec.id && !b.hidden);
+    const building =
+      landmarks?.streetBuildings.get(spec.id) ??
+      world.buildings.find((b) => b.localId === spec.id && !b.hidden);
     if (!building) continue;
     const wallHeight = assessWallHeight(building, world.manifest.isSynthetic).renderedHeight;
     if (wallHeight < 6) continue;
@@ -2016,6 +2112,7 @@ export function buildNeighborhoodHouses(
   infillPlan: UrbanInfillPlan | null | undefined,
   materials: HouseMaterialSet,
   disposables: Disposable[],
+  prepared?: PackedNeighborhoodLayout,
 ): NeighborhoodHousesResult {
   const group = new THREE.Group();
   group.name = "neighborhood-houses";
@@ -2025,7 +2122,7 @@ export function buildNeighborhoodHouses(
     estimated: true,
   };
 
-  const layout = getNeighborhoodLayout(world, massingPlan, facadePlan, infillPlan);
+  const layout = prepared ?? getNeighborhoodLayout(world, massingPlan, facadePlan, infillPlan);
   let meshCount = 0;
   const attach = (
     name: string,

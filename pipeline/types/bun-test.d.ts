@@ -41,6 +41,7 @@ declare module "bun:test" {
   }
 
   export const expect: Expect;
+  export function onTestFinished(callback: TestBody): void;
   export const test: Test;
 }
 

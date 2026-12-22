@@ -46,6 +46,12 @@ export const POV_EYE_HEIGHT = {
   ride: 1.45,
 } as const;
 
+export const AXLES = {
+  car: { offsets: [-0.766, 0.766], front: 1.36, rear: -1.36, width: 0.22 },
+  bus: { offsets: [-0.939, 0.939], front: 2.05, rear: -2.05, width: 0.26 },
+  motorbike: { offsets: [0], front: 0.68, rear: -0.66, width: 0.12 },
+} as const;
+
 export const LIFE_DIMENSIONS: Record<LifeKind, LifeDimensions> = {
   pedestrian: {
     width: 0.56,

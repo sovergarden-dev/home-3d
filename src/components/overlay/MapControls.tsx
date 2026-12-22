@@ -12,7 +12,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { useAppStore, type ViewMode } from "@/state/appStore";
+import { resolveSceneDetailTier, useAppStore, type ViewMode } from "@/state/appStore";
 import type { DetailTier } from "@/world/enrichment/schema";
 import { useT } from "@/i18n";
 import { sendLifeCommand } from "@/engine/life/session";
@@ -28,21 +28,21 @@ const modes: { id: ViewMode; Icon: typeof Box }[] = [
 export function MapControls() {
   const t = useT();
   const ready = useAppStore((s) => s.sceneStatus === "ready");
+  const heading = useAppStore((s) => s.heading);
+  const viewMode = useAppStore((s) => s.viewMode);
+  const lifeEnabled = useAppStore((s) => s.lifeEnabled);
+  const detailTier = useAppStore((s) => s.detailTier);
+  const soundOn = useAppStore((s) => s.soundOn);
   const {
     zoomIn,
     zoomOut,
     resetView,
-    heading,
     setHeading,
-    viewMode,
     setViewMode,
-    lifeEnabled,
     setLifeEnabled,
-    detailTier,
     cycleDetailTier,
-    soundOn,
     toggleSound,
-  } = useAppStore();
+  } = useAppStore.getState();
   const btn = "ctl text-foreground hover:bg-secondary";
   const densityLabel = t.life.densityCycle.replace("{tier}", t.life.tiers[detailTier]);
   const handleCycleDensity = () => {
@@ -52,9 +52,7 @@ export function MapControls() {
     const effective: DetailTier =
       attr === "low" || attr === "mid" || attr === "high"
         ? attr
-        : window.innerWidth < 768
-          ? "low"
-          : "mid";
+        : resolveSceneDetailTier("auto", Infinity, window.innerWidth, window.innerHeight);
     cycleDetailTier(effective);
   };
 

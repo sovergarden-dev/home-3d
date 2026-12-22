@@ -12,7 +12,7 @@ import type { StreetTree } from "./streetTrees";
 const curb = "#cac5b5";
 const enamel = "#155957";
 const metal = "#718585";
-const deck = 0.19;
+const deck = SHELTER.deck;
 
 function addShelter(
   island: TrafficIsland,

@@ -361,9 +361,13 @@ describe("P9 life graph and simulation", () => {
     expect(first.agents.length).toBeLessThanOrEqual(60);
     expect(first.agents.some((agent) => animals.has(agent.kind))).toBe(false);
 
+    const original = first.agents.slice();
     first.update(1 / 30, { tier: "mid", speed: 1, visible: true });
     expect(first.diagnostics.tier).toBe("mid");
     expect(first.agents.some((agent) => animals.has(agent.kind))).toBe(true);
+    expect(original.every((agent, i) => first.agents[i] === agent)).toBe(true);
+    first.update(0, { tier: "low" });
+    expect(first.agents).toEqual(original);
     const firstGraph = first.graph;
     first.dispose();
 

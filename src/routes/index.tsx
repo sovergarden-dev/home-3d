@@ -14,6 +14,7 @@ import { Splash } from "@/components/overlay/Splash";
 import { useClock } from "@/components/overlay/useClock";
 import { useSceneShortcuts } from "@/components/overlay/useSceneShortcuts";
 import { useAppStore } from "@/state/appStore";
+import { useCompactHud } from "@/hooks/use-mobile";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -35,12 +36,19 @@ export const Route = createFileRoute("/")({
 function Home() {
   useClock();
   useSceneShortcuts();
+  const compactHud = useCompactHud();
   const lang = useAppStore((s) => s.language);
+  const uiHidden = useAppStore((s) => s.uiHidden);
   const viewMode = useAppStore((s) => s.viewMode);
   const sceneStatus = useAppStore((s) => s.sceneStatus);
   // While the splash covers startup, keyboard focus must not reach the controls behind it either.
   const startingUp = useAppStore((s) => s.loadingProgress < 1);
   const mainRef = useRef<HTMLElement>(null);
+
+  useEffect(() => () => useAppStore.getState().setUiHidden(false), []);
+  useEffect(() => {
+    if (sceneStatus !== "ready" && uiHidden) useAppStore.getState().setUiHidden(false);
+  }, [sceneStatus, uiHidden]);
   const lastFocusedRef = useRef<{ element: HTMLElement; inSceneRoot: boolean } | null>(null);
   const pendingRestoreRef = useRef<{ element: HTMLElement; inSceneRoot: boolean } | null>(null);
   const wasStartingUpRef = useRef(startingUp);
@@ -154,15 +162,8 @@ function Home() {
         }}
       >
         <SceneViewport />
-        <div
-          className="pointer-events-none absolute inset-0"
-          style={{
-            paddingTop: "max(1rem, env(safe-area-inset-top))",
-            paddingLeft: "max(1rem, env(safe-area-inset-left))",
-            paddingRight: "max(1rem, env(safe-area-inset-right))",
-          }}
-        >
-          <div className="flex items-start justify-between gap-3">
+        <div hidden={uiHidden} className="scene-hud pointer-events-none absolute inset-0">
+          <div className="flex items-start justify-between gap-1">
             <TopInfo />
             <TopActions />
           </div>
@@ -171,15 +172,13 @@ function Home() {
           <FeatureInspectorCard />
           <PovOverlay isSynthetic={false} />
 
-          {/* Right vertical camera controls (Diorama, Mặt bằng, Đi bộ, Ngồi sau xe ôm, zoom, reset, compass) */}
           <div className="h6-map-controls-anchor absolute right-[max(1rem,env(safe-area-inset-right))] top-1/2 z-30 -translate-y-1/2">
             <MapControls />
           </div>
 
-          {/* Centered floating dock at the bottom */}
           <div className="h6-dock-anchor pointer-events-none fixed inset-x-0 bottom-4 z-40 flex items-end justify-center gap-1.5 px-4">
-            <Dock />
-            <SceneExtras />
+            {!compactHud && <Dock />}
+            <SceneExtras compact={compactHud} />
           </div>
         </div>
       </main>

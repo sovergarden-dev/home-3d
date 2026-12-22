@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import type { MassingPlan } from "@/world/enrichment/planMassing";
-import { estimatedStreetSolids } from "@/world/enrichment/focalLandmarks";
+import { estimatedStreetSolids, planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
 import type { WorldData } from "@/world/schema";
 import { useAppStore } from "@/state/appStore";
 import {
@@ -10,8 +10,10 @@ import {
   type LifeTier,
 } from "./simulation";
 import { LIFE_DIMENSIONS } from "./dimensions";
+import { createSustainedFrameRate, LIFE_CAPS } from "./population";
 import { createLifeRenderer } from "./rendering";
 import { createPovController } from "./pov";
+import { planStreetWalk } from "./streetWalk";
 import type { TrafficObstacle } from "./collision";
 import { isConfidenceVisible } from "@/world/featureSelection";
 import { updateLifeStatus } from "./session";
@@ -25,16 +27,20 @@ export function createLifeRuntime(options: {
   reducedMotion: boolean | (() => boolean);
   isInputBlocked?: (() => boolean) | undefined;
   tier?: LifeTier | undefined;
+  geometryTier?: LifeTier;
   profile?: LifeGenerationProfile | undefined;
   massingPlan?: MassingPlan | null | undefined;
   invalidate: () => void;
 }) {
+  const massing = options.massingPlan ?? options.profile?.massingPlan;
+  const landmarks = planFocalLandmarks(options.world, massing);
+  const streetWalk = landmarks ? planStreetWalk(options.world, landmarks) : null;
   const simulation = createLifeSimulation(
     options.world,
     90421,
-    options.profile,
+    streetWalk && options.profile ? { ...options.profile, streetWalk } : options.profile,
     options.massingPlan,
-    options.tier,
+    options.tier ?? "mid",
   );
   let disposed = false;
   let transitioning = false;
@@ -43,7 +49,7 @@ export function createLifeRuntime(options: {
     typeof options.reducedMotion === "function" ? options.reducedMotion() : options.reducedMotion;
   const isReducedMotion = () =>
     typeof options.reducedMotion === "function" ? options.reducedMotion() : manualReducedMotion;
-  const obstaclePool = Array.from({ length: 2000 }, () => ({
+  const obstaclePool = Array.from({ length: LIFE_CAPS.ultra }, () => ({
     minY: 0,
     maxY: 0,
     vehicle: { cos: 0, sin: 0, halfLength: 0, halfWidth: 0 },
@@ -63,6 +69,7 @@ export function createLifeRuntime(options: {
     orbitTarget: options.target,
     reducedMotion: isReducedMotion,
     onOrientationChange: (orientation) => updateLifeStatus({ orientation }),
+    onWalkGuide: (walkGuide) => updateLifeStatus({ walkGuide }),
     isInputBlocked: options.isInputBlocked,
     onInvalidate: options.invalidate,
     onStateChange(mode) {
@@ -76,11 +83,9 @@ export function createLifeRuntime(options: {
       options.invalidate();
     },
   });
-  const streetObstacles = estimatedStreetSolids(
-    options.world,
-    options.massingPlan ?? options.profile?.massingPlan,
-  );
-  const settings: LifeSettings = {};
+  const streetObstacles = estimatedStreetSolids(options.world, massing);
+  const settings: LifeSettings = { geometryTier: options.geometryTier ?? currentTier };
+  const sustainedFrameRate = createSustainedFrameRate();
   const cpu = new Float64Array(600);
   const sortedCpu = new Float64Array(600);
   const metricSnapshot = {
@@ -95,6 +100,8 @@ export function createLifeRuntime(options: {
     cpuCount = 0;
   updateLifeStatus({
     rideEnded: false,
+    walkGuide: "off",
+    walkAvailable: Boolean(landmarks) && !isConfidenceVisible(),
     graphReady: simulation.graph.enabled,
     reason: simulation.graph.disabledReason ?? null,
   });
@@ -116,12 +123,16 @@ export function createLifeRuntime(options: {
     settings.festival = state.festival;
     settings.floodLevel = state.floodLevel;
     const inspecting = isConfidenceVisible();
-    if (streetObstacles.length && settings.hideEstimatedSidewalks !== inspecting) {
-      pov.setObstacles([], inspecting ? [] : streetObstacles);
+    if (landmarks && settings.hideEstimatedSidewalks !== inspecting) {
+      updateLifeStatus({ walkAvailable: !inspecting });
+      pov.setObstacles(
+        [],
+        inspecting ? [] : streetObstacles,
+        inspecting ? options.world : landmarks.streetWorld,
+      );
     }
     settings.hideEstimatedSidewalks = inspecting;
-    // The same density setting is presentation-only and never edits the package.
-    (settings as LifeSettings & { density: number }).density = state.lifeDensity;
+    settings.density = state.lifeDensity;
     rendering.setDiorama(state.viewMode === "diorama");
     rendering.setVisible(Boolean(settings.visible));
   }
@@ -131,12 +142,17 @@ export function createLifeRuntime(options: {
     pov,
     syncRender() {
       if (disposed) return;
-      rendering.syncMatrices();
+      rendering.syncMatrices(settings.geometryTier === "low" ? options.camera : undefined);
     },
     configure,
-    setTier(tier: LifeTier) {
+    startStreetWalk() {
+      if (!disposed && streetWalk && !isConfidenceVisible()) {
+        pov.startWalk(streetWalk);
+      }
+    },
+    setTier(tier: LifeTier, geometryTier = tier) {
       currentTier = tier;
-      configure();
+      settings.geometryTier = geometryTier;
     },
     setReducedMotion(next: boolean) {
       manualReducedMotion = next;
@@ -152,11 +168,13 @@ export function createLifeRuntime(options: {
     update(dt: number, fps?: number, deferMatrixSync = false) {
       if (disposed) return;
       configure();
-      if (fps !== undefined) settings.fps = fps;
+      if (fps !== undefined && dt > 0 && settings.visible && settings.speed !== 0) {
+        settings.fps = sustainedFrameRate(fps, dt);
+      }
       const started = performance.now();
       const state = useAppStore.getState();
       const riding = state.viewMode === "ride";
-      const frozenRide = riding && isReducedMotion();
+      const frozenRide = (riding && isReducedMotion()) || (pov.guiding() && settings.speed === 0);
       hiddenVehicles.fill(0);
       rendering.update(dt, settings, deferMatrixSync || frozenRide);
       cpu[cpuIndex] = performance.now() - started;

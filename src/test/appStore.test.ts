@@ -114,10 +114,34 @@ describe("application state boundaries", () => {
     });
   });
 
+  it("allows a short plan to reach building detail without leaking zoom into perspective", () => {
+    const state = useAppStore.getState();
+    state.setViewMode("topdown");
+    state.setPlanMeasurement({ metresPerCssPixel: 300 / 320, revision: 1, maxZoom: 5 });
+    state.setZoom(4);
+    state.zoomIn();
+    expect(useAppStore.getState().zoom).toBe(5);
+    state.setZoom(8);
+    expect(useAppStore.getState().zoom).toBe(5);
+    state.setViewMode("diorama");
+    expect(useAppStore.getState().zoom).toBe(4);
+    state.setViewMode("topdown");
+    state.setPlanMeasurement({ metresPerCssPixel: 300 / 844, revision: 2, minZoom: 0.2 });
+    state.setZoom(0.25);
+    state.zoomOut();
+    expect(useAppStore.getState().zoom).toBe(0.2);
+    state.setViewMode("diorama");
+    expect(useAppStore.getState().zoom).toBe(0.25);
+  });
+
   it("resolves and cycles scene detail tiers across auto, low, mid, and high", () => {
     expect(useAppStore.getState().detailTier).toBe("auto");
     expect(resolveSceneDetailTier("auto", 4096, 1440)).toBe("low");
     expect(resolveSceneDetailTier("auto", 8192, 640)).toBe("low");
+    expect(resolveSceneDetailTier("auto", 8192, 390, 844)).toBe("low");
+    expect(resolveSceneDetailTier("auto", 8192, 844, 390)).toBe("low");
+    expect(resolveSceneDetailTier("auto", 8192, 1280, 720)).toBe("mid");
+    expect(resolveSceneDetailTier("high", 4096, 844, 390)).toBe("high");
     expect(resolveSceneDetailTier("auto", 8192, 1280)).toBe("mid");
     expect(resolveSceneDetailTier("high", 4096, 390)).toBe("high");
     expect(resolveSceneDetailTier("low", 8192, 1440)).toBe("low");

@@ -14,7 +14,7 @@ export interface NightWindowPane {
 
 export interface NightIlluminationLayer {
   group: THREE.Group;
-  setNight: (active: boolean) => void;
+  setNight: (active: boolean, minutes?: number) => void;
   setMassingVisible: (visible: boolean) => void;
   dispose?: () => void;
 }
@@ -298,13 +298,33 @@ export function createWorldNightWindows(
     disposables.push(geo, mat, mesh);
   }
 
+  const eveningColors = windows?.instanceColor?.array.slice();
+  let lastQuarter = -1;
   const streetGlowMesh = createCoreNightStreetGlowMesh(world, disposables);
   if (streetGlowMesh) group.add(streetGlowMesh);
 
   return {
     group,
-    setNight(active: boolean) {
+    setNight(active: boolean, minutes = 1200) {
       group.visible = active;
+      const quarter = Math.floor(minutes / 15);
+      if (!active || !windows?.instanceColor || !eveningColors || quarter === lastQuarter) return;
+      lastQuarter = quarter;
+      const hour = quarter / 4;
+      const late = hour < 12 ? hour + 24 : hour;
+      const colors = windows.instanceColor;
+      for (let i = 0; i < colors.count; i++) {
+        const close = 20 + 5 * hash01("window:" + i);
+        const dimming =
+          i % 5 === 0 ? 1 : 1 - 0.89 * THREE.MathUtils.smoothstep(late, close, close + 1);
+        colors.setXYZ(
+          i,
+          eveningColors[3 * i]! * dimming,
+          eveningColors[3 * i + 1]! * dimming,
+          eveningColors[3 * i + 2]! * dimming,
+        );
+      }
+      colors.needsUpdate = true;
     },
     setMassingVisible(visible: boolean) {
       if (windows) windows.count = visible ? count : Math.min(sourceWindowCount, fixedCount);

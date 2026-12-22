@@ -27,7 +27,7 @@ export const CAMERA_PRESETS: readonly { id: CameraPresetId; fly: CameraFlyTarget
   },
   {
     id: "overview",
-    fly: { target: [-6, 0.8, 8], yaw: -0.52, pitch: 0.68, distance: 115, mode: "diorama" },
+    fly: { target: [0, 0.8, 0], yaw: -0.52, pitch: 0.78, distance: 770, mode: "diorama" },
   },
 ];
 

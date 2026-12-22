@@ -9,9 +9,9 @@ import type { DetailTier } from "./schema";
 let massing: MassingPlan | null = null;
 const plans: Partial<Record<DetailTier, SurroundingsPlan>> = {};
 
-export function getHomeMassingPlan(): MassingPlan | null {
+export function getHomeMassingPlan(prepared?: MassingPlan): MassingPlan | null {
   if (!HOME_ENRICHMENT) return null;
-  massing ??= planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT);
+  massing ??= prepared ?? planMassing(HOME_NEIGHBORHOOD, HOME_ENRICHMENT);
   return massing;
 }
 

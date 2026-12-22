@@ -6,6 +6,8 @@ import { getHomeUrbanInfillPlan } from "./homeInfill";
 import type { MassingPlan } from "./planMassing";
 import { planBoulevard, planSouthMedian } from "./boulevard";
 import { planIntersectionInfill } from "./intersectionInfill";
+import { planEasternFrontages } from "./frontageAlignment";
+import { planStreetSetbacks } from "./streetSetbacks";
 
 const SHOP_ROW = "building-osm-300m-primary-way-1587327901-088235559b";
 const NORTH_WALL =
@@ -60,7 +62,7 @@ function theatrePortal(road: RoadSegment) {
   ];
   const angle = round(heading);
   const frame = computeInfillFrame(center, angle, width, depth, 1);
-  const trimDepth = 0.57;
+  const trimDepth = 0.23;
   const clearance = computeInfillFrame(
     [center[0] + (frame.ox * trimDepth) / 2, center[1] + (frame.oz * trimDepth) / 2],
     angle,
@@ -150,14 +152,21 @@ function planBankWing(bank: Building, row: Building) {
   return { bank, footprint, height, levels };
 }
 
-// Illustrative dimensions in the gap between pinned open footprints, never survey data.
-export function planFocalLandmarks(world: WorldData, massing?: MassingPlan | null) {
-  if (!massing || world !== HOME_NEIGHBORHOOD) return null;
-  const baseRow = massing.items.find((item) => item.sourceBuildingId === SHOP_ROW);
+function buildLandmarks(world: WorldData, massing: MassingPlan) {
+  const eastern = planEasternFrontages(world, massing);
+  const { streetBuildings, streetMassing, paving, fitPolygon } = planStreetSetbacks(
+    world,
+    massing,
+    eastern,
+    SHOP_ROW,
+  );
+  const baseRow =
+    streetMassing.get(SHOP_ROW) ?? massing.items.find((item) => item.sourceBuildingId === SHOP_ROW);
   const north = world.buildings.find((b) => b.localId === NORTH_WALL && !b.hidden);
-  const corner = world.buildings.find((b) => b.localId === RESTAURANT && !b.hidden);
-  if (!baseRow || !north || !corner?.levels) return null;
-  const bank = world.buildings.find((b) => b.localId === "building-focal-corner-nw")!;
+  const restaurant = world.buildings.find((b) => b.localId === RESTAURANT && !b.hidden);
+  const corner = streetBuildings.get(RESTAURANT) ?? restaurant;
+  if (!baseRow || !north || !restaurant || !corner?.levels) return null;
+  const bank = streetBuildings.get("building-focal-corner-nw")!;
   const shops = world.buildings.find((b) => b.localId === SHOP_ROW)!;
   const storey = baseRow.wallHeight / baseRow.levels;
   const row = { ...baseRow, levels: 2, wallHeight: 2 * storey };
@@ -207,12 +216,31 @@ export function planFocalLandmarks(world: WorldData, massing?: MassingPlan | nul
   const northeast = world.buildings.find(
     (building) => building.localId === "building-focal-corner-ne",
   )!;
-  const kiosk = northeast.parts!.find((part) => part.localId === "building-focal-corner-ne-shop")!;
-  const yard = northeast.parts!.find((part) => part.localId === "building-focal-corner-ne-yard")!;
+  const kiosk = streetBuildings
+    .get(northeast.localId)!
+    .parts!.find((part) => part.localId === "building-focal-corner-ne-shop")!;
+  const yard = streetBuildings
+    .get(northeast.localId)!
+    .parts!.find((part) => part.localId === "building-focal-corner-ne-yard")!;
+  // Keep the original survey separate for confidence inspection.
+  const streetWorld: WorldData = {
+    ...world,
+    buildings: world.buildings.map((source) => {
+      const aligned = streetBuildings.get(source.localId);
+      if (aligned) return aligned;
+      const mass = streetMassing.get(source.localId);
+      return mass ? { ...source, geometry: mass.footprint } : source;
+    }),
+  };
   return {
+    ...eastern,
+    streetWorld,
+    streetMassing,
+    streetBuildings,
+    paving,
     row,
     bankWing: planBankWing(bank, shops),
-    frontages: planIntersectionInfill(world, shops, bank, corner, storey),
+    frontages: planIntersectionInfill(world, shops, bank, restaurant, storey, fitPolygon),
     bankCorner: planBankCorner(bank),
     shopCount,
     hall,
@@ -230,7 +258,18 @@ export function planFocalLandmarks(world: WorldData, massing?: MassingPlan | nul
   };
 }
 
-export type FocalLandmarks = NonNullable<ReturnType<typeof planFocalLandmarks>>;
+export type FocalLandmarks = NonNullable<ReturnType<typeof buildLandmarks>>;
+
+const plans = new WeakMap<MassingPlan, FocalLandmarks>();
+
+export function planFocalLandmarks(world: WorldData, massing?: MassingPlan | null) {
+  if (!massing || world !== HOME_NEIGHBORHOOD) return null;
+  const cached = plans.get(massing);
+  if (cached) return cached;
+  const plan = buildLandmarks(world, massing);
+  if (plan) plans.set(massing, plan);
+  return plan;
+}
 
 export function estimatedStreetSolids(world: WorldData, massing?: MassingPlan | null) {
   const plan = planFocalLandmarks(world, massing);

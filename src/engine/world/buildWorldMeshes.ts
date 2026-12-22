@@ -1,6 +1,7 @@
 import { addFocalCrossings } from "./focalCrossings";
 import { JUNCTION_LANES } from "@/world/enrichment/boulevard";
-import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
+import { FOCAL_HOME_ID, HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
+import { planFocalHome } from "./focalHome";
 import {
   createMetricExtrudeUVGenerator,
   paintExtrudedShellColors,
@@ -8,13 +9,19 @@ import {
   type PackedHouseGeometry,
 } from "./houseGeometry";
 import { createHouseMaterialSet } from "./houseMaterials";
-import { buildNeighborhoodHouses, saigonWallColorFor } from "./neighborhoodHouses";
+import {
+  buildNeighborhoodHouses,
+  saigonWallColorFor,
+  type PackedNeighborhoodLayout,
+} from "./neighborhoodHouses";
 import { addStorefrontJoinery, bakeStreetBatch } from "./storefrontJoinery";
+import { finishAsphalt, streetCanopies, type StreetCanopy } from "./streetWeather";
 import type { TrafficSignalPhase } from "@/engine/life/simulation";
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { FEATURE_PICK_LAYER } from "@/engine/interaction/featurePicking";
 import { planFocalLandmarks } from "@/world/enrichment/focalLandmarks";
+import { alignStreetFacades } from "@/world/enrichment/streetSetbacks";
 import type { MassingPlan, PlannedMassingItem } from "@/world/enrichment/planMassing";
 import type {
   MassingFacadePlan,
@@ -45,7 +52,12 @@ import {
   ROAD_DISPLAY_NAMES,
   homeFootwayLabel,
 } from "@/world/neighborhoodLabels";
-import { createBuildingLabelBatches } from "@/engine/world/buildingLabels";
+import {
+  createBuildingLabelBatches,
+  type BuildingLabelInput,
+  type BuildingLabelBatchResult,
+} from "@/engine/world/buildingLabels";
+import type { PlanLabelView } from "../view/planHud";
 import {
   HANDCRAFTED_FOCAL_BUILDING_IDS,
   createFocalStreetscape,
@@ -80,12 +92,18 @@ type Disposable = { dispose: () => void };
 type LayerName = "roads" | "buildings" | "trees" | "props" | "labels";
 
 export interface WorldMeshBundle {
+  readonly canopies: StreetCanopy[];
   group: THREE.Group;
   layers: Record<LayerName, THREE.Group>;
   setLayerVisible: (layer: LayerName, visible: boolean) => void;
   setLabelLanguage: (language: "vi" | "en") => void;
+  setPlanLabelScale: (metresPerPixel: number, view?: PlanLabelView) => void;
   setRoadWet: (wet: boolean) => void;
-  setAtmospherePresentation: (season: "dry" | "wet" | null, night: boolean) => void;
+  setAtmospherePresentation: (
+    season: "dry" | "wet" | null,
+    night: boolean,
+    minutes?: number,
+  ) => void;
   setConfidenceVisible: (visible: boolean) => void;
   setSelectedFeature: (featureId: string | null) => void;
   setTrafficSignal: (phase: TrafficSignalPhase) => void;
@@ -139,6 +157,18 @@ function shapeForPolygon(geometry: Extract<SurfaceGeometry, { type: "Polygon" }>
 
 const METRIC_EXTRUDE_UV = createMetricExtrudeUVGenerator(4.2, 3.4, 4.0);
 
+const MIN_SURFACE_DEPTH = 0.05;
+
+function extrudeSurface(shapes: THREE.Shape | THREE.Shape[], depth: number) {
+  const geometry = new THREE.ExtrudeGeometry(shapes, {
+    depth,
+    bevelEnabled: false,
+    UVGenerator: METRIC_EXTRUDE_UV,
+  });
+  geometry.rotateX(-Math.PI / 2);
+  return geometry;
+}
+
 function createSurfaceMeshes(
   geometry: SurfaceGeometry,
   height: number,
@@ -149,15 +179,9 @@ function createSurfaceMeshes(
   castShadow = true,
 ) {
   const group = new THREE.Group();
-  const depth = Math.max(height, 0.05);
+  const depth = Math.max(height, MIN_SURFACE_DEPTH);
   for (const polygon of polygonsOf(geometry)) {
-    const shape = shapeForPolygon(polygon);
-    const extruded = new THREE.ExtrudeGeometry(shape, {
-      depth,
-      bevelEnabled: false,
-      UVGenerator: METRIC_EXTRUDE_UV,
-    });
-    extruded.rotateX(-Math.PI / 2);
+    const extruded = extrudeSurface(shapeForPolygon(polygon), depth);
     if (vertexColorHex) {
       paintExtrudedShellColors(extruded, vertexColorHex, depth);
     }
@@ -781,11 +805,6 @@ function addFrontageMarker(
 interface CachedMassingShellEntry {
   readonly massingPlan: MassingPlan;
   readonly packed: PackedHouseGeometry;
-  readonly entries: ReadonlyArray<{
-    readonly item: PlannedMassingItem;
-    readonly baseElevation: number;
-  }>;
-  readonly deferredIds: readonly string[];
 }
 
 const frozenMassingShellCache = new WeakMap<WorldData, CachedMassingShellEntry>();
@@ -2215,6 +2234,45 @@ function addHomeLotTreatment(
   }
 }
 
+interface MassingEntry {
+  item: PlannedMassingItem;
+  baseElevation: number;
+}
+
+function buildMassingShell(entries: readonly MassingEntry[]) {
+  const batches = new Map<
+    string,
+    { baseElevation: number; depth: number; shapes: THREE.Shape[]; colors: string[] }
+  >();
+  for (const { item, baseElevation } of entries) {
+    const depth = Math.max(item.wallHeight, MIN_SURFACE_DEPTH);
+    const key = `${baseElevation}:${depth}`;
+    let batch = batches.get(key);
+    if (!batch) {
+      batch = { baseElevation, depth, shapes: [], colors: [] };
+      batches.set(key, batch);
+    }
+    const color = saigonWallColorFor(item.sourceBuildingId);
+    for (const polygon of polygonsOf(item.footprint)) {
+      batch.shapes.push(shapeForPolygon(polygon));
+      batch.colors.push(color);
+    }
+  }
+  const parts: THREE.BufferGeometry[] = [];
+  for (const { baseElevation, depth, shapes, colors } of batches.values()) {
+    const geometry = extrudeSurface(shapes, depth);
+    paintExtrudedShellColors(geometry, colors, depth);
+    if (baseElevation !== 0) geometry.translate(0, baseElevation, 0);
+    parts.push(geometry);
+  }
+  const shell = mergeGeometries(parts, false);
+  for (const part of parts) part.dispose();
+  if (!shell) throw new Error("MASSING_SHELL_MERGE_FAILED");
+  shell.computeBoundingBox();
+  shell.computeBoundingSphere();
+  return shell;
+}
+
 function addEstimatedMassingItem(
   item: PlannedMassingItem,
   baseElevation: number,
@@ -2495,6 +2553,8 @@ export function buildWorldMeshes(
   facadePlan?: MassingFacadePlan | null,
   infillPlan?: UrbanInfillPlan | null,
   streetBatching: "instanced" | "baked" = "instanced",
+  wind?: THREE.Vector2,
+  preparedHouses?: PackedNeighborhoodLayout,
 ): WorldMeshBundle {
   const disposables: Disposable[] = [];
   const group = new THREE.Group();
@@ -2512,6 +2572,7 @@ export function buildWorldMeshes(
   });
 
   const roadMaterials = new Map<string, THREE.MeshStandardMaterial>();
+  const wetness = { value: 0 };
   const asphaltGrainTexture =
     world.roads.length > 0 ? createAsphaltGrainTexture(disposables) : null;
   const roadSurfaceMaterial = (style: ReturnType<typeof resolveRoadSurfaceStyle>) => {
@@ -2526,6 +2587,7 @@ export function buildWorldMeshes(
         style.styleClass !== "alley_concrete"
       ) {
         material.map = asphaltGrainTexture;
+        finishAsphalt(material, wetness);
       }
       material.polygonOffset = true;
       material.polygonOffsetFactor = style.polygonOffsetFactor;
@@ -2576,8 +2638,15 @@ export function buildWorldMeshes(
   let confidenceVisible = false;
   let selectedFeatureId: string | null = null;
   const labelDisposables: Disposable[] = [];
+  let planLabelScale = 0;
+  let planLabelView: PlanLabelView | undefined;
+  let layoutLabels: BuildingLabelBatchResult["setPlanScale"] | undefined;
   let currentLabelLanguage = labelLanguage;
   const landmarks = planFocalLandmarks(world, massingPlan);
+  const home = planFocalHome(world, landmarks);
+  if (landmarks && facadePlan && massingPlan) {
+    facadePlan = alignStreetFacades(facadePlan, massingPlan, landmarks.streetMassing);
+  }
   const showBuildingLabel = (building: Building) =>
     !building.hidden && (confidenceVisible || !landmarks?.yardFrontages.has(building.localId));
 
@@ -2585,10 +2654,15 @@ export function buildWorldMeshes(
     surfaceCentroid(
       !confidenceVisible && building === landmarks?.northeast
         ? landmarks.kiosk.geometry
-        : building.geometry,
+        : !confidenceVisible && landmarks
+          ? (landmarks.streetBuildings.get(building.localId)?.geometry ??
+            landmarks.streetMassing.get(building.localId)?.footprint ??
+            building.geometry)
+          : building.geometry,
     );
 
   function clearLabels() {
+    layoutLabels = undefined;
     labelDisposables.forEach((d) => d.dispose());
     labelDisposables.length = 0;
     layers.labels.clear();
@@ -2629,9 +2703,10 @@ export function buildWorldMeshes(
       return;
     }
 
-    const planLabels: Array<{ text: string; position: Position2 }> = [];
+    const planLabels: BuildingLabelInput[] = [];
     world.roads.forEach((road) => {
-      const mapped = (homeFootwayLabel(world, road) ?? ROAD_DISPLAY_NAMES[road.localId])?.[lang];
+      const name = ROAD_DISPLAY_NAMES[road.localId];
+      const mapped = (homeFootwayLabel(world, road) ?? name)?.[lang];
       const fallback =
         road.roadClass === "alley"
           ? lang === "vi"
@@ -2641,23 +2716,35 @@ export function buildWorldMeshes(
             ? "Đường khu phố"
             : "Street";
       planLabels.push({
+        featureId: road.localId,
         text: mapped ?? fallback,
         position: polylineMidpoint(road.polylineENU),
+        detail: !name,
       });
     });
     world.buildings.forEach((building) => {
       if (!showBuildingLabel(building)) return;
+      if (world === HOME_NEIGHBORHOOD && building.localId === FOCAL_HOME_ID) return;
       const mapped = BUILDING_DISPLAY_NAMES[building.localId]?.[lang];
       if (!mapped) return;
       planLabels.push({
+        featureId: building.localId,
         text: mapped,
         position: buildingLabelPosition(building),
+        detail: true,
       });
     });
 
+    if (world === HOME_NEIGHBORHOOD) {
+      const priority = (label: BuildingLabelInput) =>
+        !label.detail ? 0 : label.featureId && BUILDING_DISPLAY_NAMES[label.featureId] ? 1 : 2;
+      planLabels.sort((a, b) => priority(a) - priority(b));
+    }
     const batches = createBuildingLabelBatches(planLabels, labelDisposables);
     if (batches) {
       layers.labels.add(batches.group);
+      layoutLabels = batches.setPlanScale;
+      if (planLabelScale) layoutLabels(planLabelScale, planLabelView, selectedFeatureId);
     }
     planLabels.forEach(({ text, position }) => {
       if (!batches) {
@@ -2695,8 +2782,10 @@ export function buildWorldMeshes(
   const deferredRoadIds = new Set<string>();
   const deferredBuildingIds = new Set<string>();
   const deferredCoveredBuildings: Building[] = [];
+  const inspectionFootprints = new Map<string, Building>();
+  const batchInspection = streetBatching === "baked" && landmarks !== null;
   const deferredMassingItemIds = new Set<string>();
-  const renderedMassingEntries: Array<{ item: PlannedMassingItem; baseElevation: number }> = [];
+  const renderedMassingEntries: MassingEntry[] = [];
 
   const roadTempDisposables: Disposable[] = deferPickProxies ? [] : disposables;
   world.roads.forEach((road) => {
@@ -2715,22 +2804,58 @@ export function buildWorldMeshes(
   const roadJunctionHulls = addRoadJunctionCoverage(world.roads, roadMeshes);
   // Reuse inspection-only proxies for the source buildings beneath the yard illustration.
   const massingCoveredIds = new Set(landmarks?.yardFrontages);
-  if (landmarks) massingCoveredIds.add(landmarks.northeast.localId);
+  if (landmarks) for (const id of landmarks.streetBuildings.keys()) massingCoveredIds.add(id);
   if (massingPlan && massingPlan.items.length > 0) {
     const canonicalById = new Map(world.buildings.map((building) => [building.localId, building]));
-    for (const item of massingPlan.items) {
+    for (const planned of massingPlan.items) {
+      const item =
+        planned.localId === landmarks?.row.localId
+          ? landmarks.row
+          : (landmarks?.streetMassing.get(planned.sourceBuildingId) ?? planned);
       const sourceBuilding = canonicalById.get(item.sourceBuildingId);
       if (!sourceBuilding || sourceBuilding.hidden) continue;
       if (assessWallHeight(sourceBuilding, world.manifest.isSynthetic).status === "unknown") {
         massingCoveredIds.add(sourceBuilding.localId);
+        renderedMassingEntries.push({ item, baseElevation: sourceBuilding.baseElevation ?? 0 });
       }
     }
   }
   const buildingTempDisposables: Disposable[] =
     deferPickProxies && massingCoveredIds.size === 0 ? [] : disposables;
+  const illustratedFronts = new THREE.Group();
+  illustratedFronts.name = "illustrated-street-fronts";
   world.buildings.forEach((building) => {
     if (deferPickProxies && massingCoveredIds.has(building.localId)) {
       deferredCoveredBuildings.push(building);
+      if (
+        batchInspection &&
+        !building.hidden &&
+        !building.parts?.length &&
+        (building.baseElevation ?? 0) === 0 &&
+        assessWallHeight(building, world.manifest.isSynthetic).status === "unknown"
+      ) {
+        inspectionFootprints.set(building.localId, building);
+      }
+      const aligned =
+        building.localId === FOCAL_HOME_ID
+          ? home?.shell
+          : landmarks?.streetBuildings.get(building.localId);
+      if (
+        aligned &&
+        building !== landmarks?.northeast &&
+        !landmarks?.yardFrontages.has(building.localId)
+      ) {
+        addBuilding(
+          aligned,
+          illustratedFronts,
+          materialFactory,
+          plasteredWallMaterial,
+          terraceRoofMaterial,
+          disposables,
+          world.manifest.isSynthetic,
+          roofMaterials,
+        );
+      }
       return;
     }
     addBuilding(
@@ -2787,6 +2912,10 @@ export function buildWorldMeshes(
         }
       : undefined,
   );
+  if (illustratedFronts.children.length) {
+    mergeStaticLayer(illustratedFronts, disposables, pickProxies, mergedStaticMeshes);
+    layers.buildings.add(illustratedFronts);
+  }
   if (deferPickProxies && massingCoveredIds.size === 0) {
     for (const d of buildingTempDisposables) {
       if (!disposedEarly.has(d)) disposables.push(d);
@@ -2835,7 +2964,6 @@ export function buildWorldMeshes(
   };
   let neighborhoodHouses: ReturnType<typeof buildNeighborhoodHouses> | null = null;
   if (massingPlan && massingPlan.items.length > 0 && houseMaterials) {
-    const canonicalById = new Map(world.buildings.map((building) => [building.localId, building]));
     estimatedMassingGroup = new THREE.Group();
     estimatedMassingGroup.name = "estimated-massing";
     estimatedMassingGroup.userData = {
@@ -2844,14 +2972,20 @@ export function buildWorldMeshes(
       seed: massingPlan.seed,
       provenance: { origin: "estimated_procedural", estimated: true },
     };
-    const cachedShell =
-      deferPickProxies && isDeeplyImmutableWorld(world)
-        ? frozenMassingShellCache.get(world)
-        : undefined;
-    if (cachedShell && cachedShell.massingPlan === massingPlan) {
-      for (const entry of cachedShell.entries) renderedMassingEntries.push(entry);
-      for (const id of cachedShell.deferredIds) deferredMassingItemIds.add(id);
-      const mergedGeometry = unpackHouseGeometry(cachedShell.packed);
+    if (deferPickProxies && renderedMassingEntries.length > 1) {
+      for (const { item } of renderedMassingEntries) deferredMassingItemIds.add(item.localId);
+      const immutable = isDeeplyImmutableWorld(world);
+      const cached = immutable ? frozenMassingShellCache.get(world) : undefined;
+      let mergedGeometry: THREE.BufferGeometry;
+      if (cached?.massingPlan === massingPlan) {
+        mergedGeometry = unpackHouseGeometry(cached.packed);
+      } else {
+        mergedGeometry = buildMassingShell(renderedMassingEntries);
+        if (immutable) {
+          const packed = packMergedBufferGeometry(mergedGeometry);
+          if (packed) frozenMassingShellCache.set(world, { massingPlan, packed });
+        }
+      }
       const merged = new THREE.Mesh(mergedGeometry, houseMaterials.wallPlaster);
       merged.name = `merged:${houseMaterials.wallPlaster.uuid}`;
       merged.castShadow = true;
@@ -2867,21 +3001,13 @@ export function buildWorldMeshes(
       disposables.push(mergedGeometry);
       estimatedMergedMeshes.push(merged);
     } else {
-      const massingTempDisposables: Disposable[] = deferPickProxies ? [] : disposables;
-      for (const planned of massingPlan.items) {
-        const item = planned.localId === landmarks?.row.localId ? landmarks.row : planned;
-        const sourceBuilding = canonicalById.get(item.sourceBuildingId);
-        if (!sourceBuilding || sourceBuilding.hidden) continue;
-        if (assessWallHeight(sourceBuilding, world.manifest.isSynthetic).status !== "unknown")
-          continue;
-        const baseElevation = sourceBuilding.baseElevation ?? 0;
-        renderedMassingEntries.push({ item, baseElevation });
+      for (const { item, baseElevation } of renderedMassingEntries) {
         addEstimatedMassingItem(
           item,
           baseElevation,
           estimatedMassingGroup,
           houseMaterials.wallPlaster,
-          massingTempDisposables,
+          disposables,
         );
       }
       mergeStaticLayer(
@@ -2889,35 +3015,7 @@ export function buildWorldMeshes(
         disposables,
         estimatedPickProxies,
         estimatedMergedMeshes,
-        deferPickProxies
-          ? {
-              discardMergedSources: true,
-              disposedGeometries: disposedEarly,
-              discardedParentIds: deferredMassingItemIds,
-            }
-          : undefined,
       );
-      if (deferPickProxies) {
-        for (const d of massingTempDisposables) {
-          if (!disposedEarly.has(d)) disposables.push(d);
-        }
-        if (
-          isDeeplyImmutableWorld(world) &&
-          estimatedMergedMeshes.length === 1 &&
-          estimatedPickProxies.size === 0
-        ) {
-          const single = estimatedMergedMeshes[0]!;
-          const packed = packMergedBufferGeometry(single.geometry);
-          if (packed) {
-            frozenMassingShellCache.set(world, {
-              massingPlan,
-              packed,
-              entries: [...renderedMassingEntries],
-              deferredIds: [...deferredMassingItemIds],
-            });
-          }
-        }
-      }
     }
     if (landmarks) {
       const joined = new THREE.Group();
@@ -2957,6 +3055,7 @@ export function buildWorldMeshes(
       infillPlan,
       houseMaterials,
       disposables,
+      world === HOME_NEIGHBORHOOD ? preparedHouses : undefined,
     );
     if (neighborhoodHouses.meshCount > 0) {
       estimatedMassingGroup.add(neighborhoodHouses.group);
@@ -3066,6 +3165,7 @@ export function buildWorldMeshes(
     const source = podium?.userData;
     const illustration = { ...source, ...upperStoreys.userData, wallHeightStatus: "inferred" };
     inspectLandmarks = (inspecting) => {
+      illustratedFronts.visible = !inspecting;
       shop.visible = !inspecting;
       annex.visible = !inspecting;
       upperStoreys.visible = !inspecting;
@@ -3079,6 +3179,8 @@ export function buildWorldMeshes(
     landmarks,
     infillPlan,
     houseMaterials?.terraceTexture,
+    wind,
+    home,
   );
   const storefront = focalStreetscape
     ? addStorefrontJoinery(focalStreetscape.group, disposables)
@@ -3306,10 +3408,7 @@ export function buildWorldMeshes(
     return created;
   }
 
-  function materializeMassingProxy(entry: {
-    item: PlannedMassingItem;
-    baseElevation: number;
-  }): THREE.Object3D[] {
+  function materializeMassingProxy(entry: MassingEntry): THREE.Object3D[] {
     const existing = materializedMassingSubtrees.get(entry.item.localId);
     if (existing) return existing;
     if (!estimatedMassingGroup || !pickEstimatedMassing || !houseMaterials) return [];
@@ -3500,6 +3599,8 @@ export function buildWorldMeshes(
 
   function ensureFeatureProxy(featureId: string) {
     if (disposed || !hasDeferredPickProxies || pickProxiesMaterialized) return;
+    const footprint = confidenceVisible && inspectionFootprints.get(featureId);
+    if (footprint) materializeBuildingProxy(footprint, true);
     if (deferredRoadIds.has(featureId)) {
       if (!deferredRoadsById) {
         deferredRoadsById = new Map();
@@ -3675,14 +3776,14 @@ export function buildWorldMeshes(
     return hitSubtrees;
   }
 
-  function ensurePickGroup(): THREE.Group | null {
+  function ensurePickGroup(includeMassing = true): THREE.Group | null {
     if (disposed) return null;
     if (pickProxiesMaterialized) {
       return group.userData["pickGroup"] instanceof THREE.Group
         ? (group.userData["pickGroup"] as THREE.Group)
         : null;
     }
-    pickProxiesMaterialized = true;
+    pickProxiesMaterialized = includeMassing;
     const shell = ensurePickGroupShell();
     if (!shell) return null;
 
@@ -3693,6 +3794,7 @@ export function buildWorldMeshes(
       }
     }
     for (const building of deferredCoveredBuildings) {
+      if (!includeMassing && inspectionFootprints.has(building.localId)) continue;
       materializeBuildingProxy(building, true);
     }
     if (deferredBuildingIds.size > 0) {
@@ -3702,6 +3804,7 @@ export function buildWorldMeshes(
       }
     }
     if (
+      includeMassing &&
       deferredMassingItemIds.size > 0 &&
       estimatedMassingGroup &&
       pickEstimatedMassing &&
@@ -3726,7 +3829,7 @@ export function buildWorldMeshes(
     syncBucketAttachment(roadsPickBucket, confidenceVisible, selectedFeatureId, pickGroup, false);
     syncBucketAttachment(
       buildingsPickBucket,
-      confidenceVisible,
+      confidenceVisible && !batchInspection,
       selectedFeatureId,
       pickGroup,
       skipCovered,
@@ -3787,7 +3890,6 @@ export function buildWorldMeshes(
     return variant;
   }
 
-  const batchInspection = streetBatching === "baked" && landmarks !== null;
   let inspectionGroup: THREE.Group | undefined;
 
   function buildInspectionGroup() {
@@ -3796,20 +3898,44 @@ export function buildWorldMeshes(
     batch.userData["nonPickable"] = true;
     layers.buildings.updateWorldMatrix(true, false);
     const local = layers.buildings.matrixWorld.clone().invert();
+    pickBuildings.updateWorldMatrix(true, false);
+    const pickLocal = pickBuildings.matrixWorld.clone().invert();
     for (const mesh of pickProxies) {
-      if (!topLevelChildInLayer(layers.buildings, mesh)) continue;
+      const parent = topLevelChildInLayer(layers.buildings, mesh);
+      const source = parent ?? topLevelChildInLayer(pickBuildings, mesh);
+      if (
+        !source ||
+        source === illustratedFronts ||
+        inspectionFootprints.has(source.userData["featureId"])
+      )
+        continue;
       const { status } = meshFeatureMeta(mesh);
       if (!status) continue;
       mesh.updateWorldMatrix(true, false);
       const copy = new THREE.Mesh(mesh.geometry.clone(), confidenceMaterial(status, false));
       copy.matrixAutoUpdate = false;
-      copy.matrix.multiplyMatrices(local, mesh.matrixWorld);
+      copy.matrix.multiplyMatrices(parent ? local : pickLocal, mesh.matrixWorld);
       copy.castShadow = mesh.castShadow;
       copy.receiveShadow = mesh.receiveShadow;
       copy.userData["nonPickable"] = true;
       batch.add(copy);
     }
     mergeNonPickableGroup(batch, disposables, "confidence-buildings:mesh");
+    if (inspectionFootprints.size) {
+      const shapes: THREE.Shape[] = [];
+      for (const building of inspectionFootprints.values()) {
+        for (const polygon of polygonsOf(building.geometry)) shapes.push(shapeForPolygon(polygon));
+      }
+      const geometry = extrudeSurface(shapes, MIN_SURFACE_DEPTH);
+      const slab = new THREE.Mesh(geometry, confidenceMaterial("unknown", false));
+      slab.name = "confidence-footprints";
+      slab.userData["nonPickable"] = true;
+      slab.raycast = () => {};
+      slab.castShadow = true;
+      slab.receiveShadow = true;
+      batch.add(slab);
+      disposables.push(geometry);
+    }
     return batch;
   }
 
@@ -3821,8 +3947,9 @@ export function buildWorldMeshes(
     const inspecting = confidenceVisible || selectedFeatureId !== null;
     group.userData["skipCoveredPick"] = isMassingCovering();
     if (confidenceVisible) {
-      ensurePickGroup();
-    } else if (selectedFeatureId !== null) {
+      ensurePickGroup(!batchInspection);
+    }
+    if (selectedFeatureId !== null) {
       ensureFeatureProxy(selectedFeatureId);
     }
     syncDetachedPickBuckets();
@@ -3957,6 +4084,7 @@ export function buildWorldMeshes(
   return {
     group,
     layers,
+    canopies: streetCanopies(landmarks),
     setLayerVisible(layer, visible) {
       layers[layer].visible = visible;
       if (layer === "roads") pickRoads.visible = visible;
@@ -3965,12 +4093,19 @@ export function buildWorldMeshes(
         syncFocalVisibility();
       }
     },
+    setPlanLabelScale(metresPerPixel, view) {
+      if (world !== HOME_NEIGHBORHOOD) return;
+      planLabelScale = metresPerPixel;
+      planLabelView = view;
+      layoutLabels?.(metresPerPixel, view, selectedFeatureId);
+    },
     setLabelLanguage(language) {
       if (disposed || currentLabelLanguage === language) return;
       currentLabelLanguage = language;
       rebuildLabels(currentLabelLanguage);
     },
     setRoadWet(wet) {
+      wetness.value = wet ? 1 : 0;
       const roughness = wet ? 0.32 : 0.92;
       const metalness = wet ? 0.14 : 0;
       roadMaterials.forEach((material) => {
@@ -3993,9 +4128,10 @@ export function buildWorldMeshes(
         material.roughness = wet ? RAISED_SIDEWALK_WET_ROUGHNESS : RAISED_SIDEWALK_DRY_ROUGHNESS;
         material.color.set(wet ? "#989b96" : "#ffffff");
       }
-      updatePresentation();
+      // Only the inspection and selection layers can be using material copies.
+      if (hasPresentationOverrides) updatePresentation();
     },
-    setAtmospherePresentation(season, night) {
+    setAtmospherePresentation(season, night, minutes) {
       layers.trees.traverse((object) => {
         if (
           object instanceof THREE.Mesh &&
@@ -4018,7 +4154,7 @@ export function buildWorldMeshes(
       });
       focalStreetscape?.setNight(night);
       storefront?.setNight(night);
-      nightWindows.setNight(night);
+      nightWindows.setNight(night, minutes);
     },
     setConfidenceVisible(visible) {
       const labelsChanged = landmarks && confidenceVisible !== visible;
@@ -4028,6 +4164,7 @@ export function buildWorldMeshes(
     },
     setSelectedFeature(featureId) {
       selectedFeatureId = featureId;
+      if (planLabelScale) layoutLabels?.(planLabelScale, planLabelView, selectedFeatureId);
       updatePresentation();
     },
     setTrafficSignal(phase) {

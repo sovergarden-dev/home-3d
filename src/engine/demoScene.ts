@@ -1,5 +1,6 @@
 import { createIllustrativeDetails } from "./illustration/details";
-import { HOME_SIGNAL_INTERSECTION } from "./life/routing";
+import { HOME_TRAFFIC } from "./life/homeTraffic";
+import type { HomeStreets } from "./homeStreets";
 import { createLifeRuntime } from "./life/runtime";
 import { bindLifeCommands, resetLifeSession } from "./life/session";
 import { resolveTrafficSignalPhase } from "./life/simulation";
@@ -19,6 +20,7 @@ import { getEffectiveSeason } from "@/atmosphere/calendar";
 import { buildWorldMeshes, type WorldMeshBundle } from "./world/buildWorldMeshes";
 import {
   getCachedRaisedSidewalkElevationIndex,
+  getCachedRaisedSidewalks,
   groundSurfaceElevation,
   getCachedRoadSurfaceIndex,
 } from "./world/streetStyling";
@@ -39,6 +41,15 @@ import {
 import { HOME_NEIGHBORHOOD } from "@/world/homeNeighborhood";
 import { assessWallHeight } from "@/world/wallHeight";
 import { createFrameMetrics } from "./quality/frameMetrics";
+import { observePlanHud } from "./view/planHud";
+import { createUrbanGroundMesh } from "./world/urbanGround";
+import {
+  createDistrictDisc,
+  DISTRICT_ORBIT_LIMIT,
+  DISTRICT_RADIUS,
+  frameDistrict,
+} from "./world/districtDisc";
+import { planZoomLimit } from "./view/planScale";
 import {
   configurePlanCamera,
   isPlanCameraZenith,
@@ -50,7 +61,6 @@ import {
   derivePrivateWorldPlanFrame,
   type PrivateWorldPlanFrame,
 } from "./view/privateWorldPlanFrame";
-import { projectMarkerAndCull, type ProjectedMarker } from "./view/cameraFrame";
 import { resolveSceneDetailTier, useAppStore, type SelectedFeatureInfo } from "@/state/appStore";
 import { SITE_CONFIG } from "@/config/site";
 import { bindCameraPoseReader, type CameraFlyTarget } from "@/world/cameraPresets";
@@ -63,9 +73,9 @@ import {
   resolveBuildingDisplayName,
   resolveRoadDisplayName,
 } from "@/world/neighborhoodLabels";
-import { pointInPolygon, polygonsOf, surfaceCentroid } from "@/world/geometry";
+import { polygonsOf, surfaceCentroid } from "@/world/geometry";
 import { homeWorldSession } from "@/world/homeWorldSession";
-import type { Position2, WorldData } from "@/world/schema";
+import type { WorldData } from "@/world/schema";
 import { runStartupSequence, type StartupOutcome } from "./startupSequence";
 
 const STARTUP_PROGRAM_POLL_MS = 10;
@@ -169,27 +179,6 @@ export function worldHomeCentre(world: WorldData) {
   if (!homeLot) return new THREE.Vector3(0, 0, 0);
   const [x, z] = surfaceCentroid(homeLot.geometry);
   return new THREE.Vector3(x, 0, z);
-}
-
-export function homeMarkerElevation(world: WorldData, centre: Position2): number {
-  let highestTop = 0;
-  for (const building of world.buildings) {
-    if (building.hidden) continue;
-    const baseElevation = building.baseElevation ?? 0;
-    const elements = building.parts?.length ? building.parts : [building];
-    for (const element of elements) {
-      const assessment = assessWallHeight(element, world.manifest.isSynthetic);
-      if (assessment.status !== "known" && assessment.status !== "inferred") continue;
-      if (!polygonsOf(element.geometry).some((polygon) => pointInPolygon(centre, polygon)))
-        continue;
-      const topY =
-        (element.baseElevation ?? baseElevation) +
-        assessment.renderedHeight +
-        (element.roofHeight ?? 0);
-      if (topY > highestTop) highestTop = topY;
-    }
-  }
-  return highestTop > 0 ? highestTop + 0.8 : 0.35;
 }
 
 interface ShadowCameraBounds {
@@ -481,160 +470,12 @@ export function buildSelectedFeatureInfo(
   return null;
 }
 
-const URBAN_GROUND_CORE_HALF_M = 150;
-const URBAN_GROUND_NEIGHBORHOOD_HALF_M = 320;
-const URBAN_GROUND_CORE_SEGMENTS = 16;
-const URBAN_GROUND_RING_SEGMENTS = 4;
-
-function groundLatticeHash(ix: number, iz: number, seed: number): number {
-  let h = (Math.imul(ix, 374761393) + Math.imul(iz, 668265263) + Math.imul(seed, 1442695041)) | 0;
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
-}
-
-function groundSmoothNoise(x: number, z: number, cellSize: number, seed: number): number {
-  const gx = x / cellSize;
-  const gz = z / cellSize;
-  const ix = Math.floor(gx);
-  const iz = Math.floor(gz);
-  const fx = gx - ix;
-  const fz = gz - iz;
-  const sx = fx * fx * (3 - 2 * fx);
-  const sz = fz * fz * (3 - 2 * fz);
-  const n00 = groundLatticeHash(ix, iz, seed);
-  const n10 = groundLatticeHash(ix + 1, iz, seed);
-  const n01 = groundLatticeHash(ix, iz + 1, seed);
-  const n11 = groundLatticeHash(ix + 1, iz + 1, seed);
-  const nx0 = n00 + (n10 - n00) * sx;
-  const nx1 = n01 + (n11 - n01) * sx;
-  return nx0 + (nx1 - nx0) * sz;
-}
-
-function buildUrbanGroundAxisStops(halfTotal: number): number[] {
-  const stops: number[] = [];
-  const coreHalf = Math.min(URBAN_GROUND_CORE_HALF_M, halfTotal);
-  const neighborhoodHalf = Math.min(URBAN_GROUND_NEIGHBORHOOD_HALF_M, halfTotal);
-  const pushStop = (value: number) => {
-    if (stops.length === 0 || value - stops[stops.length - 1]! > 1e-3) {
-      stops.push(value);
-    }
-  };
-  if (halfTotal > neighborhoodHalf + 1) pushStop(-halfTotal);
-  if (neighborhoodHalf > coreHalf + 1) {
-    for (let i = 0; i < URBAN_GROUND_RING_SEGMENTS; i++) {
-      const t = i / URBAN_GROUND_RING_SEGMENTS;
-      pushStop(-neighborhoodHalf + (neighborhoodHalf - coreHalf) * t);
-    }
-  }
-  for (let i = 0; i <= URBAN_GROUND_CORE_SEGMENTS; i++) {
-    const t = i / URBAN_GROUND_CORE_SEGMENTS;
-    pushStop(-coreHalf + coreHalf * 2 * t);
-  }
-  if (neighborhoodHalf > coreHalf + 1) {
-    for (let i = 1; i <= URBAN_GROUND_RING_SEGMENTS; i++) {
-      const t = i / URBAN_GROUND_RING_SEGMENTS;
-      pushStop(coreHalf + (neighborhoodHalf - coreHalf) * t);
-    }
-  }
-  if (halfTotal > neighborhoodHalf + 1) pushStop(halfTotal);
-  return stops;
-}
-
-/** Builds a texture-free vertex-colored weathered Saigon urban concrete ground plane to avoid full-screen texture sampling on software WebGL. */
-export function createUrbanGroundMesh(groundSize: number): THREE.Mesh {
-  const halfTotal = Math.max(400, Number.isFinite(groundSize) ? groundSize / 2 : 400);
-  const stops = buildUrbanGroundAxisStops(halfTotal);
-  const count = stops.length;
-  const vertexCount = count * count;
-  const positions = new Float32Array(vertexCount * 3);
-  const normals = new Float32Array(vertexCount * 3);
-  const colors = new Float32Array(vertexCount * 3);
-
-  const coolConcrete = new THREE.Color("#939590");
-  const baseConcrete = new THREE.Color("#a8a69e");
-  const warmConcrete = new THREE.Color("#bcb4a3");
-  const outerConcrete = new THREE.Color("#a6a8a5");
-  const scratchColor = new THREE.Color();
-
-  for (let iy = 0; iy < count; iy++) {
-    const localY = stops[iy]!;
-    const worldZ = -localY;
-    for (let ix = 0; ix < count; ix++) {
-      const localX = stops[ix]!;
-      const idx = (iy * count + ix) * 3;
-      positions[idx] = localX;
-      positions[idx + 1] = localY;
-      positions[idx + 2] = 0;
-      normals[idx] = 0;
-      normals[idx + 1] = 0;
-      normals[idx + 2] = 1;
-
-      const radial = Math.hypot(localX, worldZ);
-      const coreWeight = 1 - Math.min(1, Math.max(0, (radial - 135) / 85));
-      const broad = groundSmoothNoise(localX, worldZ, 72, 17);
-      const medium = groundSmoothNoise(localX, worldZ, 24, 53);
-      const warmth = groundSmoothNoise(localX, worldZ, 44, 97);
-      const rawTone = broad * 0.52 + medium * 0.48;
-      const tone = Math.min(1, Math.max(0, 0.5 + (rawTone - 0.5) * (1.25 + 0.35 * coreWeight)));
-      if (tone < 0.5) {
-        scratchColor.copy(coolConcrete).lerp(baseConcrete, tone * 2);
-      } else {
-        scratchColor.copy(baseConcrete).lerp(warmConcrete, (tone - 0.5) * 2);
-      }
-      if (warmth > 0.5) {
-        scratchColor.lerp(warmConcrete, (warmth - 0.5) * (0.3 + 0.12 * coreWeight));
-      } else {
-        scratchColor.lerp(coolConcrete, (0.5 - warmth) * (0.25 + 0.1 * coreWeight));
-      }
-      if (radial > 290) {
-        const edgeFade = Math.min(1, (radial - 290) / 140);
-        scratchColor.lerp(outerConcrete, edgeFade);
-      }
-      colors[idx] = scratchColor.r;
-      colors[idx + 1] = scratchColor.g;
-      colors[idx + 2] = scratchColor.b;
-    }
-  }
-
-  const cells = count - 1;
-  const indices = new Uint16Array(cells * cells * 6);
-  let ptr = 0;
-  for (let iy = 0; iy < cells; iy++) {
-    for (let ix = 0; ix < cells; ix++) {
-      const a = iy * count + ix;
-      const b = a + 1;
-      const c = a + count;
-      const d = c + 1;
-      indices[ptr++] = a;
-      indices[ptr++] = b;
-      indices[ptr++] = d;
-      indices[ptr++] = a;
-      indices[ptr++] = d;
-      indices[ptr++] = c;
-    }
-  }
-
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-  geometry.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
-  geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-  geometry.setIndex(new THREE.BufferAttribute(indices, 1));
-  geometry.computeBoundingBox();
-  geometry.computeBoundingSphere();
-
-  const mesh = new THREE.Mesh(geometry, new THREE.MeshLambertMaterial({ vertexColors: true }));
-  mesh.name = "urban-concrete-ground";
-  mesh.rotation.x = -Math.PI / 2;
-  mesh.receiveShadow = true;
-  // Render ground after opaque world geometry so Early-Z rejects covered ground pixels.
-  mesh.renderOrder = 5;
-  return mesh;
-}
+export { createUrbanGroundMesh };
 
 export function createDemoScene(
   host: HTMLDivElement,
-  marker: HTMLDivElement,
   onContextLost: () => void,
+  streets?: HomeStreets | null,
 ): SceneRuntime {
   ensureShadowEarlyOutChunk();
   function clearCameraTelemetry() {
@@ -655,17 +496,24 @@ export function createDemoScene(
   const softwareRenderer = isSoftwareWebGLContext(context);
 
   const renderer = new THREE.WebGLRenderer({ canvas, context, antialias });
-  const frameFence = createFrameFence(renderer.getContext());
-  const currentDetailTier = (state = useAppStore.getState()): DetailTier =>
+  const resolveTier = (preference: "auto" | DetailTier): DetailTier =>
     resolveSceneDetailTier(
-      state.detailTier,
+      preference,
       renderer.capabilities.maxTextureSize,
       window.innerWidth,
+      window.innerHeight,
     );
   const syncRendererPixelRatio = (tier: DetailTier) => {
     applyDetailTierPixelRatio(renderer, tier, window.devicePixelRatio, softwareRenderer);
   };
-  let appliedDetailTier: DetailTier = currentDetailTier();
+  let appliedDetailTier = resolveTier(useAppStore.getState().detailTier);
+  let appliedTrafficTier = resolveTier(useAppStore.getState().trafficTier);
+  // Mobile drivers can acknowledge a completed draw several display ticks later.
+  const pipelineFrames =
+    !softwareRenderer &&
+    appliedDetailTier === "low" &&
+    window.matchMedia("(pointer: coarse)").matches;
+  const frameFence = createFrameFence(context, pipelineFrames ? 2 : 1);
   syncRendererPixelRatio(appliedDetailTier);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = softwareRenderer ? THREE.BasicShadowMap : THREE.PCFShadowMap;
@@ -696,6 +544,12 @@ export function createDemoScene(
   );
   const planCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 5000);
   const planCentre = worldCameraCentre();
+  const treeWind = new THREE.Vector2();
+  const planHud = observePlanHud(host, () => {
+    if (disposed || activeCamera !== planCamera) return;
+    layoutPlanLabels();
+    render();
+  });
   let activeCamera: THREE.Camera = perspectiveCamera;
   const controls = new OrbitControls(perspectiveCamera, canvas);
   controls.enableDamping = true;
@@ -733,12 +587,15 @@ export function createDemoScene(
   updateSunShadowProjection(sun.shadow);
   scene.add(hemisphere, sun, moon, sun.target);
 
-  const ground = createUrbanGroundMesh(initialPerspectiveFrame?.groundSize ?? 800);
-  scene.add(ground);
+  const district = createDistrictDisc(sky);
+  let ground = createUrbanGroundMesh(
+    initialPerspectiveFrame?.groundSize ?? 800,
+    fallbackWorld === HOME_NEIGHBORHOOD,
+  );
+  district.setActive(fallbackWorld === HOME_NEIGHBORHOOD);
+  scene.add(ground, district.group);
 
   const materials = new Map<string, THREE.MeshStandardMaterial>();
-  const markerPosition = new THREE.Vector3();
-  const markerProjection: ProjectedMarker = { x: 0, y: 0, visible: false };
   const lastShadowSunPos = new THREE.Vector3(NaN, NaN, NaN);
   const lastShadowTargetPos = new THREE.Vector3(NaN, NaN, NaN);
   const FRAME_LOG_LIMIT = 256;
@@ -800,9 +657,6 @@ export function createDemoScene(
 
   let worldBundle: WorldMeshBundle | null = null;
   let homeCentre = fallbackWorld ? worldHomeCentre(fallbackWorld) : new THREE.Vector3();
-  let homeMarkerY = fallbackWorld
-    ? homeMarkerElevation(fallbackWorld, [homeCentre.x, homeCentre.z])
-    : 0.35;
   let centre = initialPerspectiveFrame?.centre ?? new THREE.Vector3();
   let span = initialPerspectiveFrame?.span ?? 100;
   let dioramaSpan = fallbackWorld ? dioramaFocusSpan(fallbackWorld) : span;
@@ -825,6 +679,7 @@ export function createDemoScene(
   const planPointers = new Map<number, THREE.Vector2>();
   const planPointerStarts = new Map<number, THREE.Vector2>();
   let lastPinchDistance: number | null = null;
+  const tapPosition = new THREE.Vector2();
   let tapStart: { pointerId: number; pos: THREE.Vector2 } | null = null;
   const raycaster = new THREE.Raycaster();
   const pointerNdc = new THREE.Vector2();
@@ -844,10 +699,13 @@ export function createDemoScene(
   let life: ReturnType<typeof createLifeRuntime> | null = null;
   let lastLifeMetricsAt = 0;
   let lastPassbyAt = 0;
+  const listenerOffset = new THREE.Vector3();
   const passbyPosition: [number, number, number] = [0, 0, 0];
+  const passbyVelocity: [number, number, number] = [0, 0, 0];
   const passbyEvent = {
     sourceId: "fixture-scooter-1",
     position: passbyPosition,
+    velocity: passbyVelocity,
     kind: "scooter" as const,
     level: 0.025,
     durationMs: 250,
@@ -898,7 +756,11 @@ export function createDemoScene(
     const startedAt = performance.now();
     const plan = getHomeSurroundingsPlan(tier);
     if (!plan) return;
-    surroundings = createSurroundingsMeshes(plan, getCachedRaisedSidewalkElevationIndex(world));
+    surroundings = createSurroundingsMeshes(
+      plan,
+      getCachedRaisedSidewalkElevationIndex(world),
+      treeWind,
+    );
     surroundings.setInspecting(isConfidenceVisible());
     bundle.layers.trees.add(surroundings.trees);
     bundle.layers.props.add(surroundings.props);
@@ -906,6 +768,7 @@ export function createDemoScene(
     surroundingsNightLights.setNight(isNightLighting());
     surroundingsNightLights.setWet(atmosphere.rainVisible);
     scene.add(surroundingsNightLights.group);
+    district.clip(surroundingsNightLights.group);
     host.dataset["surroundingsTier"] = tier;
     host.dataset["surroundingsTrees"] = String(plan.trees.length);
     host.dataset["surroundingsProps"] = String(plan.props.length);
@@ -914,22 +777,20 @@ export function createDemoScene(
   }
 
   function syncDetailTier(state = useAppStore.getState()): boolean {
-    const nextTier = currentDetailTier(state);
+    const nextTier = resolveTier(state.detailTier);
+    const nextTrafficTier = resolveTier(state.trafficTier);
     host.dataset["detailTier"] = nextTier;
     syncRendererPixelRatio(nextTier);
-    if (nextTier === appliedDetailTier) return false;
-    appliedDetailTier = nextTier;
-    if ("world" in currentWorld && worldBundle) {
-      mountSurroundings(currentWorld.world, worldBundle, nextTier);
+    if (nextTier === appliedDetailTier && nextTrafficTier === appliedTrafficTier) return false;
+    if (nextTier !== appliedDetailTier) {
+      appliedDetailTier = nextTier;
+      if ("world" in currentWorld && worldBundle) {
+        mountSurroundings(currentWorld.world, worldBundle, nextTier);
+      }
+      updateLayerVisibility();
     }
-    if (illustrativeDetails && illustrativeDetailsTier !== nextTier) {
-      illustrativeDetails.dispose();
-      illustrativeDetails = null;
-      illustrativeDetailsTier = null;
-    }
-    updateLayerVisibility();
-    life?.setTier(nextTier);
-    life?.configure();
+    appliedTrafficTier = nextTrafficTier;
+    life?.setTier(nextTrafficTier, nextTier);
     life?.update(0);
     lastLifeMetricsAt = 0;
     return true;
@@ -954,8 +815,25 @@ export function createDemoScene(
   function mountWorld() {
     const snapshot = homeWorldSession.getSnapshot();
     currentWorld = snapshot;
-    if (!("world" in snapshot)) return;
+    ground.visible = "world" in snapshot;
+    if (!("world" in snapshot)) {
+      district.group.visible = false;
+      return;
+    }
+    const home = snapshot.world === HOME_NEIGHBORHOOD;
+    if (home && streets) getCachedRaisedSidewalks(snapshot.world, streets.sidewalks);
+    host.dataset["preparedStreets"] = String(home && Boolean(streets));
+    if (home !== ground.geometry instanceof THREE.RingGeometry) {
+      ground.removeFromParent();
+      ground.geometry.dispose();
+      (ground.material as THREE.Material).dispose();
+      ground = createUrbanGroundMesh(perspectiveFrame(snapshot.world).groundSize, home);
+      scene.add(ground);
+    }
+    district.setActive(home);
     ground.position.y = groundSurfaceElevation(getCachedRoadSurfaceIndex(snapshot.world));
+    district.group.position.y = ground.position.y;
+    controls.maxTargetRadius = home ? DISTRICT_RADIUS : Infinity;
     life?.dispose();
     life = null;
     audio.notifyPackageReplaced();
@@ -968,13 +846,15 @@ export function createDemoScene(
     surroundings?.dispose();
     surroundings = null;
     worldBundle?.dispose();
-    appliedDetailTier = currentDetailTier();
+    appliedDetailTier = resolveTier(useAppStore.getState().detailTier);
+    appliedTrafficTier = resolveTier(useAppStore.getState().trafficTier);
     syncRendererPixelRatio(appliedDetailTier);
     const meshBuildStartedAt = performance.now();
-    const massingPlan = snapshot.world === HOME_NEIGHBORHOOD ? getHomeMassingPlan() : null;
-    const facadePlan = snapshot.world === HOME_NEIGHBORHOOD ? getHomeFacadePlan(massingPlan) : null;
-    const infillPlan =
-      snapshot.world === HOME_NEIGHBORHOOD ? getHomeUrbanInfillPlan(massingPlan, facadePlan) : null;
+    const massingPlan = home ? getHomeMassingPlan(streets?.massing) : null;
+    const facadePlan = home ? (streets?.facades ?? getHomeFacadePlan(massingPlan)) : null;
+    const infillPlan = home
+      ? getHomeUrbanInfillPlan(massingPlan, facadePlan, streets?.infill)
+      : null;
     worldBundle = buildWorldMeshes(
       snapshot.world,
       materialFactory,
@@ -983,6 +863,8 @@ export function createDemoScene(
       facadePlan,
       infillPlan,
       "baked",
+      treeWind,
+      home ? streets?.houses : undefined,
     );
     if (recordTelemetryHistory) {
       const infill = worldBundle.layers.buildings.getObjectByName("estimated-urban-infill");
@@ -1015,10 +897,10 @@ export function createDemoScene(
     atmosphere.invalidateWorld();
     host.dataset["meshBuildLatencyMs"] = String(performance.now() - meshBuildStartedAt);
     scene.add(worldBundle.group);
+    if (home) worldBundle.group.userData["districtRadius"] = DISTRICT_RADIUS;
     const frame = perspectiveFrame(snapshot.world);
     centre = frame.centre;
     homeCentre = worldHomeCentre(snapshot.world);
-    homeMarkerY = homeMarkerElevation(snapshot.world, [homeCentre.x, homeCentre.z]);
     privatePlanFrame = derivePrivateWorldPlanFrame(snapshot.world, {
       x: SITE_CONFIG.heroCenter[0],
       z: SITE_CONFIG.heroCenter[1],
@@ -1026,15 +908,9 @@ export function createDemoScene(
     resetPlanCentre();
     span = frame.span;
     dioramaSpan = dioramaFocusSpan(snapshot.world);
-    const lifeProfile =
-      snapshot.world === HOME_NEIGHBORHOOD
-        ? {
-            motorbikeToCarRatio: 6,
-            pedestriansPer100m: HOME_ENRICHMENT?.generator?.life?.pedestriansPer100m ?? 3.5,
-            coreFocusRadius: 200,
-            signalIntersection: HOME_SIGNAL_INTERSECTION,
-          }
-        : undefined;
+    const lifeProfile = home
+      ? { ...HOME_TRAFFIC, ...(streets && { laneLayouts: streets.laneLayouts }) }
+      : undefined;
     life = createLifeRuntime({
       world: snapshot.world,
       camera: perspectiveCamera,
@@ -1045,12 +921,14 @@ export function createDemoScene(
         !firstFrameReady ||
         useAppStore.getState().loadingProgress < 1 ||
         useAppStore.getState().sceneStatus !== "ready",
-      tier: appliedDetailTier,
+      tier: appliedTrafficTier,
+      geometryTier: appliedDetailTier,
       profile: lifeProfile,
       massingPlan,
       invalidate: scheduleFrame,
     });
     scene.add(life.group);
+    district.clip(life.group);
     const confidenceVisible = isConfidenceVisible();
     worldBundle.setConfidenceVisible(confidenceVisible);
     syncInfillTelemetry();
@@ -1105,12 +983,35 @@ export function createDemoScene(
     };
   }
 
-  function updatePlanMeasurement() {
+  function layoutPlanLabels() {
     const measurement = metresPerCssPixel(planCamera, Math.max(host.clientHeight, 1));
+    worldBundle?.setPlanLabelScale(
+      measurement,
+      planHud.viewAt(
+        planCentre.x,
+        planCentre.z,
+        district.group.visible ? DISTRICT_RADIUS : Infinity,
+      ),
+    );
+    return measurement;
+  }
+
+  function updatePlanMeasurement() {
+    const measurement = layoutPlanLabels();
+    const minZoom = district.group.visible
+      ? Math.min(0.25, ((planCamera.right - planCamera.left) * 0.9) / (2 * DISTRICT_RADIUS))
+      : 0.25;
+    const maxZoom = planZoomLimit(
+      planCamera.top - planCamera.bottom,
+      Math.max(host.clientHeight, 1),
+    );
     renderRevision += 1;
-    useAppStore
-      .getState()
-      .setPlanMeasurement({ metresPerCssPixel: measurement, revision: renderRevision });
+    useAppStore.getState().setPlanMeasurement({
+      metresPerCssPixel: measurement,
+      revision: renderRevision,
+      minZoom,
+      maxZoom,
+    });
   }
 
   function applyPerspective(state = useAppStore.getState()) {
@@ -1137,20 +1038,20 @@ export function createDemoScene(
       // Do not reconstruct the orbit pose after POV; the controller restored its exact snapshot.
       return;
     }
-    const walk = false;
-    const distance = (walk ? 22 : dioramaSpan * 1.15) / state.zoom;
-    const height = walk ? 2.5 : distance * 0.66;
-    const radius = walk ? distance : distance * 0.77;
-    const targetY = walk ? 1.6 : 0.8;
+    const distance = (dioramaSpan * 1.15) / state.zoom;
+    const height = distance * 0.66;
+    const radius = distance * 0.77;
     controls.object = perspectiveCamera;
     controls.enabled = true;
     controls.enableRotate = true;
     controls.enablePan = true;
     controls.minPolarAngle = 0.3;
     controls.maxPolarAngle = Math.PI / 2 - 0.06;
-    controls.minDistance = walk ? 4 : 12;
-    controls.maxDistance = walk ? 50 : (initialPerspectiveFrame?.maxDistance ?? 380);
-    controls.target.set(centre.x, targetY, centre.z);
+    controls.minDistance = 12;
+    controls.maxDistance = district.group.visible
+      ? DISTRICT_ORBIT_LIMIT
+      : (initialPerspectiveFrame?.maxDistance ?? 380);
+    controls.target.set(centre.x, 0.8, centre.z);
     perspectiveCamera.position.set(
       centre.x + Math.sin(theta) * radius,
       height,
@@ -1230,7 +1131,9 @@ export function createDemoScene(
     controls.minPolarAngle = 0.25;
     controls.maxPolarAngle = Math.PI / 2 - 0.04;
     controls.minDistance = 12;
-    controls.maxDistance = initialPerspectiveFrame?.maxDistance ?? 380;
+    controls.maxDistance = district.group.visible
+      ? DISTRICT_ORBIT_LIMIT
+      : (initialPerspectiveFrame?.maxDistance ?? 380);
     controls.target.set(pose.target[0], pose.target[1], pose.target[2]);
     const horiz = pose.distance * Math.cos(pose.pitch);
     perspectiveCamera.position.set(
@@ -1306,6 +1209,7 @@ export function createDemoScene(
     worldBundle?.setAtmospherePresentation(
       presentationVisible ? effectiveSeason : null,
       nightLighting,
+      state.timeOfDayMinutes,
     );
     surroundingsNightLights?.setNight(nightLighting);
     atmosphere.update(
@@ -1411,7 +1315,9 @@ export function createDemoScene(
 
     if (!worldBundle) return;
     const state = useAppStore.getState();
-    const planLabelsVisible = state.viewMode === "topdown" && state.showLabels;
+    const planLabelsVisible = state.viewMode === "topdown" && state.showLabels && !state.uiHidden;
+    atmosphere.setCanopies(isConfidenceVisible() ? [] : worldBundle.canopies);
+    planHud.setActive(planLabelsVisible);
     worldBundle.setLabelLanguage(state.language);
     worldBundle.setLayerVisible("trees", state.showTrees);
     // Plan view shows buildings and tree canopies only; street furniture stays 3D-only.
@@ -1420,18 +1326,41 @@ export function createDemoScene(
     worldBundle.setLayerVisible("labels", planLabelsVisible);
     host.dataset["treesVisible"] = String(state.showTrees);
     host.dataset["labelsVisible"] = String(planLabelsVisible);
+    district.clip(worldBundle.group);
+    if (illustrativeDetails) district.clip(illustrativeDetails.group);
+  }
+
+  function renderLandscape() {
+    const state = useAppStore.getState();
+    const orbit = district.group.visible && state.viewMode === "diorama";
+    const distance = orbit ? perspectiveCamera.position.distanceTo(controls.target) : 0;
+    frameDistrict(perspectiveCamera, controls.target, distance);
+    life?.syncRender();
+    district.prepare(activeCamera, state.atmosphereEnabled, treeWind.x);
+    const fog = scene.fog;
+    if (distance <= 225 || !(fog instanceof THREE.FogExp2)) {
+      lighting.render(scene, activeCamera);
+      return;
+    }
+    // Above the cloud layer only the path through the near-ground haze contributes to extinction.
+    const density = fog.density;
+    fog.density *= 225 / distance;
+    try {
+      lighting.render(scene, activeCamera);
+    } finally {
+      fog.density = density;
+    }
   }
 
   function drawScene() {
-    lighting.render(scene, activeCamera);
-    frameFence.submitted();
+    renderLandscape();
+    frameFence.submitted(performance.now());
   }
 
   function render(activeAnimation = false) {
     if (disposed || !firstFrameReady || document.hidden || !host.clientWidth || !host.clientHeight)
       return;
     if (currentWorld.mode === "private-error" || !worldBundle) {
-      marker.style.visibility = "hidden";
       useAppStore.getState().setPlanMeasurement(null);
       lastShadowWorld = null;
       lastShadowDetailTier = null;
@@ -1509,7 +1438,14 @@ export function createDemoScene(
     infillColorDraws = 0;
     infillShadowDraws = 0;
     renderer.info.reset();
-    life?.syncRender();
+    if (atmosphere.rainVisible) {
+      atmosphere.syncTireTracks(
+        life?.group.visible && !isReducedMotion() ? life.simulation.agents : undefined,
+        perspectiveCamera.position,
+        atmosphere.group.position,
+        district.group.visible,
+      );
+    }
     drawScene();
     const shadowPassRan =
       shadowPassPending && (renderer.shadowMap.autoUpdate || !renderer.shadowMap.needsUpdate);
@@ -1526,10 +1462,6 @@ export function createDemoScene(
       frameSnapshot = frameMetrics.snapshot();
       lastMetricsSnapshotAt = renderedAt;
     }
-    markerPosition.set(homeCentre.x, homeMarkerY, homeCentre.z);
-    const projected = projectMarkerAndCull(activeCamera, markerPosition, -0.06, markerProjection);
-    marker.style.transform = `translate(-50%, -100%) translate(${projected.x * host.clientWidth}px, ${projected.y * host.clientHeight - 10}px)`;
-    marker.style.visibility = projected.visible ? "visible" : "hidden";
     const cameraSettled = flyAnim === null;
     const atmosphereSettled = !atmosphere.transitionActive;
     const lifeMetrics = life ? life.metrics() : null;
@@ -1711,6 +1643,12 @@ export function createDemoScene(
 
     const atmosphereTransitionWasActive = atmosphere.transitionActive;
     atmosphere.tick(delta);
+    const liveState = useAppStore.getState();
+    if (!isReducedMotion() && liveState.timeSpeed > 0) {
+      treeWind.x += delta;
+      const strength = atmosphere.rainVisible ? (liveState.weather === "storm" ? 1.7 : 1.05) : 0.45;
+      treeWind.y += (strength - treeWind.y) * Math.min(1, delta * 2);
+    }
     // Input can dirty a stationary POV without requiring another moving frame.
     // Keep that final draw even when update() consumes the pending pose change.
     const lifeFrameRequested = lifeActive();
@@ -1718,12 +1656,32 @@ export function createDemoScene(
     if (life) worldBundle?.setTrafficSignal(resolveTrafficSignalPhase(life.simulation.clock));
     if (life && now - lastPassbyAt > 1000 && useAppStore.getState().soundOn) {
       lastPassbyAt = now;
-      const agent = life.simulation.agents.find((a) => a.active && a.kind === "motorbike");
-      if (agent) {
-        passbyPosition[0] = agent.x - perspectiveCamera.position.x;
-        passbyPosition[1] = agent.y - perspectiveCamera.position.y;
-        passbyPosition[2] = agent.z - perspectiveCamera.position.z;
-        if (Math.hypot(passbyPosition[0], passbyPosition[2]) < 35) audio.passby(passbyEvent);
+      const state = useAppStore.getState();
+      if (state.lifeEnabled && state.viewMode !== "topdown" && state.timeSpeed > 0) {
+        let closest = 35 * 35;
+        let passing = null;
+        for (const agent of life.simulation.agents) {
+          if (!agent.active || agent.fade < 0.5 || agent.kind !== "motorbike" || agent.speed < 1)
+            continue;
+          const distance = listenerOffset
+            .set(agent.x, agent.y, agent.z)
+            .distanceToSquared(perspectiveCamera.position);
+          if (distance >= closest) continue;
+          closest = distance;
+          passing = agent;
+        }
+        if (passing) {
+          perspectiveCamera.worldToLocal(listenerOffset.set(passing.x, passing.y, passing.z));
+          listenerOffset.toArray(passbyPosition);
+          listenerOffset
+            .set(Math.cos(passing.rotation), 0, Math.sin(passing.rotation))
+            .transformDirection(perspectiveCamera.matrixWorldInverse)
+            .multiplyScalar(passing.speed)
+            .toArray(passbyVelocity);
+          const transmission = life.pov.soundOccluded(passing) ? 0.36 : 1;
+          passbyEvent.level = transmission * 0.035 * (1 - Math.sqrt(closest) / 35);
+          audio.passby(passbyEvent);
+        }
       }
     }
 
@@ -1748,7 +1706,7 @@ export function createDemoScene(
       lifeFrameRequested ||
       lifeActive();
     // Coalesce only continuous animation. The simulation advances even when the GPU is busy.
-    if (needsContinuation && lifeActive() && frameFence.busy()) {
+    if (needsContinuation && lifeActive() && frameFence.busy(performance.now())) {
       scheduleFrame();
       return;
     }
@@ -1838,6 +1796,10 @@ export function createDemoScene(
   }
 
   function clampPlanCentre() {
+    if (district.group.visible) {
+      planCentre.clampLength(0, DISTRICT_RADIUS);
+      return;
+    }
     if (privatePlanFrame) {
       const clamped = clampPrivatePlanCentre(planCentre, privatePlanFrame.panBounds);
       planCentre.set(clamped.x, 0, clamped.z);
@@ -1860,6 +1822,11 @@ export function createDemoScene(
   }
 
   function onPlanPointerMove(event: PointerEvent) {
+    if (
+      tapStart?.pointerId === event.pointerId &&
+      !isTap(tapStart.pos, tapPosition.set(event.clientX, event.clientY))
+    )
+      tapStart = null;
     if (!worldRenderable()) return;
     if (useAppStore.getState().viewMode !== "topdown") return;
     const previous = planPointers.get(event.pointerId);
@@ -1898,10 +1865,10 @@ export function createDemoScene(
       worldRenderable()
     ) {
       const state = useAppStore.getState();
-      if (
-        (state.viewMode === "diorama" || state.viewMode === "topdown") &&
-        isTap(startTap.pos, new THREE.Vector2(event.clientX, event.clientY), 6)
-      ) {
+      const tapped = isTap(startTap.pos, tapPosition.set(event.clientX, event.clientY));
+      if (tapped && state.uiHidden) {
+        state.setUiHidden(false);
+      } else if (tapped && (state.viewMode === "diorama" || state.viewMode === "topdown")) {
         const rect = canvas.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
           pointerNdc.set(
@@ -2056,7 +2023,7 @@ export function createDemoScene(
     if (disposed) return;
     let needsRender = false;
     let needsSchedule = false;
-    if (state.detailTier !== previous.detailTier) {
+    if (state.detailTier !== previous.detailTier || state.trafficTier !== previous.trafficTier) {
       syncDetailTier(state);
       needsRender = true;
       if (lifeActive()) needsSchedule = true;
@@ -2115,6 +2082,7 @@ export function createDemoScene(
     if (
       state.showTrees !== previous.showTrees ||
       state.showLabels !== previous.showLabels ||
+      state.uiHidden !== previous.uiHidden ||
       state.language !== previous.language ||
       state.illustrativeDetails !== previous.illustrativeDetails ||
       state.viewMode !== previous.viewMode
@@ -2152,9 +2120,16 @@ export function createDemoScene(
     }
     if (state.selectedFeature !== previous.selectedFeature) {
       worldBundle?.setSelectedFeature(state.selectedFeature?.id ?? null);
+      if (worldBundle) district.clip(worldBundle.group);
       needsRender = true;
     }
-    if (needsRender) render();
+    // Keep a weather change on the same paced frame as continuous touch-screen animation.
+    const pacedWeatherChange =
+      pipelineFrames &&
+      state.weather !== previous.weather &&
+      atmosphere.transitionActive &&
+      lifeActive();
+    if (needsRender && !pacedWeatherChange) render();
     if (needsSchedule) scheduleFrame();
   });
 
@@ -2175,6 +2150,8 @@ export function createDemoScene(
     if (disposed || inspecting === previousConfidence) return;
     previousConfidence = inspecting;
     worldBundle?.setConfidenceVisible(inspecting);
+    if (worldBundle) district.clip(worldBundle.group);
+    atmosphere.setCanopies(inspecting ? [] : (worldBundle?.canopies ?? []));
     surroundings?.setInspecting(inspecting);
     const { selectedFeature, setSelectedFeature } = useAppStore.getState();
     if (
@@ -2205,6 +2182,18 @@ export function createDemoScene(
 
   bindLifeCommands((command) => {
     if (!life || disposed) return;
+    if (
+      command.kind === "startStreetWalk" &&
+      currentWorld.mode === "home" &&
+      !isConfidenceVisible()
+    ) {
+      useAppStore.getState().setViewMode("walk");
+      life.startStreetWalk();
+      life.update(0);
+      render();
+      scheduleFrame();
+    }
+    if (command.kind === "toggleWalkPause") life.pov.toggleWalkPause();
     if (command.kind === "soundGesture") audio.gesture();
     if (command.kind === "move") {
       life.pov.move({ x: command.right, z: command.forward });
@@ -2240,7 +2229,17 @@ export function createDemoScene(
       stopped: () => disposed || renderer.getContext().isContextLost(),
       firstFrame: () => {
         firstFrameReady = true;
-        render();
+        if (pipelineFrames && !parallelCompile && !atmosphere.rainVisible) {
+          atmosphere.primeRain(render);
+        } else {
+          render();
+        }
+        host.dataset["firstSubmissionMs"] = String(performance.now());
+        if (currentWorld.mode === "home" && life) {
+          const started = performance.now();
+          life.simulation.warmInspectionRoutes();
+          host.dataset["inspectionWarmMs"] = String(performance.now() - started);
+        }
         if (atmosphere.rainVisible || lifeActive()) scheduleFrame();
       },
       warmVariant: (index) => {
@@ -2304,7 +2303,7 @@ export function createDemoScene(
         perspectiveCamera.updateProjectionMatrix();
       }
       renderer.info.reset();
-      lighting.render(scene, activeCamera);
+      renderLandscape();
       return await new Promise<Blob>((resolve, reject) => {
         canvas.toBlob(
           (blob) => (blob ? resolve(blob) : reject(new Error("CAPTURE_ENCODE_FAILED"))),
@@ -2357,6 +2356,7 @@ export function createDemoScene(
       unsubscribeWorld();
       unsubscribeConfidence();
       resizeObserver.disconnect();
+      planHud.disconnect();
       controls.removeEventListener("start", onControlStart);
       controls.removeEventListener("end", onControlEnd);
       controls.dispose();
@@ -2372,6 +2372,7 @@ export function createDemoScene(
       canvas.removeEventListener("wheel", onPlanWheel);
       canvas.removeEventListener("webglcontextlost", handleContextLost);
       disposeWorld();
+      district.dispose();
       moon.dispose();
       ground.geometry.dispose();
       (ground.material as THREE.Material).dispose();

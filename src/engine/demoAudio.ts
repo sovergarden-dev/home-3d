@@ -324,13 +324,28 @@ export function createDemoAudio(options: DemoAudioOptions = {}): DemoAudio {
     const distance = Math.hypot(event.position[0], event.position[1], event.position[2]);
     const radius = Math.max(1, source?.radius ?? 70);
     if (!Number.isFinite(distance) || distance > radius * 2) return false;
+    const velocity = event.velocity;
+    const speed = velocity ? Math.hypot(...velocity) : 0;
+    if (!Number.isFinite(speed)) return false;
+    const radial =
+      velocity && distance > 0
+        ? (velocity[0] * event.position[0] +
+            velocity[1] * event.position[1] +
+            velocity[2] * event.position[2]) /
+          distance
+        : 0;
     const oscillator = track(current.createOscillator());
     oscillator.type = event.kind === "bird" ? "sine" : "triangle";
+    const engineHz = 110 + Math.min(speed, 12) * 4;
     oscillator.frequency.value =
-      event.kind === "bird" ? 1250 : event.kind === "bicycle" ? 220 : 110;
+      event.kind === "bird"
+        ? 1250
+        : event.kind === "bicycle"
+          ? 220
+          : (engineHz * 343) / (343 + Math.max(-30, Math.min(30, radial)));
     const gain = track(current.createGain());
     const panner = track(current.createStereoPanner());
-    panner.pan.value = Math.max(-1, Math.min(1, event.position[0] / radius));
+    panner.pan.value = event.position[0] / Math.max(3, distance);
     const level =
       Math.min(0.12, Math.max(0, event.level ?? 0.06)) * Math.max(0, 1 - distance / (radius * 2));
     const duration = Math.max(0.05, Math.min(10, (event.durationMs ?? 700) / 1000));
